@@ -1,6 +1,6 @@
 //! Deep-space theme: dark navy panels, cyan for download / live
 //! state, gold for upload / branding — the same palette as the
-//! 元启深空 logo (`assets/logo.png`, hexagonal circuit board with a
+//! 元启深空 logo (`assets/logo.png.b64`, hexagonal circuit board with a
 //! golden crescent on deep blue). All colors live here so the whole
 //! window stays coherent.
 

@@ -42,9 +42,9 @@ Credentials are split, and this is the first thing to get straight:
 
 ### 安装包 · Packages
 
-发布包有三个，内容如下（三个包都包含 README、USAGE 和 LICENSE）：
+发布包有三个，内容如下（三个包都包含 README、USAGE 和 LICENSE）。logo 主图以 base64 文本存放在 `assets/logo.png.b64`，全部图标（窗口、Linux 应用菜单、Windows `.ico`、安卓启动图标）在构建/打包时自动生成，源码树里没有二进制图片。
 
-There are three release packages (all three include README, USAGE, and LICENSE):
+There are three release packages (all three include README, USAGE, and LICENSE). The master logo is stored as base64 text in `assets/logo.png.b64`; every icon (window, Linux launcher, Windows `.ico`, Android launcher) is generated automatically at build/packaging time, so the source tree contains no binary images.
 
 | 包 Package | 内容 Contents | 安装与运行 Install & run |
 | ---------- | ------------- | ------------------------ |

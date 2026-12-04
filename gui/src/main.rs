@@ -51,12 +51,13 @@ fn main() -> eframe::Result<()> {
     )
 }
 
-/// Window/taskbar icon from the embedded logo
-/// (`assets/logo.png`), downscaled to 256x256. Packaging icons
-/// (.ico / PNG sizes) are generated from the same file into
-/// `assets/icons/`; see `packaging/`.
+/// Window/taskbar icon from the embedded logo, downscaled to
+/// 256x256. The master logo is stored as text
+/// (`assets/logo.png.b64`); `build.rs` decodes it into
+/// `OUT_DIR/logo.png` at build time. Packaging icons (.ico / PNG
+/// sizes) are generated from the same source; see `packaging/`.
 fn load_window_icon() -> Option<egui::IconData> {
-    let bytes = include_bytes!("../../assets/logo.png");
+    let bytes = include_bytes!(concat!(env!("OUT_DIR"), "/logo.png"));
     let img = image::load_from_memory(bytes).ok()?;
     let img = img
         .resize(256, 256, image::imageops::FilterType::Lanczos3)

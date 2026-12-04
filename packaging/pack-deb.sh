@@ -7,11 +7,13 @@
 #
 # When the GUI binary has been built it is included too, with a
 # desktop entry (/usr/share/applications/yuanqi-shenkong.desktop)
-# and hicolor icons derived from assets/logo.png; without a GUI
+# and hicolor icons generated from assets/logo.png.b64 (the logo
+# is stored as base64 text); without a GUI
 # binary the package stays CLI-only (small server install).
 # Override inputs with env vars: CLI_BIN, GUI_BIN, README, OUT_DIR, VERSION.
 #
-# Only needs: dpkg-deb, sha256sum. No network, no third-party service.
+# Only needs: dpkg-deb, sha256sum, python3 (standard library
+# only; generates the icons). No network, no third-party service.
 
 set -euo pipefail
 
@@ -81,15 +83,16 @@ if [ -x "$GUI_BIN" ]; then
     cp "$ROOT/packaging/yuanqi-shenkong.desktop" \
         "$STAGING/usr/share/applications/yuanqi-shenkong.desktop"
     chmod 644 "$STAGING/usr/share/applications/yuanqi-shenkong.desktop"
+    command -v python3 >/dev/null 2>&1 || { echo "error: python3 not found in PATH (needed to generate icons)" >&2; exit 1; }
+    ICON_TMP="$(mktemp -d)"
+    python3 "$ROOT/tools/generate_icons.py" desktop-png "$ICON_TMP" >/dev/null
     for size in 16 24 32 48 64 128 256 512; do
-        icon="$ROOT/assets/icons/icon-$size.png"
-        if [ -f "$icon" ]; then
-            dir="$STAGING/usr/share/icons/hicolor/${size}x${size}/apps"
-            mkdir -p "$dir"
-            cp "$icon" "$dir/yuanqi-shenkong.png"
-            chmod 644 "$dir/yuanqi-shenkong.png"
-        fi
+        dir="$STAGING/usr/share/icons/hicolor/${size}x${size}/apps"
+        mkdir -p "$dir"
+        cp "$ICON_TMP/icon-$size.png" "$dir/yuanqi-shenkong.png"
+        chmod 644 "$dir/yuanqi-shenkong.png"
     done
+    rm -rf "$ICON_TMP"
     chmod -R a+rX "$STAGING/usr/share/icons" "$STAGING/usr/share/applications"
     echo "including GUI binary + desktop entry + icons"
 else

@@ -1,7 +1,5 @@
 # 元启深空 (Yuanqi Shenkong)
 
-<p align="center"><img src="assets/logo.png" alt="元启深空 logo" width="128"></p>
-
 一个用 Rust 从零编写的自包含内网穿透（隧道）与远程控制工具。单个二进制文件，不依赖 Cloudflare，不依赖任何第三方隧道服务，不依赖任何已有的穿透程序。
 
 A self-contained intranet penetration (tunnel) and remote control tool, written from scratch in Rust. One binary, no Cloudflare, no third-party tunnel service, no dependency on any existing tunnel program.
@@ -296,9 +294,9 @@ On Linux, remote desktop needs X11 and libXtst (present on most desktop systems;
 
 ## 安装包 · Packages
 
-从源码构建见上文；发布包由 `packaging/` 下的脚本生成（`pack-linux.sh`、 `pack-deb.sh`、`pack-windows.sh`，均不联网、不依赖第三方服务）。三个包都包含本 README。
+从源码构建见上文；发布包由 `packaging/` 下的脚本生成（`pack-linux.sh`、 `pack-deb.sh`、`pack-windows.sh`，均不联网、不依赖第三方服务）。三个包都包含本 README。logo 主图以 base64 文本存放在 `assets/logo.png.b64`，全部图标（窗口、Linux 应用菜单、Windows `.ico`、安卓启动图标）在构建/打包时自动生成，源码树里没有二进制图片。
 
-Build from source as above; release packages are produced by the scripts in `packaging/` (`pack-linux.sh`, `pack-deb.sh`, `pack-windows.sh`; no network, no third-party service). All three packages include this README.
+Build from source as above; release packages are produced by the scripts in `packaging/` (`pack-linux.sh`, `pack-deb.sh`, `pack-windows.sh`; no network, no third-party service). All three packages include this README. The master logo is stored as base64 text in `assets/logo.png.b64`; every icon (window, Linux launcher, Windows `.ico`, Android launcher) is generated automatically at build/packaging time, so the source tree contains no binary images.
 
 | 包 Package | 内容 Contents | 安装与运行 Install & run |
 | ---------- | ------------- | ------------------------ |

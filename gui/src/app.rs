@@ -2983,11 +2983,12 @@ fn absolute_display(path: &std::path::Path) -> String {
 /// the collection header is probed before `set_fonts`, because
 /// epaint panics on an out-of-range index (M19). If nothing usable
 /// is found the UI still works — Chinese text shows as boxes.
-/// Decode the embedded logo (`assets/logo.png`, the hexagonal
-/// circuit board + golden crescent) into a texture for the top
+/// Decode the embedded logo (the hexagonal circuit board +
+/// golden crescent; stored as `assets/logo.png.b64`, decoded by
+/// `build.rs` into `OUT_DIR/logo.png`) into a texture for the top
 /// bar. Failure is non-fatal: branding just falls back to text.
 fn load_logo_texture(ctx: &egui::Context) -> Option<egui::TextureHandle> {
-    let bytes = include_bytes!("../../assets/logo.png");
+    let bytes = include_bytes!(concat!(env!("OUT_DIR"), "/logo.png"));
     let img = image::load_from_memory(bytes).ok()?.to_rgba8();
     let (w, h) = img.dimensions();
     let color = egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], img.as_raw());

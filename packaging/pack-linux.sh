@@ -9,7 +9,8 @@
 # runs this after all builds finish. Override inputs with env vars:
 #   CLI_BIN, GUI_BIN, README, OUT_DIR, VERSION
 #
-# Only needs: tar, sha256sum, du (standard on any Linux box).
+# Only needs: tar, sha256sum, du, python3 (standard library only;
+# generates the icons from assets/logo.png.b64).
 # No network, no third-party service, no Cloudflare.
 
 set -euo pipefail
@@ -54,13 +55,13 @@ else
     echo "warning: GUI binary not found at $GUI_BIN — skipping it (not built yet)"
 fi
 
-# Icons + desktop entry (derived from assets/logo.png).
-if [ -d "$ROOT/assets/icons" ]; then
-    mkdir -p "$STAGING/$NAME/icons"
-    cp "$ROOT"/assets/icons/icon-*.png "$STAGING/$NAME/icons/"
-    cp "$ROOT/packaging/yuanqi-shenkong.desktop" "$STAGING/$NAME/"
-    echo "including icons + desktop entry"
-fi
+# Icons + desktop entry. The logo is stored as text
+# (assets/logo.png.b64); the PNG icon set is generated now.
+command -v python3 >/dev/null 2>&1 || { echo "error: python3 not found in PATH (needed to generate icons)" >&2; exit 1; }
+mkdir -p "$STAGING/$NAME/icons"
+python3 "$ROOT/tools/generate_icons.py" desktop-png "$STAGING/$NAME/icons" >/dev/null
+cp "$ROOT/packaging/yuanqi-shenkong.desktop" "$STAGING/$NAME/"
+echo "including generated icons + desktop entry"
 
 cp "$README" "$STAGING/$NAME/README.md"
 # License terms must accompany distribution (PolyForm Noncommercial).
