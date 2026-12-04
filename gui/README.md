@@ -194,11 +194,11 @@ values and never commit the real file.
 ## 注意 / Notes
 
 - 顶栏 logo 是透明底动图（行星绕轨道，约 2.88 秒一圈），解码失败时
-  自动回退静态 logo；程序/窗口/任务栏图标始终是静态矢量版。
+  自动回退静态 logo；程序/窗口/任务栏图标始终是动图第一帧的静态版。
   The top-bar logo is a transparent animated GIF (planet in
   orbit, ~2.88 s per loop) with a static-logo fallback if decoding
-  fails; the program/window/taskbar icon stays the static vector
-  artwork.
+  fails; the program/window/taskbar icon stays the static first frame
+  of the animation.
 
 - 中文字体：程序启动时从系统加载 CJK 字体（Linux 的 Noto Sans CJK、
   Windows 的微软雅黑），找不到时中文显示为空白框，但功能不受影响。

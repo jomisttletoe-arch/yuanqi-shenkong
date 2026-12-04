@@ -44,9 +44,9 @@ Credentials are split, and this is the first thing to get straight:
 
 ### 安装包 · Packages
 
-发布包有三个，内容如下（三个包都包含 README、USAGE 和 LICENSE）。`assets/logo.svg` 是作者提供的矢量主图，透明底图标由 `assets/logo.png.b64`（base64 文本）在构建/打包时自动生成（窗口、Linux 应用菜单、Windows `.ico`、安卓启动图标），源码树里没有二进制图片。
+发布包有三个，内容如下（三个包都包含 README、USAGE 和 LICENSE）。静态程序图标取自动图 logo 的第一帧，透明底图标由 `assets/logo.png.b64`（base64 文本）在构建/打包时自动生成（窗口、Linux 应用菜单、Windows `.ico`、安卓启动图标）；软件内 logo 区循环播放 `assets/logo-anim.gif.b64` 动图；`assets/logo.svg` 只是备用矢量版，不作图标源。源码树里没有二进制图片。
 
-There are three release packages (all three include README, USAGE, and LICENSE). `assets/logo.svg` is the author-supplied vector master artwork; transparent icons are generated automatically at build/packaging time from `assets/logo.png.b64` (base64 text) — window, Linux launcher, Windows `.ico`, Android launcher — so the source tree contains no binary images.
+There are three release packages (all three include README, USAGE, and LICENSE). Static program icons come from the first frame of the animated logo: transparent icons are generated automatically at build/packaging time from `assets/logo.png.b64` (base64 text) — window, Linux launcher, Windows `.ico`, Android launcher — while in-app logo areas loop `assets/logo-anim.gif.b64`; `assets/logo.svg` is only a spare vector version, not the icon source. The source tree contains no binary images.
 
 | 包 Package | 内容 Contents | 安装与运行 Install & run |
 | ---------- | ------------- | ------------------------ |

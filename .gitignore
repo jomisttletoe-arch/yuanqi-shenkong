@@ -32,11 +32,11 @@ Thumbs.db
 # Test / scratch output
 /tmp/
 
-# Logo: assets/logo.svg is the tracked vector master for static
-# program icons. The build embeds assets/logo.png.b64 (base64 of a
-# transparent render of that SVG) and assets/logo-anim.gif.b64
-# (base64 of the transparent animated logo), both tracked as text so
-# the tree stays UTF-8. Originals, local renders, and every generated
+# Logo: static program icons are generated from the first frame of
+# the animated logo, tracked as assets/logo.png.b64; in-app logo
+# areas loop assets/logo-anim.gif.b64. Both are base64 text so the
+# tree stays UTF-8. assets/logo.svg is a spare vector version, not
+# the icon source. Originals, local renders, and every generated
 # icon are build outputs.
 assets/logo.jpg
 assets/logo.png
@@ -44,6 +44,7 @@ assets/logo-transparent.png
 assets/logo-render-2048.png
 assets/logo-source.ai
 assets/logo-anim.gif
+assets/logo-static.png
 assets/icons/
 android/app/src/main/res/mipmap-*/ic_launcher.png
 android/app/src/main/res/mipmap-*/ic_launcher_round.png
