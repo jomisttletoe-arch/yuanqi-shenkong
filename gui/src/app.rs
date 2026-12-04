@@ -4019,7 +4019,7 @@ fn load_logo_texture(ctx: &egui::Context) -> Option<egui::TextureHandle> {
 
 /// Looping animated top-bar logo: every GIF frame decoded once at
 /// startup, downscaled to 92x92 textures (2x the 46 px display
-/// size, so hidpi stays sharp without 62 full-size textures), and
+/// size, so hidpi stays sharp without 72 full-size textures), and
 /// advanced by each frame's own delay. The program/window icon
 /// stays the static artwork; this only animates in-app branding.
 struct AnimatedLogo {
@@ -4074,8 +4074,8 @@ fn decode_logo_animation() -> Option<Vec<(image::RgbaImage, Duration)>> {
         let (num, den) = frame.delay().numer_denom_ms();
         let ms = if den == 0 { 100 } else { num / den };
         // A 0 ms delay would spin; clamp like browsers do. Real
-        // delays (40 ms, one 440 ms hold in the current asset)
-        // pass through untouched.
+        // delays (40 ms per frame in the current asset) pass
+        // through untouched.
         let delay = Duration::from_millis((ms.max(10)) as u64);
         let buffer = frame.into_buffer();
         let (w, h) = buffer.dimensions();
@@ -4277,11 +4277,11 @@ mod tests {
 
     #[test]
     fn animated_logo_decodes_with_frame_delays() {
-        // The tracked asset: 600x600, 62 frames, 40 ms each with
-        // one 440 ms hold (frame 7), a 2.88 s loop, transparent
-        // corners. Frames come back downscaled for the top bar.
+        // The tracked asset: 1000x1000, 72 frames at 40 ms each,
+        // a 2.88 s loop, transparent corners. Frames come back
+        // downscaled for the top bar.
         let frames = decode_logo_animation().expect("embedded animated logo decodes");
-        assert_eq!(frames.len(), 62);
+        assert_eq!(frames.len(), 72);
         let total: Duration = frames.iter().map(|(_, d)| *d).sum();
         assert_eq!(total, Duration::from_millis(2880));
         assert_eq!(
@@ -4289,9 +4289,8 @@ mod tests {
                 .iter()
                 .filter(|(_, d)| *d == Duration::from_millis(40))
                 .count(),
-            61
+            72
         );
-        assert_eq!(frames[6].1, Duration::from_millis(440));
         for (img, _) in &frames {
             assert_eq!(img.dimensions(), (92, 92));
         }

@@ -155,7 +155,7 @@ emulator) run against the TLS server.
 
 Animated in-app logo implemented in source (`AnimatedLogo.kt`): the
 header logo and the Connect tab status-card logo loop the transparent
-600×600 GIF (62 frames, ~2.9 s per loop) over the deep-blue theme, at
+1000×1000 GIF (72 frames, ~2.9 s per loop) over the deep-blue theme, at
 the same sizes as the static logo they replace. Playback is platform
 APIs only, no third-party libraries and no new permissions: API 28+
 uses `ImageDecoder` + `AnimatedImageDrawable` with infinite repeat;

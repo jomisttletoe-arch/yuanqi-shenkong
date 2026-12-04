@@ -132,7 +132,7 @@ val generateLauncherIcons by tasks.registering {
 
 // ---------------------------------------------------------------------------
 // Animated in-app logo, same route: the master is tracked as text in
-// ../../assets/logo-anim.gif.b64 (600x600 transparent GIF, base64) and
+// ../../assets/logo-anim.gif.b64 (1000x1000 transparent GIF, base64) and
 // decoded into res/raw/logo_anim.gif before resource processing. The
 // generated GIF is gitignored. Only the in-app logo areas play it
 // (AnimatedLogo.kt); the launcher/round/adaptive program icons above
