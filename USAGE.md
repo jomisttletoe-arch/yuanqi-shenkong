@@ -421,6 +421,26 @@ The app has five tabs. All of them share the same connection details — server 
 - **Files**: list a directory on the selected client (relative to its file root), download files (size + SHA-256 verified, partial file deleted on mismatch), and upload files picked with the system file picker.
 - **Desktop**: watch the selected client's screen (it must have been started with `--desktop`). Full JPEG/PNG frames at the requested fps/quality; tap = left click, drag = move pointer, the type box sends key presses. A key-map toggle switches between X11 keysyms (Linux remote) and Windows virtual-key codes — pick the one matching the remote system.
 
+### 安卓权限 · Android Permissions
+
+这个应用**只需要一个权限：网络**（`android.permission.INTERNET`）。这是安卓的普通权限，安装时就自动授予，不会弹框问你，也不用去系统设置里手动打开。它是必需的，因为应用做的所有事——隧道客户端、远程 shell、文件传输、看远程桌面——都是通过一条 TCP 连接连到服务端完成的，没有网络权限就什么都连不上。
+
+除此之外，应用**不申请任何敏感权限**：没有无障碍服务、没有屏幕录制/截图、没有存储/文件访问、没有相机、没有麦克风、没有定位、没有通讯录、没有悬浮窗（在其他应用上层显示）、没有通知、没有前台服务。也就是说，它看不到也控制不了你手机自己的屏幕；它只能连接你填的服务端，去看和操作那台已经同意共享的电脑。
+
+两个实际使用中的提醒：
+
+- 如果手机上装了防火墙、VPN 或省流量工具，并且它能按应用限制联网，要把这个应用放行，允许它访问网络，否则连不上服务端。
+- 应用没有前台服务，安卓系统或各家 ROM 的省电策略可能会在后台把它暂停或杀掉，隧道连接就会断开。想让手机作为隧道客户端一直连着，就把应用保持在前台；如果你的系统允许，也可以在系统设置里给这个应用关闭电池优化、允许后台活动。具体设置位置和效果因 ROM 而异。
+
+This app **needs exactly one permission: Internet access** (`android.permission.INTERNET`). It is a normal Android permission, granted automatically at install time — there is no prompt to accept and nothing to switch on manually in Settings. It is required because everything the app does — tunnel client, remote shell, file transfer, desktop viewing — rides one TCP connection to the server; without network access it cannot connect at all.
+
+Beyond that, the app **requests no sensitive permissions at all**: no accessibility service, no screen capture/recording, no storage/files access, no camera, no microphone, no location, no contacts, no overlay (draw over other apps), no notifications, and no foreground service. In other words, it cannot see or control your phone's own screen; it can only connect to the server you enter and view or operate a computer that has agreed to share.
+
+Two practical notes:
+
+- If a firewall, VPN, or data-saver on the phone can restrict networking per app, allow this app network access, or it will not be able to reach the server.
+- The app has no foreground service, so Android's or your ROM's battery optimization may pause or kill it in the background, dropping the tunnel connection. To keep the phone connected as a tunnel client, keep the app in the foreground; if your system allows it, you can also exempt the app from battery optimization / allow background activity in system Settings. Where that setting lives and how well it works varies by ROM.
+
 ## 安全说明 · Security Notes
 
 - **远程 shell 权限很大：拿到 token 的人可以在每一台已连接的客户端上执行命令、移动文件、（在对方开启共享时）看屏幕。**把 token 当 root 密码对待：够长、随机、不分享、不提交到仓库、泄露就立刻轮换（服务端和所有客户端、操作端一起换新 token 并重启）。
