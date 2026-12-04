@@ -300,11 +300,11 @@ def main(argv):
         for folder, size in ANDROID_MIPMAPS:
             scaled = logo.resize(size)
             write(os.path.join(target, folder, "ic_launcher.png"),
-                  scaled.png_bytes(with_alpha=False))
+                  scaled.png_bytes(with_alpha=True))
             write(os.path.join(target, folder, "ic_launcher_round.png"),
                   circle_masked(scaled).png_bytes(with_alpha=True))
         write(os.path.join(target, "drawable-nodpi", "logo.png"),
-              logo.resize(256).png_bytes(with_alpha=False))
+              logo.resize(256).png_bytes(with_alpha=True))
         write(os.path.join(target, "drawable-nodpi", "ic_launcher_foreground.png"),
               adaptive_foreground(logo).png_bytes(with_alpha=True))
     else:

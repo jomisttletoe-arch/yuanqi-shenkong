@@ -106,7 +106,7 @@ val generateLauncherIcons by tasks.registering {
         }
 
         for ((folder, size) in mipmapSizes) {
-            write(scaled(size, BufferedImage.TYPE_INT_RGB), "$folder/ic_launcher.png")
+            write(scaled(size, BufferedImage.TYPE_INT_ARGB), "$folder/ic_launcher.png")
             val round = scaled(size, BufferedImage.TYPE_INT_ARGB)
             val g = round.createGraphics()
             g.composite = AlphaComposite.DstIn
@@ -115,9 +115,9 @@ val generateLauncherIcons by tasks.registering {
             write(round, "$folder/ic_launcher_round.png")
         }
         // In-app branding image.
-        write(scaled(256, BufferedImage.TYPE_INT_RGB), "drawable-nodpi/logo.png")
+        write(scaled(256, BufferedImage.TYPE_INT_ARGB), "drawable-nodpi/logo.png")
         // Adaptive-icon foreground: logo at 340x340 centred on a
-        // transparent 432x432 canvas (background is a colour resource).
+        // transparent 432x432 canvas; adaptive background is transparent too.
         val foreground = BufferedImage(432, 432, BufferedImage.TYPE_INT_ARGB)
         val g = foreground.createGraphics()
         g.setRenderingHint(
