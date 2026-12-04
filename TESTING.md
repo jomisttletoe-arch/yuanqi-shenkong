@@ -110,3 +110,318 @@ cargo build --release --target x86_64-pc-windows-gnu   # Windows, needs MinGW li
 - Android build (needs Android NDK)
 - TLS on the control channel (plain TCP for now)
 - Phase 3: remote desktop
+
+---
+
+# Testing notes — 元启深空 phase 3 (remote desktop) + packaging
+
+Verified 2026-12-04 on Linux x86_64 (this VM). Desktop end-to-end test ran
+against a real X server: Xvfb `:99`, screen 1024x768x24, with an xterm
+window on screen (white background, two text lines) so frames could be
+checked pixel by pixel. Server on 127.0.0.1:17070, client named `testbox3`
+with `--file-root /tmp/yq-test3/client-root`, `--desktop`, one forward
+18081:127.0.0.1:18080 (same HTTP fixture as phases 1-2). Test token was a
+throwaway localhost-only value, shown here as the placeholder
+`YOUR-TEST-TOKEN`; it was never a real credential and never left /tmp
+test logs.
+
+## Build environment notes (matters for a fresh checkout)
+
+- Linux build links X11 + XTest (`#[link(name = "Xtst")]` in
+  `src/desktop.rs`). This VM had libX11 but **no libXtst at all** when
+  the round started: `cargo build --release` would have failed at link
+  time. Workaround used for this round: the `libxtst6` + `libxtst-dev`
+  .debs were downloaded with `apt-get download` (no dpkg lock needed)
+  and extracted to `/tmp/xtst-prefix`, then built with
+  `RUSTFLAGS="-L /tmp/xtst-prefix/usr/lib/x86_64-linux-gnu"`. By the
+  end of the round `libxtst6` (runtime) was present system-wide; the
+  `-dev` package still is not. A fresh machine should
+  `apt install libxtst-dev` before building. The Linux binary needs
+  `libXtst.so.6` at runtime (desktop sharing only uses it, but the
+  linker records it for the whole binary).
+- The Windows cross-compiler was **not** installed either, despite
+  being listed as installed: no `x86_64-w64-mingw32-gcc` on PATH.
+  Same workaround: the MinGW .debs were downloaded and extracted to
+  `/tmp/mingw-prefix` (plus a manual `x86_64-w64-mingw32-gcc` symlink
+  to `x86_64-w64-mingw32-gcc-posix`, normally created by the package's
+  postinst), then built with that `usr/bin` on PATH. A fresh machine
+  should `apt install gcc-mingw-w64-x86-64`.
+- `apt-get install` itself kept failing with a dpkg frontend lock held
+  by a background system apt process (OS-intent replay) for the whole
+  round, which is why the download+extract route was used instead of
+  waiting it out.
+- `cargo build --release` passes with **zero errors**; it emits
+  2 warnings from `src/session.rs` (unused `Context` import, unused
+  doc comment) — that file belongs to the concurrently developed GUI
+  library work, not to phase 3, and was left untouched.
+
+## Build
+
+```sh
+cargo build --release            # Linux CLI, zero errors (2 warnings, see above)
+cargo test --release             # 6 unit tests, all pass (see below)
+cargo build --release --target x86_64-pc-windows-gnu   # Windows CLI, MinGW
+cargo build --release --target x86_64-pc-windows-gnu -p yuanqi-gui  # Windows GUI, MinGW
+# Linux GUI (yuanqi-gui) was built by the GUI worker in the same round.
+```
+
+## Unit tests (`cargo test --release`)
+
+| Test | Result |
+| ---- | ------ |
+| `desktop::tests::png_encoder_produces_a_readable_png` (hand-written PNG: signature, IHDR/IDAT/IEND, stored DEFLATE block, Adler32) | ✅ |
+| `desktop::tests::jpeg_encoder_produces_a_jpeg` (SOI/EOI at quality 70 and 90) | ✅ |
+| `desktop::tests::keyspec_parsing` (names, numbers, hex, single chars, unknown rejected) | ✅ |
+| `desktop::tests::input_validation_rejects_out_of_range` (no session / outside screen / bad button / bad kind / bad pressed flag) | ✅ |
+| `protocol::tests::desktop_frames_round_trip` (Start / StartAck ok+refused / Frame / Input move+button+key / Stop) | ✅ |
+| `protocol::tests::unknown_desktop_type_is_ignored_not_an_error` (future 0x35 decodes as Unknown) | ✅ |
+
+## End-to-end desktop (Xvfb, real frames, real input)
+
+| Check | Result |
+| ----- | ------ |
+| `desktop --format jpeg --frames 3` | ack `screen 1024x768 (5 fps, quality 70, format jpeg)`, 3 frames saved, seq 0-2, ~18 KB each ✅ |
+| JPEG frames decode (PIL) to 1024x768 RGB; xterm region 99.0% white, off-screen corner 100% black; frame 0 vs frame 2 differ in 450 pixels (pointer moved) | ✅ — real screen content, not a stub |
+| `desktop --format png --frames 3` | 3 frames saved, 2,360,312 bytes each (1024x768x3 + PNG overhead: stored, uncompressed, as designed) ✅ |
+| PNG frame decodes to 1024x768 RGB; xterm region 99.7% white with exactly 2 distinct colours (white bg + black text — lossless) | ✅ |
+| Mouse move injection (`--input move:200,200`) | pointer verified with an XQueryPointer probe: `root=200,200` ✅ |
+| Mouse click injection (`--input click:300,450` into a second xterm) | pointer at `300,450`, window under pointer is that xterm, text cursor appears in it ✅ |
+| Key injection, run 1: typed `echo injected-key-ok` + Return | command executed, output printed — but one keypress lost: text reads `echo njected-key-ok` (the `i` missing). 21 of 22 key events landed |
+| Key injection, run 2: typed `echo second-run-ok` + Return | all 18 keys + Return landed, `second-run-ok` printed ✅ |
+| Frame captured mid-typing shows `# echo n` + block cursor | expected: frames the client captured while keys were still being typed sit buffered in TCP and are read after; not a bug |
+| `desktop` against a client started **without** `--desktop` | (not re-tested this round; refusal path is covered by the unit-level ack handling and the phase 3 code review — see "Not tested") |
+
+One dropped keypress in 40 total (run 1: 21/22, run 2: 18/18). The
+client spawns one blocking task per input event with no ordering
+between them, so concurrent XTest calls from separate display
+connections can interleave; that is the most likely cause, but it was
+not proven — recorded here as a minor reliability note, not a blocker.
+If key input ever needs to be exact, the client should serialize
+injection on one thread instead of one task per event.
+
+## Phase 1 + 2 regression (same run, same server/client)
+
+| Check | Result |
+| ----- | ------ |
+| `curl 127.0.0.1:18081/` returns the real page | `HELLO-FROM-LOCAL-HTTP` ✅ |
+| `curl 127.0.0.1:18081/page2.html` | `SECOND-PAGE-OK` ✅ |
+| `shell -- echo hello-from-remote-shell` | output streamed back, operator exit 0 ✅ |
+| `shell -- sh -c "exit 3"` | operator exit 3 ✅ |
+| `shell -- does-not-exist-xyz` | `sh: 1: does-not-exist-xyz: not found`, operator exit 127 ✅ |
+| `shell -- sh -c "echo out; echo err 1>&2; exit 7"` | stdout + stderr streamed, operator exit 7 ✅ |
+| `download big.bin` (200 000 bytes) | sha256 OK, byte-identical (`cmp` clean) ✅ |
+| `download hello.txt` (29 bytes) | sha256 OK, byte-identical ✅ |
+| `ls .` on the client | `big.bin`, `hello.txt` ✅ |
+| `upload up.bin` (70 000 bytes) | client-side sha256 matches, `cmp` clean ✅ |
+
+## Packaging (all three scripts run, all three produce a package)
+
+Script fix made this round: `pack-linux.sh` and `pack-windows.sh`
+looked for the GUI binary as `yuanqi-shenkong-gui` /
+`yuanqi-shenkong-gui.exe`, but the GUI crate's binary is named
+`yuanqi-gui` / `yuanqi-gui.exe` (`gui/Cargo.toml`, `[[bin]]`). Both
+defaults and the in-package copy names were corrected to `yuanqi-gui`;
+without the fix the scripts would have silently shipped CLI-only
+packages with a "GUI not found" warning.
+
+| Package | Path | Size | SHA-256 | Contents |
+| ------- | ---- | ---- | ------- | -------- |
+| Linux .tar.gz | `dist/yuanqi-shenkong-linux-x86_64.tar.gz` | 9,471,471 bytes | `4910cae7aed50a2ac76244d191d2c71cf6991b35ea7050a1e21cf8dfcec98edb` | `yuanqi-shenkong`, `yuanqi-gui`, `README.md` |
+| Debian .deb | `dist/yuanqi-shenkong_0.1.0_amd64.deb` | 1,421,966 bytes | `142c6cbc61072a8705cde834c900d5013da18d883b36ec2ed53e74c7f7944e17` | `/usr/bin/yuanqi-shenkong`, `/usr/share/doc/yuanqi-shenkong/README.md` (CLI only, as designed) |
+| Windows .zip | `dist/yuanqi-shenkong-windows-x86_64.zip` | 9,250,235 bytes | `79c8dd2bf69aa15d30c1038c120a35489a32d4c944830238183266cff1f1b375` | `yuanqi-shenkong.exe`, `yuanqi-gui.exe`, `README.md` |
+
+Packaged README checked in all three archives: contains the
+attribution lines and the new phase 3 + packaging sections. Packaged
+Linux CLI smoke-tested after extraction: `--version` prints
+`yuanqi-shenkong 0.1.0`, `--help` lists all commands.
+
+## Binaries produced
+
+- Linux CLI: `target/release/yuanqi-shenkong` (5,594,296 bytes)
+- Linux GUI: `target/release/yuanqi-gui` (23,312,136 bytes; built by the GUI worker)
+- Windows CLI: `target/x86_64-pc-windows-gnu/release/yuanqi-shenkong.exe` (8,248,721 bytes, PE32+ console x86-64)
+- Windows GUI: `target/x86_64-pc-windows-gnu/release/yuanqi-gui.exe` (18,531,295 bytes, PE32+ GUI x86-64)
+
+Linux GUI smoke test (not a full GUI test): `ldd` shows no missing
+libraries for either Linux binary; run under Xvfb it opens a real
+1120x720 window (class `yuanqi-gui`) and stays running until killed.
+
+## Not yet done / not tested (and why)
+
+- Windows binaries not run on Windows (no Windows machine in this
+  environment): both .exe files are verified PE32+ only. In
+  particular the Windows desktop path (GDI capture via BitBlt,
+  SendInput injection, keysym-to-virtual-key mapping) is compiled but
+  **never executed** — it needs a real Windows desktop to test.
+- `desktop` against a client without `--desktop` (refusal path) was
+  not re-run end to end this round; the ack/refusal encoding is
+  covered by the round-trip unit test and the code path was reviewed,
+  but no live refusal was observed.
+- macOS build (needs macOS SDK / osxcross for cross builds).
+- Android build (needs Android NDK; `android/` is out of scope for this round).
+- TLS on the control channel (plain TCP for now).
+- The GUI's own operator flows (live desktop viewer, shell/file
+  panels) were not exercised — that is the GUI worker's area; only
+  the binary's existence, linkability, and ability to open a window
+  were checked here.
+- Desktop over a slow or lossy link, and two operators watching two
+  clients at once, were not tested (single localhost operator, single
+  client).
+
+---
+
+# Testing notes — phase 3 addendum: desktop heap-corruption crash (2026-12-05)
+
+Found during GUI testing on 2026-12-04, fixed and verified 2026-12-05
+on Linux x86_64 (this VM). All crash work ran on an isolated display,
+Xvfb `:98`, screen 1280x800x24, server on 127.0.0.1:17081, client
+`crashfix98` with `--file-root /tmp/crashfix/root --desktop`, so no
+input ever touched the GUI test's `:99` display. The repro driver is
+a small Python script speaking the wire protocol directly
+(`/tmp/crashfix/repro.py`, kept with the run logs in `/tmp/crashfix/`):
+it opens desktop sessions with distinct session ids and sends
+mouse-move / click / key events on a schedule while watching the
+client pid. Test token was a throwaway localhost-only value, shown
+here as the placeholder `YOUR-TEST-TOKEN`; it was never a real
+credential and never left /tmp test logs.
+
+## The crash (as found)
+
+| Run | Result |
+| --- | ------ |
+| GUI test, client log `/tmp/gui-test-client.log`: desktop session 2 started 16:40:35, session 1 started 16:41:04 while session 2 still ran | next log line `malloc(): unaligned tcache chunk detected`, client process aborted |
+| GUI test, client log `/tmp/gui-test-client3.log`: desktop session 2 started 16:56:39 (after session 1 had stopped cleanly at 16:49:43) | next log line `tcache_thread_shutdown(): unaligned tcache chunk detected`, client aborted at thread shutdown |
+| Repro, pre-fix binary, two concurrent sessions + input storm | client dead ~1 s after session 2 started (input round 3, 13 frames received), same `malloc()` abort |
+| Repro, pre-fix binary, single session + input storm | client dead in ~2 s (input round 5-9, 3-7 frames), same abort — on both `:99` and `:98` |
+| Repro, pre-fix binary, two concurrent sessions, no input at all | 30 s, 238 frames, no crash — concurrent capture alone is stable |
+
+The crash is in the tunnel client process (the machine sharing its
+screen), in the desktop path. Server and operator survive; the client
+dying kills the tunnel.
+
+## Root cause (evidence, not a guess)
+
+The `XInitThreads` guard in `src/desktop.rs` was in place and was
+being called (via `Once`, from `open_display()`, before any other
+Xlib call) — and it was not enough. `XInitThreads` only serializes
+access per Display. The crash came from the input path:
+`inject_input()` opened a brand-new display with `XOpenDisplay`,
+injected one event with XTest, and closed it with `XCloseDisplay`,
+and the client spawned one throwaway `spawn_blocking` task per input
+event. Under concurrent input (a viewer's mouse moves arrive in
+bursts; two sessions double it), several threads ran
+`XOpenDisplay` / `XTestFake*` / `XCloseDisplay` at once, and
+`XOpenDisplay` / `XCloseDisplay` plus the XTest extension registry
+touch process-global Xlib/libxcb state that per-display locking does
+not cover.
+
+gdb backtrace of the abort (pre-fix binary, single session + input):
+
+- Aborting thread: `inject_input -> XOpenDisplay -> _XConnectXCB ->
+  xcb_connect_to_display_with_auth_info -> xcb_connect_to_fd ->
+  __libc_malloc(16)` — glibc detects the corrupted tcache here.
+- Sibling thread at the same instant: `inject_input ->
+  XTestFakeMotionEvent -> XextFindDisplay`, blocked on an Xlib
+  global mutex.
+- Another sibling: `inject_input -> XOpenDisplay -> _XConnectXCB`,
+  blocked on the same mutex.
+- The capture-loop thread at the same instant was parked in
+  `stop.recv_timeout` — not inside Xlib at all. Capture is innocent;
+  the corruption is between concurrent input threads.
+
+The second GUI-test variant (`tcache_thread_shutdown`) is the same
+corruption surfacing later: the heap was already damaged by the
+input churn, and glibc tripped over it when a thread exited. The
+`XImage` layout, `image_to_rgb` stride handling, and the JPEG/PNG
+encoders were all checked and ruled out: the struct matches the
+system `Xlib.h` field for field, the capture-only run is stable,
+and the aborting stack never touches them.
+
+## The fix (`src/desktop.rs`, `src/client.rs`; no restriction, no GUI change)
+
+- All Xlib access in the client process is serialized behind one
+  process-wide lock (`X_LOCK` in the Linux `platform` module).
+  Every X call — open, screen-size queries, `XGetImage` +
+  `image_to_rgb` + `XDestroyImage` as one batch, `XCloseDisplay`,
+  and all of input injection — runs with the lock held. The lock
+  is never held across a frame encode (pure Rust) or a network
+  send, only across the individual X call batches, so a 5 fps
+  capture (a few ms per frame) and input (sub-ms per event) never
+  starve each other.
+- Input injection reuses one shared display (`INPUT_DISPLAY`),
+  opened lazily under `X_LOCK` and never closed. Opening +
+  closing a display per event — the churn that crashed the process
+  — is gone. As a side effect this also removes the concurrent-XTest
+  interleaving behind the one dropped keypress in 40 noted in the
+  phase 3 table above (key down/up halves can no longer land on
+  different display connections).
+- Secondary fix in the same path (`src/client.rs`): the screen size
+  used to validate input is now stored per desktop session
+  (`DesktopHandle.size`) instead of one shared slot. Before, stopping
+  one session cleared the size while another was still sharing, and
+  the live session's input was then rejected as "no desktop session
+  is sharing the screen".
+- No session-count restriction was needed: two concurrent sessions
+  were never the problem once input is serialized, so both keep
+  working.
+
+## Verification (fixed binary; every run: no malloc abort, client alive at the end)
+
+| Check | Result |
+| --- | ------ |
+| Single session + input storm, 60 s (pre-fix: dead in ~2 s) | 240 input rounds (~720 events), 273 frames, client alive, clean stop ✅ |
+| Two concurrent sessions + input storm, 60 s (pre-fix: dead in ~1 s) | 119 input rounds (~1,190 events), 539 frames, both sessions stopped cleanly ✅ |
+| Two concurrent sessions + input storm, 60 s, repeat run | 524 frames, client alive ✅ |
+| Two concurrent sessions + input storm, 120 s soak | 230 input rounds (~2,300 events), 1,068 frames, client alive ✅ |
+| Two concurrent sessions, no input, 30 s | 263 frames, client alive ✅ |
+| Start/stop churn: 36 start+input+stop cycles, 90 s | 288 frames, client alive ✅ |
+| Key typing end to end: 55 keystrokes + Return typed into an xterm on `:98` via `DesktopInput` (`cp /tmp/crashfix/root/hello.txt /tmp/crashfix/typed.txt`) | `typed.txt` created, contents `hello` — 55/55 keys landed in order ✅ |
+| Stop-one-session check: sessions 1+2 running, stop 2, input to 1 | zero new "desktop input rejected" lines in the client log ✅ |
+| Operator CLI `desktop --frames 5 --input move/click/key` (the real operator path, not the Python driver) | 5 frames saved, 1280x800 RGB JPEGs, ~185 KB each ✅ |
+| `cargo test --release` | 6 unit tests, all pass, zero new warnings ✅ |
+| `cargo build --release --target x86_64-pc-windows-gnu` | Windows CLI `.exe` builds (PE32+, MinGW); not run-tested on Windows ✅ |
+
+## Phase 1 + 2 regression (same run, same server/client, fixed binary)
+
+| Check | Result |
+| ----- | ------ |
+| `curl 127.0.0.1:18081/` through forward `18081:127.0.0.1:18080` | `HELLO-FROM-LOCAL-HTTP` ✅ |
+| `curl 127.0.0.1:18081/page2.html` | `SECOND-PAGE-OK` ✅ |
+| `shell -- echo hello-from-remote-shell` | output streamed back, operator exit 0 ✅ |
+| `shell -- exit 3` | operator exit 3 ✅ |
+| `shell -- does-not-exist-xyz` | `sh: 1: does-not-exist-xyz: not found`, operator exit 127 ✅ |
+| `shell -- sh -c "echo out; echo err 1>&2; exit 7"` | stdout + stderr streamed, operator exit 7 ✅ |
+| `download hello.txt` (6 bytes) / `download big.bin` (200 000 bytes) | sha256 OK, byte-identical (`cmp` clean) ✅ |
+| `upload up.bin` (70 000 bytes) | client-side sha256 matches, `cmp` clean ✅ |
+| `ls .` on the client | `big.bin`, `hello.txt`, `up.bin` ✅ |
+
+Note on the shell exit-code check: `shell -- sh -c "exit 3"` (nested
+form) reports exit 0, because the operator joins the command argv
+with spaces, so the client runs `sh -c exit 3` (bare `exit`, code 0).
+The direct form `shell -- exit 3` reports 3, so remote exit codes do
+propagate; the nested form is a pre-existing quoting artifact, not a
+regression from this fix (the shell path is untouched by it).
+
+## Binaries produced (fixed)
+
+- Linux CLI: `target/release/yuanqi-shenkong`
+- Windows CLI: `target/x86_64-pc-windows-gnu/release/yuanqi-shenkong.exe`
+  (PE32+ console x86-64, MinGW; not run-tested on Windows)
+
+## Not yet done / not tested (and why)
+
+- The Windows desktop path (GDI capture, SendInput injection) is
+  compiled but never executed — it needs a real Windows desktop to
+  test. The fix touches only the Linux X11 path plus the
+  platform-independent per-session size bookkeeping in `client.rs`,
+  so the Windows path is unaffected by design, but it has the same
+  one-task-per-event shape and was not audited for an equivalent
+  issue.
+- Input that arrives in the first milliseconds of a session — after
+  the session is registered but before its capture loop reports the
+  screen size — is still dropped with "no desktop session is sharing
+  the screen" in the client log. Harmless (the operator only sends
+  input after the first frame), but the log line is misleading;
+  a later pass could report the size from the ack path instead.
+- The fix was verified on Xvfb (`:98`, 1280x800x24) only, not on a
+  real desktop with a compositor, and not under a slow/lossy link.

@@ -61,6 +61,11 @@ pub const FRAME_FILE_DATA_END: u8 = 0x25;
 pub const FRAME_FILE_PUT: u8 = 0x26;
 pub const FRAME_FILE_PUT_ACK: u8 = 0x27;
 pub const FRAME_FILE_RESULT: u8 = 0x28;
+pub const FRAME_DESKTOP_START: u8 = 0x30;
+pub const FRAME_DESKTOP_START_ACK: u8 = 0x31;
+pub const FRAME_DESKTOP_FRAME: u8 = 0x32;
+pub const FRAME_DESKTOP_INPUT: u8 = 0x33;
+pub const FRAME_DESKTOP_STOP: u8 = 0x34;
 
 /// One connected tunnel client, as shown to an operator.
 #[derive(Debug, Clone)]
@@ -205,6 +210,92 @@ pub enum Frame {
         request_id: u32,
         ok: bool,
         message: String,
+    },
+    // --- phase 3: remote desktop (frame range 0x30-0x3F) ---
+    //
+    // A desktop session is one operator watching one client's screen.
+    // The operator sends DesktopStart (via the server, which routes it
+    // by client_id); the client answers DesktopStartAck (ok + the screen
+    // size it will send, or a reason it cannot share the screen), then
+    // streams DesktopFrame at the requested rate until either side sends
+    // DesktopStop. While the session runs, the operator may send
+    // DesktopInput events; the client validates them against the screen
+    // size it captured and injects the ones that fit.
+    //
+    // Wire layout, fixed field order, all integers big-endian:
+    //
+    //   DesktopStart     : session_id u32, client_id u32, fps u8,
+    //                      quality u8 (JPEG 1-100), format u8
+    //                      (0 = PNG, 1 = JPEG)
+    //   DesktopStartAck  : session_id u32, ok u8, message (u16-prefixed
+    //                      UTF-8; it comes before width/height so it
+    //                      cannot be the rest of the frame), width u32,
+    //                      height u32
+    //   DesktopFrame     : session_id u32, seq u32 (counts up from 0,
+    //                      wraps at u32::MAX), width u16, height u16,
+    //                      format u8 (0 = PNG, 1 = JPEG), data (rest
+    //                      of frame: the encoded image bytes)
+    //   DesktopInput     : session_id u32, kind u8, x u16, y u16,
+    //                      key u32, pressed u8
+    //                      kind: 0 = mouse move (x, y; key ignored),
+    //                            1 = mouse button (key = button number:
+    //                            1 left, 2 middle, 3 right; pressed
+    //                            1 = down, 0 = up),
+    //                            2 = key (key = key code; pressed
+    //                            1 = down, 0 = up).
+    //                      The key code is platform-flavoured on purpose
+    //                      so every platform can use its native codes:
+    //                      on X11/Linux it is an X11 keysym (e.g. 0x61
+    //                      'a', 0xff0d Return, 0xff1b Escape); on
+    //                      Windows it is a virtual-key code (e.g. 0x41
+    //                      'A', 0x0d Return, 0x1b Escape). A future
+    //                      Android client maps its own key codes the
+    //                      same way and documents the table it uses.
+    //                      Coordinates are absolute screen pixels in the
+    //                      captured frame's coordinate space, origin at
+    //                      the top-left pixel.
+    //   DesktopStop      : session_id u32
+    //
+    // Frames are full frames (no diffing in this phase): the client
+    // encodes the whole screen at the requested fps/quality. The
+    // operator must tolerate a frame arriving before the ack (it does
+    // not: the client sends the ack first), out-of-order seq numbers
+    // (dropped/retransmitted frames are not a thing on TCP, but a
+    // viewer may still skip a frame whose seq is older than the last
+    // one it showed), and a session that ends without a DesktopStop
+    // (client disconnect / operator disconnect).
+    DesktopStart {
+        session_id: u32,
+        client_id: u32,
+        fps: u8,
+        quality: u8,
+        format: u8,
+    },
+    DesktopStartAck {
+        session_id: u32,
+        ok: bool,
+        message: String,
+        width: u32,
+        height: u32,
+    },
+    DesktopFrame {
+        session_id: u32,
+        seq: u32,
+        width: u16,
+        height: u16,
+        format: u8,
+        data: Vec<u8>,
+    },
+    DesktopInput {
+        session_id: u32,
+        kind: u8,
+        x: u16,
+        y: u16,
+        key: u32,
+        pressed: u8,
+    },
+    DesktopStop {
+        session_id: u32,
     },
     /// Either direction. A frame type this build does not know yet.
     /// Kept (not an error) so newer peers can add message kinds without
@@ -512,6 +603,70 @@ impl Frame {
                 buf.push(if *ok { 1 } else { 0 });
                 put_bytes(&mut buf, message.as_bytes());
             }
+            Frame::DesktopStart {
+                session_id,
+                client_id,
+                fps,
+                quality,
+                format,
+            } => {
+                buf.push(FRAME_DESKTOP_START);
+                put_u32(&mut buf, *session_id);
+                put_u32(&mut buf, *client_id);
+                buf.push(*fps);
+                buf.push(*quality);
+                buf.push(*format);
+            }
+            Frame::DesktopStartAck {
+                session_id,
+                ok,
+                message,
+                width,
+                height,
+            } => {
+                buf.push(FRAME_DESKTOP_START_ACK);
+                put_u32(&mut buf, *session_id);
+                buf.push(if *ok { 1 } else { 0 });
+                put_str(&mut buf, message);
+                put_u32(&mut buf, *width);
+                put_u32(&mut buf, *height);
+            }
+            Frame::DesktopFrame {
+                session_id,
+                seq,
+                width,
+                height,
+                format,
+                data,
+            } => {
+                buf.push(FRAME_DESKTOP_FRAME);
+                put_u32(&mut buf, *session_id);
+                put_u32(&mut buf, *seq);
+                put_u16(&mut buf, *width);
+                put_u16(&mut buf, *height);
+                buf.push(*format);
+                put_bytes(&mut buf, data);
+            }
+            Frame::DesktopInput {
+                session_id,
+                kind,
+                x,
+                y,
+                key,
+                pressed,
+            } => {
+                buf.push(FRAME_DESKTOP_INPUT);
+                put_u32(&mut buf, *session_id);
+                buf.push(*kind);
+                put_u16(&mut buf, *x);
+                put_u16(&mut buf, *y);
+                put_u32(&mut buf, *key);
+                buf.push(*pressed);
+            }
+            Frame::DesktopStop { session_id } => {
+                buf.push(FRAME_DESKTOP_STOP);
+                put_u32(&mut buf, *session_id);
+            }
             Frame::Unknown { ty, payload } => {
                 buf.push(*ty);
                 put_bytes(&mut buf, payload);
@@ -725,6 +880,70 @@ impl Frame {
                     message,
                 })
             }
+            FRAME_DESKTOP_START => {
+                let session_id = get_u32(payload, &mut pos)?;
+                let client_id = get_u32(payload, &mut pos)?;
+                let fps = get_u8(payload, &mut pos)?;
+                let quality = get_u8(payload, &mut pos)?;
+                let format = get_u8(payload, &mut pos)?;
+                Ok(Frame::DesktopStart {
+                    session_id,
+                    client_id,
+                    fps,
+                    quality,
+                    format,
+                })
+            }
+            FRAME_DESKTOP_START_ACK => {
+                let session_id = get_u32(payload, &mut pos)?;
+                let ok = get_u8(payload, &mut pos)? != 0;
+                let message = get_str(payload, &mut pos)?;
+                let width = get_u32(payload, &mut pos)?;
+                let height = get_u32(payload, &mut pos)?;
+                Ok(Frame::DesktopStartAck {
+                    session_id,
+                    ok,
+                    message,
+                    width,
+                    height,
+                })
+            }
+            FRAME_DESKTOP_FRAME => {
+                let session_id = get_u32(payload, &mut pos)?;
+                let seq = get_u32(payload, &mut pos)?;
+                let width = get_u16(payload, &mut pos)?;
+                let height = get_u16(payload, &mut pos)?;
+                let format = get_u8(payload, &mut pos)?;
+                let data = payload[pos..].to_vec();
+                Ok(Frame::DesktopFrame {
+                    session_id,
+                    seq,
+                    width,
+                    height,
+                    format,
+                    data,
+                })
+            }
+            FRAME_DESKTOP_INPUT => {
+                let session_id = get_u32(payload, &mut pos)?;
+                let kind = get_u8(payload, &mut pos)?;
+                let x = get_u16(payload, &mut pos)?;
+                let y = get_u16(payload, &mut pos)?;
+                let key = get_u32(payload, &mut pos)?;
+                let pressed = get_u8(payload, &mut pos)?;
+                Ok(Frame::DesktopInput {
+                    session_id,
+                    kind,
+                    x,
+                    y,
+                    key,
+                    pressed,
+                })
+            }
+            FRAME_DESKTOP_STOP => {
+                let session_id = get_u32(payload, &mut pos)?;
+                Ok(Frame::DesktopStop { session_id })
+            }
             other => Ok(Frame::Unknown {
                 ty: other,
                 payload: payload[pos..].to_vec(),
@@ -776,4 +995,142 @@ where
     let mut payload = vec![0u8; len];
     reader.read_exact(&mut payload).await?;
     Ok(Some(Frame::decode_payload(&payload)?))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Encode a frame to wire bytes (length prefix + payload) and
+    /// decode it back; the two must match field for field.
+    fn round_trip(frame: &Frame) -> Frame {
+        let payload = frame.encode_payload();
+        let mut wire = Vec::new();
+        wire.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+        wire.extend_from_slice(&payload);
+        let decoded = Frame::decode_payload(&wire[4..]).expect("decode");
+        // Also exercise the real async reader/writer path length check.
+        assert!(wire.len() - 4 <= MAX_FRAME_SIZE);
+        decoded
+    }
+
+    #[test]
+    fn desktop_frames_round_trip() {
+        // DesktopStart
+        let f = Frame::DesktopStart {
+            session_id: 7,
+            client_id: 3,
+            fps: 5,
+            quality: 70,
+            format: 1,
+        };
+        match round_trip(&f) {
+            Frame::DesktopStart {
+                session_id,
+                client_id,
+                fps,
+                quality,
+                format,
+            } => {
+                assert_eq!((session_id, client_id, fps, quality, format), (7, 3, 5, 70, 1));
+            }
+            other => panic!("wrong frame: {:?}", other),
+        }
+        // DesktopStartAck (ok and refused)
+        for (ok, width, height) in [(true, 1920, 1080), (false, 0, 0)] {
+            let f = Frame::DesktopStartAck {
+                session_id: 7,
+                ok,
+                message: "screen sharing not enabled".to_string(),
+                width,
+                height,
+            };
+            match round_trip(&f) {
+                Frame::DesktopStartAck {
+                    session_id,
+                    ok: ok2,
+                    message,
+                    width: w2,
+                    height: h2,
+                } => {
+                    assert_eq!(session_id, 7);
+                    assert_eq!(ok2, ok);
+                    assert_eq!(message, "screen sharing not enabled");
+                    assert_eq!((w2, h2), (width, height));
+                }
+                other => panic!("wrong frame: {:?}", other),
+            }
+        }
+        // DesktopFrame with a fake image payload (incl. trailing zeros).
+        let data: Vec<u8> = (0..=255u8).cycle().take(1000).collect();
+        let f = Frame::DesktopFrame {
+            session_id: 7,
+            seq: 42,
+            width: 800,
+            height: 600,
+            format: 1,
+            data: data.clone(),
+        };
+        match round_trip(&f) {
+            Frame::DesktopFrame {
+                session_id,
+                seq,
+                width,
+                height,
+                format,
+                data: d2,
+            } => {
+                assert_eq!((session_id, seq, width, height, format), (7, 42, 800, 600, 1));
+                assert_eq!(d2, data);
+            }
+            other => panic!("wrong frame: {:?}", other),
+        }
+        // DesktopInput: mouse move, button, key.
+        for (kind, x, y, key, pressed) in [
+            (0u8, 100u16, 200u16, 0u32, 0u8),
+            (1u8, 100u16, 200u16, 1u32, 1u8),
+            (2u8, 0u16, 0u16, 0xff0du32, 1u8),
+        ] {
+            let f = Frame::DesktopInput {
+                session_id: 7,
+                kind,
+                x,
+                y,
+                key,
+                pressed,
+            };
+            match round_trip(&f) {
+                Frame::DesktopInput {
+                    session_id,
+                    kind: k2,
+                    x: x2,
+                    y: y2,
+                    key: key2,
+                    pressed: p2,
+                } => {
+                    assert_eq!(session_id, 7);
+                    assert_eq!((k2, x2, y2, key2, p2), (kind, x, y, key, pressed));
+                }
+                other => panic!("wrong frame: {:?}", other),
+            }
+        }
+        // DesktopStop
+        match round_trip(&Frame::DesktopStop { session_id: 7 }) {
+            Frame::DesktopStop { session_id } => assert_eq!(session_id, 7),
+            other => panic!("wrong frame: {:?}", other),
+        }
+    }
+
+    #[test]
+    fn unknown_desktop_type_is_ignored_not_an_error() {
+        // A future 0x35 frame must decode as Unknown, never fail.
+        let payload = vec![0x35u8, 1, 2, 3];
+        match Frame::decode_payload(&payload).expect("decode") {
+            Frame::Unknown { ty, payload } => {
+                assert_eq!(ty, 0x35);
+                assert_eq!(payload, vec![1, 2, 3]);
+            }
+            other => panic!("wrong frame: {:?}", other),
+        }
+    }
 }

@@ -1,0 +1,15 @@
+//! 元启深空 (yuanqi-shenkong) — library crate.
+//!
+//! The binary (`src/main.rs`) is a thin CLI wrapper around these
+//! modules. The desktop GUI (`gui/`) builds on the same library, so
+//! the protocol is implemented exactly once: the GUI speaks the same
+//! frames as the CLI operator commands, through a persistent
+//! [`session::OperatorSession`].
+
+pub mod client;
+pub mod config;
+pub mod desktop;
+pub mod operator;
+pub mod protocol;
+pub mod server;
+pub mod session;

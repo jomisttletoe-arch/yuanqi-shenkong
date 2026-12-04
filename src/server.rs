@@ -94,7 +94,9 @@ impl Hub {
     }
 
     /// Drop every pending operator reply entry owned by `operator_id`
-    /// (that operator disconnected; its requests are abandoned).
+    /// (that operator disconnected; its requests are abandoned). For
+    /// desktop sessions, also tell the client to stop capturing: a
+    /// dead operator must not leave a screen streaming into the void.
     async fn sweep_operator(&self, operator_id: u32) {
         let clients = self.clients.lock().await;
         for session in clients.values() {
@@ -108,6 +110,21 @@ impl Hub {
                 .lock()
                 .await
                 .retain(|_, (op, _)| *op != operator_id);
+            let mut desktop = session.desktop_pending.lock().await;
+            let gone: Vec<u32> = desktop
+                .iter()
+                .filter(|(_, (op, _))| *op == operator_id)
+                .map(|(id, _)| *id)
+                .collect();
+            for id in gone {
+                desktop.remove(&id);
+                let _ = session.tx.send(Frame::DesktopStop { session_id: id });
+                tracing::info!(
+                    "desktop session {} on client {} stopped (operator disconnected)",
+                    id,
+                    session.id
+                );
+            }
         }
     }
 }
@@ -134,6 +151,10 @@ struct Session {
     /// File requests waiting on this client:
     /// request_id -> (operator id, operator tx).
     file_pending: Mutex<HashMap<u32, (u32, PeerTx)>>,
+    /// Desktop sessions streaming from this client:
+    /// session_id -> (operator id, operator tx). Frames go only to the
+    /// operator that asked for them; nobody else ever sees a frame.
+    desktop_pending: Mutex<HashMap<u32, (u32, PeerTx)>>,
 }
 
 impl Session {
@@ -148,6 +169,7 @@ impl Session {
             peer,
             shell_pending: Mutex::new(HashMap::new()),
             file_pending: Mutex::new(HashMap::new()),
+            desktop_pending: Mutex::new(HashMap::new()),
         }
     }
 
@@ -526,6 +548,65 @@ async fn run_tunnel_loop(
                 )
                 .await;
             }
+            // --- desktop replies: frames go only to the operator that
+            // asked for this session ---
+            Frame::DesktopStartAck {
+                session_id,
+                ok,
+                message,
+                width,
+                height,
+            } => {
+                // Keep the entry when ok: frames are still coming.
+                // Drop it on failure: nothing follows.
+                relay(
+                    &session.desktop_pending,
+                    session_id,
+                    Frame::DesktopStartAck {
+                        session_id,
+                        ok,
+                        message,
+                        width,
+                        height,
+                    },
+                    !ok,
+                )
+                .await;
+            }
+            Frame::DesktopFrame {
+                session_id,
+                seq,
+                width,
+                height,
+                format,
+                data,
+            } => {
+                relay(
+                    &session.desktop_pending,
+                    session_id,
+                    Frame::DesktopFrame {
+                        session_id,
+                        seq,
+                        width,
+                        height,
+                        format,
+                        data,
+                    },
+                    false,
+                )
+                .await;
+            }
+            Frame::DesktopStop { session_id } => {
+                // The client ended the session; drop the routing entry
+                // and pass the stop on so the operator exits cleanly.
+                relay(
+                    &session.desktop_pending,
+                    session_id,
+                    Frame::DesktopStop { session_id },
+                    true,
+                )
+                .await;
+            }
             Frame::Ping => {
                 let _ = tx.send(Frame::Pong);
             }
@@ -553,6 +634,10 @@ async fn run_operator_loop(
     // In-flight uploads: request_id -> target client session, so the
     // upload chunks that follow a FilePut reach the right client.
     let mut uploads: HashMap<u32, Arc<Session>> = HashMap::new();
+    // Live desktop sessions this operator started: session_id -> the
+    // client session streaming it, so input events and the stop go to
+    // the right client.
+    let mut desktop_sessions: HashMap<u32, Arc<Session>> = HashMap::new();
     loop {
         let frame = match read_frame(reader).await {
             Ok(Some(f)) => f,
@@ -747,6 +832,93 @@ async fn run_operator_loop(
             Frame::FileDataEnd { request_id } => {
                 if let Some(session) = uploads.remove(&request_id) {
                     let _ = session.tx.send(Frame::FileDataEnd { request_id });
+                }
+            }
+            // --- desktop: start a session, forward input, stop it ---
+            Frame::DesktopStart {
+                session_id,
+                client_id,
+                fps,
+                quality,
+                format,
+            } => {
+                match hub.get(client_id).await {
+                    None => {
+                        let _ = tx.send(Frame::DesktopStartAck {
+                            session_id,
+                            ok: false,
+                            message: format!("no connected client with id {}", client_id),
+                            width: 0,
+                            height: 0,
+                        });
+                    }
+                    Some(session) => {
+                        let mut pending = session.desktop_pending.lock().await;
+                        if pending.contains_key(&session_id) {
+                            let _ = tx.send(Frame::DesktopStartAck {
+                                session_id,
+                                ok: false,
+                                message: "session id already in use on that client".to_string(),
+                                width: 0,
+                                height: 0,
+                            });
+                        } else {
+                            pending.insert(session_id, (operator_id, tx.clone()));
+                            drop(pending);
+                            desktop_sessions.insert(session_id, session.clone());
+                            tracing::info!(
+                                "operator {} starts desktop on client {} (session {}, {} fps)",
+                                peer,
+                                client_id,
+                                session_id,
+                                fps
+                            );
+                            let _ = session.tx.send(Frame::DesktopStart {
+                                session_id,
+                                client_id,
+                                fps,
+                                quality,
+                                format,
+                            });
+                        }
+                    }
+                }
+            }
+            Frame::DesktopInput {
+                session_id,
+                kind,
+                x,
+                y,
+                key,
+                pressed,
+            } => {
+                if let Some(session) = desktop_sessions.get(&session_id) {
+                    let _ = session.tx.send(Frame::DesktopInput {
+                        session_id,
+                        kind,
+                        x,
+                        y,
+                        key,
+                        pressed,
+                    });
+                }
+                // Unknown session id: stale input after a stop; ignore.
+            }
+            Frame::DesktopStop { session_id } => {
+                if let Some(session) = desktop_sessions.remove(&session_id) {
+                    // Drop the reply routing as well: the client will
+                    // still send its own DesktopStop, but nobody is
+                    // listening for it any more — and without this the
+                    // operator's exit sweep would misreport a clean
+                    // stop as a disconnect.
+                    session.desktop_pending.lock().await.remove(&session_id);
+                    let _ = session.tx.send(Frame::DesktopStop { session_id });
+                    tracing::info!(
+                        "operator {} stops desktop session {} on client {}",
+                        peer,
+                        session_id,
+                        session.id
+                    );
                 }
             }
             Frame::Ping => {

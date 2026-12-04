@@ -1,0 +1,46 @@
+#!/bin/sh
+# 元启深空 Android app — minimal Gradle launcher.
+#
+# Original code written for this project (a small replacement for the
+# stock Gradle wrapper script). It finds a Gradle 8.7 distribution under
+# $GRADLE_USER_HOME/wrapper/dists, downloads it from services.gradle.org
+# when missing, and runs it with the arguments given here.
+#
+# Usage: ./gradlew assembleDebug   (from the android/ directory)
+# Requires: curl or wget, unzip, and a JDK 17+ on PATH (or JAVA_HOME set).
+
+set -e
+APP_HOME=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+GRADLE_VERSION=8.7
+GRADLE_USER_HOME="${GRADLE_USER_HOME:-$HOME/.gradle}"
+DIST_DIR="$GRADLE_USER_HOME/wrapper/dists/gradle-$GRADLE_VERSION-bin"
+GRADLE_BIN=$(find "$DIST_DIR" -maxdepth 2 -name gradle -type f 2>/dev/null | head -n 1)
+
+if [ -z "$GRADLE_BIN" ]; then
+    echo "Downloading Gradle $GRADLE_VERSION ..."
+    TMP_ZIP=$(mktemp -t gradle-XXXXXX.zip)
+    URL="https://services.gradle.org/distributions/gradle-$GRADLE_VERSION-bin.zip"
+    if command -v curl >/dev/null 2>&1; then
+        curl -fL -o "$TMP_ZIP" "$URL"
+    elif command -v wget >/dev/null 2>&1; then
+        wget -O "$TMP_ZIP" "$URL"
+    else
+        echo "need curl or wget to download Gradle" >&2
+        exit 1
+    fi
+    mkdir -p "$DIST_DIR"
+    UNPACK_DIR=$(mktemp -d -t gradle-XXXXXX)
+    unzip -q "$TMP_ZIP" -d "$UNPACK_DIR"
+    rm -f "$TMP_ZIP"
+    mv "$UNPACK_DIR/gradle-$GRADLE_VERSION" "$DIST_DIR/gradle-$GRADLE_VERSION"
+    rmdir "$UNPACK_DIR"
+    GRADLE_BIN="$DIST_DIR/gradle-$GRADLE_VERSION/bin/gradle"
+fi
+
+if [ -n "$JAVA_HOME" ]; then
+    JAVA_EXE="$JAVA_HOME/bin/java"
+else
+    JAVA_EXE="java"
+fi
+
+exec "$GRADLE_BIN" -p "$APP_HOME" "$@"

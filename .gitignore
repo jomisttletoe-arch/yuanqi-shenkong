@@ -1,6 +1,12 @@
 # Rust build output
 /target/
 
+# Release packages (rebuilt by packaging/ scripts; binaries are not committed)
+/dist/
+
+# Machine-local Android SDK location (contains a local path)
+android/local.properties
+
 # Local config files may contain real tokens / server addresses — never commit them
 *.toml
 !Cargo.toml

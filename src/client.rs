@@ -14,6 +14,7 @@
 //! shell with a timeout and an output cap.
 
 use crate::config::Forward;
+use crate::desktop::{capture_loop, handle_input, DesktopConfig, DesktopFormat};
 use crate::protocol::{read_frame, write_frame, FileEntry, Frame, DATA_CHUNK_SIZE};
 use anyhow::{Context, Result};
 use sha2::{Digest, Sha256};
@@ -57,6 +58,42 @@ struct UploadState {
     last_chunk: Instant,
 }
 
+/// One desktop session running on this client: the stop channel for
+/// its capture loop plus the loop's task handle, plus the screen size
+/// that loop last reported. The size is per session, not shared: an
+/// earlier version kept one shared size for all sessions, so stopping
+/// one session cleared the size while another was still sharing and
+/// that session's input was then rejected as "no desktop session is
+/// sharing the screen".
+struct DesktopHandle {
+    stop_tx: std::sync::mpsc::Sender<()>,
+    task: tokio::task::JoinHandle<()>,
+    size: Arc<std::sync::Mutex<Option<(u16, u16)>>>,
+}
+
+/// Status events a client session reports, for the GUI (the CLI just
+/// logs them via `tracing`). Sent on an unbounded channel; a dropped
+/// receiver is fine — sends are best-effort.
+#[derive(Debug, Clone)]
+pub enum ClientEvent {
+    /// Resolved `server` to an address and started connecting.
+    Connecting { addr: String },
+    /// TCP connected to the server.
+    Connected { peer: String },
+    /// The server accepted our token.
+    Authenticated,
+    /// A session ended with an error; the client will reconnect.
+    SessionError { message: String },
+    /// Waiting `delay_secs` before the next reconnect attempt.
+    Reconnecting { delay_secs: u64 },
+}
+
+fn report_status(tx: &Option<mpsc::UnboundedSender<ClientEvent>>, ev: ClientEvent) {
+    if let Some(tx) = tx {
+        let _ = tx.send(ev);
+    }
+}
+
 /// Run the client forever: connect, authenticate, register forwards,
 /// serve streams, reconnect on failure.
 pub async fn run_client(
@@ -65,6 +102,21 @@ pub async fn run_client(
     forwards: Vec<Forward>,
     name: String,
     file_root: PathBuf,
+    desktop: Option<DesktopConfig>,
+) -> Result<()> {
+    run_client_with_status(server, token, forwards, name, file_root, desktop, None).await
+}
+
+/// Same as [`run_client`], but also reports [`ClientEvent`]s on
+/// `status` (used by the desktop GUI to show connection state).
+pub async fn run_client_with_status(
+    server: String,
+    token: String,
+    forwards: Vec<Forward>,
+    name: String,
+    file_root: PathBuf,
+    desktop: Option<DesktopConfig>,
+    status: Option<mpsc::UnboundedSender<ClientEvent>>,
 ) -> Result<()> {
     // The file root must exist and be canonical before any transfer.
     fs::create_dir_all(&file_root)
@@ -74,19 +126,45 @@ pub async fn run_client(
         .canonicalize()
         .with_context(|| format!("cannot resolve file root {:?}", file_root))?;
     tracing::info!("file root: {}", file_root.display());
+    if let Some(cfg) = desktop {
+        tracing::info!(
+            "desktop sharing enabled ({} fps, quality {}, format {})",
+            cfg.fps,
+            cfg.quality,
+            cfg.format.as_str()
+        );
+    }
 
     let mut delay = Duration::from_secs(1);
     let max_delay = Duration::from_secs(30);
     loop {
-        match run_session(&server, &token, &forwards, &name, &file_root).await {
+        match run_session(&server, &token, &forwards, &name, &file_root, desktop, &status).await {
             Ok(()) => {
                 // Clean session end (server closed it). Reconnect anyway.
                 tracing::info!("control connection closed; reconnecting in {:?}", delay);
+                report_status(
+                    &status,
+                    ClientEvent::SessionError {
+                        message: "control connection closed by the server".to_string(),
+                    },
+                );
             }
             Err(e) => {
                 tracing::info!("session error: {}; reconnecting in {:?}", e, delay);
+                report_status(
+                    &status,
+                    ClientEvent::SessionError {
+                        message: e.to_string(),
+                    },
+                );
             }
         }
+        report_status(
+            &status,
+            ClientEvent::Reconnecting {
+                delay_secs: delay.as_secs(),
+            },
+        );
         sleep(delay).await;
         delay = std::cmp::min(delay * 2, max_delay);
     }
@@ -99,15 +177,29 @@ async fn run_session(
     forwards: &[Forward],
     name: &str,
     file_root: &Path,
+    desktop: Option<DesktopConfig>,
+    status: &Option<mpsc::UnboundedSender<ClientEvent>>,
 ) -> Result<()> {
     // Resolve the server address (hostname or IP).
     let addr = lookup_host(server)
         .await?
         .next()
         .ok_or_else(|| anyhow::anyhow!("cannot resolve server address {:?}", server))?;
+    report_status(
+        status,
+        ClientEvent::Connecting {
+            addr: addr.to_string(),
+        },
+    );
     tracing::info!("connecting to server {}", addr);
     let stream = timeout(Duration::from_secs(10), TcpStream::connect(addr)).await??;
     let peer = stream.peer_addr()?;
+    report_status(
+        status,
+        ClientEvent::Connected {
+            peer: peer.to_string(),
+        },
+    );
     tracing::info!("connected to server {}", peer);
 
     let (mut reader, writer) = stream.into_split();
@@ -132,6 +224,7 @@ async fn run_session(
     let auth = timeout(Duration::from_secs(10), read_frame(&mut reader)).await??;
     match auth {
         Some(Frame::AuthResponse { ok, message: _ }) if ok => {
+            report_status(status, ClientEvent::Authenticated);
             tracing::info!("authenticated with server {}", peer);
         }
         Some(Frame::AuthResponse { ok: false, message }) => {
@@ -203,6 +296,15 @@ async fn run_session(
     for fwd in forwards {
         forward_map.insert(fwd.remote_port, fwd.clone());
     }
+
+    // --- phase 3: remote desktop ---
+    // Desktop sessions running on this client, by session id. Each
+    // session owns its capture loop, its stop channel, and the screen
+    // size that loop reported (used to validate input events for that
+    // session). All three are dropped when this session ends.
+    let desktop_sessions: Arc<Mutex<HashMap<u32, DesktopHandle>>> =
+        Arc::new(Mutex::new(HashMap::new()));
+    let desktop_default = desktop;
 
     // Main frame loop.
     let result = async {
@@ -457,6 +559,113 @@ async fn run_session(
                         tracing::info!("forward :{} failed: {}", remote_port, message);
                     }
                 }
+                // --- phase 3: remote desktop ---
+                Frame::DesktopStart {
+                    session_id,
+                    fps,
+                    quality,
+                    format,
+                    ..
+                } => {
+                    // Desktop sharing is opt-in: without --desktop the
+                    // client refuses, so a token holder cannot watch a
+                    // screen the owner never agreed to share.
+                    let Some(default_cfg) = desktop_default else {
+                        tracing::info!(
+                            "desktop session {} refused: sharing not enabled on this client",
+                            session_id
+                        );
+                        let _ = tx.send(Frame::DesktopStartAck {
+                            session_id,
+                            ok: false,
+                            message: "desktop sharing is not enabled on this client \
+                                (restart it with --desktop)"
+                                .to_string(),
+                            width: 0,
+                            height: 0,
+                        });
+                        continue;
+                    };
+                    let mut sessions = desktop_sessions.lock().await;
+                    if sessions.contains_key(&session_id) {
+                        let _ = tx.send(Frame::DesktopStartAck {
+                            session_id,
+                            ok: false,
+                            message: "desktop session id already in use".to_string(),
+                            width: 0,
+                            height: 0,
+                        });
+                        continue;
+                    }
+                    // The operator's fps/quality/format win over the
+                    // client's defaults; all three are clamped.
+                    let fmt = DesktopFormat::from_u8(format).unwrap_or(default_cfg.format);
+                    let cfg = DesktopConfig::new(fps, quality, fmt);
+                    let (stop_tx, stop_rx) = std::sync::mpsc::channel::<()>();
+                    let tx2 = tx.clone();
+                    let size = Arc::new(std::sync::Mutex::new(None));
+                    let size2 = size.clone();
+                    let task = tokio::task::spawn_blocking(move || {
+                        capture_loop(tx2, session_id, cfg, size2, stop_rx);
+                    });
+                    sessions.insert(
+                        session_id,
+                        DesktopHandle {
+                            stop_tx,
+                            task,
+                            size,
+                        },
+                    );
+                    tracing::info!(
+                        "desktop session {} starting ({} fps, quality {}, format {})",
+                        session_id,
+                        cfg.fps,
+                        cfg.quality,
+                        cfg.format.as_str()
+                    );
+                    // The capture loop sends DesktopStartAck itself
+                    // once it knows the screen size (or why it cannot).
+                }
+                Frame::DesktopStop { session_id } => {
+                    let mut sessions = desktop_sessions.lock().await;
+                    if let Some(handle) = sessions.remove(&session_id) {
+                        let _ = handle.stop_tx.send(());
+                        tracing::info!("desktop session {} stop requested", session_id);
+                    }
+                }
+                Frame::DesktopInput {
+                    session_id,
+                    kind,
+                    x,
+                    y,
+                    key,
+                    pressed,
+                } => {
+                    // Only accept input for a session that is actually
+                    // running; anything else is a stale or forged id.
+                    // The screen size comes from that session's own
+                    // capture loop, not a shared slot.
+                    let size = {
+                        let sessions = desktop_sessions.lock().await;
+                        match sessions.get(&session_id) {
+                            Some(handle) => *handle.size.lock().unwrap(),
+                            None => {
+                                tracing::info!(
+                                    "desktop input for unknown session {}; ignored",
+                                    session_id
+                                );
+                                continue;
+                            }
+                        }
+                    };
+                    // Injection touches the display; keep it off the
+                    // async runtime.
+                    tokio::task::spawn_blocking(move || {
+                        if let Err(e) = handle_input(size, kind, x, y, key, pressed) {
+                            tracing::info!("desktop input rejected: {}", e);
+                        }
+                    });
+                }
                 Frame::Ping => {
                     let _ = tx.send(Frame::Pong);
                 }
@@ -474,9 +683,17 @@ async fn run_session(
     .await;
 
     // Session is over: stop the keepalive and the upload sweep, close
-    // every local stream.
+    // every local stream, and stop any desktop capture loops.
     ping_task.abort();
     sweep_task.abort();
+    {
+        let mut sessions = desktop_sessions.lock().await;
+        for (id, handle) in sessions.drain() {
+            let _ = handle.stop_tx.send(());
+            handle.task.abort();
+            tracing::info!("desktop session {} stopped (control session ended)", id);
+        }
+    }
     let mut reg = registry.lock().await;
     for (_, w) in reg.drain() {
         let mut w = w.lock().await;

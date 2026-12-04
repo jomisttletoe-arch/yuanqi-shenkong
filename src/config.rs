@@ -41,6 +41,10 @@ pub struct ClientSection {
     pub forward: Option<Vec<String>>,
     pub name: Option<String>,
     pub file_root: Option<String>,
+    pub desktop: Option<bool>,
+    pub desktop_fps: Option<u8>,
+    pub desktop_quality: Option<u8>,
+    pub desktop_format: Option<String>,
 }
 
 /// Shared by the operator subcommands (shell, clients, ls, download,

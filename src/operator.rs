@@ -7,12 +7,13 @@
 //! verified end to end with size + SHA-256, and a failed verification
 //! deletes the half-written file instead of leaving it in place.
 
+use crate::desktop::{parse_keyspec, DesktopFormat};
 use crate::protocol::{read_frame, write_frame, ClientInfo, Frame, DATA_CHUNK_SIZE};
 use anyhow::{Context, Result};
 use sha2::{Digest, Sha256};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::fs;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{lookup_host, TcpStream};
@@ -429,4 +430,291 @@ pub async fn run_upload(
         }
         _ => anyhow::bail!("server sent an unexpected frame"),
     }
+}
+
+// ---------------------------------------------------------------------------
+// Remote desktop (phase 3).
+//
+// `desktop` asks a client to share its screen, saves the frames it
+// receives as image files (so the stream is verifiably real), and can
+// send scripted input events after the first frame arrives. There is
+// no viewer window in this phase — a GUI worker builds the real
+// viewer on top of the same frames; this command is the proof that
+// the channel, the capture, and the input injection all work.
+// ---------------------------------------------------------------------------
+
+/// One scripted input event, parsed from a `--input` flag:
+/// `move:x,y`, `click:x,y`, `key:Return` (see `parse_keyspec`).
+enum ScriptedInput {
+    Move { x: u16, y: u16 },
+    Click { x: u16, y: u16 },
+    Key { keysym: u32 },
+}
+
+fn parse_scripted_input(spec: &str) -> Result<ScriptedInput> {
+    let (kind, rest) = spec
+        .split_once(':')
+        .ok_or_else(|| anyhow::anyhow!("bad --input {:?}: expected move:x,y, click:x,y, or key:Name", spec))?;
+    match kind {
+        "move" | "click" => {
+            let (x, y) = rest.split_once(',').ok_or_else(|| {
+                anyhow::anyhow!("bad --input {:?}: expected {}:x,y", spec, kind)
+            })?;
+            let x: u16 = x
+                .trim()
+                .parse()
+                .with_context(|| format!("bad x in --input {:?}", spec))?;
+            let y: u16 = y
+                .trim()
+                .parse()
+                .with_context(|| format!("bad y in --input {:?}", spec))?;
+            if kind == "move" {
+                Ok(ScriptedInput::Move { x, y })
+            } else {
+                Ok(ScriptedInput::Click { x, y })
+            }
+        }
+        "key" => {
+            let keysym = parse_keyspec(rest)
+                .ok_or_else(|| anyhow::anyhow!("bad --input {:?}: unknown key {:?}", spec, rest))?;
+            Ok(ScriptedInput::Key { keysym })
+        }
+        other => anyhow::bail!(
+            "bad --input {:?}: unknown kind {:?} (use move, click, or key)",
+            spec,
+            other
+        ),
+    }
+}
+
+/// Watch a client's screen: save frames as image files and, if any
+/// `--input` flags were given, send those events after the first
+/// frame arrives.
+///
+/// `frames`: how many frames to save (0 = no frame limit);
+/// `duration_secs`: how many seconds to watch (0 = no time limit).
+/// At least one of the two must be non-zero. Returns the number of
+/// frames saved.
+#[allow(clippy::too_many_arguments)]
+pub async fn run_desktop(
+    server: &str,
+    token: &str,
+    selector: &Option<String>,
+    fps: u8,
+    quality: u8,
+    format: DesktopFormat,
+    frames: u32,
+    duration_secs: u64,
+    out_dir: &str,
+    inputs: &[String],
+) -> Result<u32> {
+    if frames == 0 && duration_secs == 0 {
+        anyhow::bail!("desktop needs a limit: pass --frames N or --duration SECONDS");
+    }
+    let scripted: Vec<ScriptedInput> = inputs
+        .iter()
+        .map(|s| parse_scripted_input(s))
+        .collect::<Result<Vec<_>>>()?;
+
+    let mut conn = connect_operator(server, token).await?;
+    let client_id = resolve_client(&mut conn, selector).await?;
+    let session_id: u32 = 1;
+    conn.tx
+        .send(Frame::DesktopStart {
+            session_id,
+            client_id,
+            fps,
+            quality,
+            format: format as u8,
+        })
+        .map_err(|_| anyhow::anyhow!("control writer gone"))?;
+
+    // Wait for the ack: the client answers with the screen size it
+    // will send, or a reason it cannot share.
+    let (width, height) = match read_frame_timeout(&mut conn, Duration::from_secs(30), "desktop ack").await? {
+        Some(Frame::DesktopStartAck {
+            session_id: ack_id,
+            ok,
+            message,
+            width,
+            height,
+        }) if ack_id == session_id => {
+            if !ok {
+                anyhow::bail!("desktop refused: {}", message);
+            }
+            println!(
+                "desktop session started: client {} screen {}x{} ({} fps, quality {}, format {})",
+                client_id,
+                width,
+                height,
+                fps,
+                quality,
+                format.as_str()
+            );
+            (width, height)
+        }
+        _ => anyhow::bail!("server sent an unexpected frame"),
+    };
+    let _ = (width, height);
+
+    fs::create_dir_all(out_dir)
+        .await
+        .with_context(|| format!("cannot create output directory {:?}", out_dir))?;
+    let out_dir = PathBuf::from(out_dir);
+
+    let started = Instant::now();
+    let mut saved: u32 = 0;
+    let mut last_seq: Option<u32> = None;
+    let mut inputs_sent = false;
+    let mut stopped_by_client = false;
+    // A frame is due every 1000/fps ms; allow 30 s of silence before
+    // giving up (the client may be slow to capture its first frame).
+    let frame_deadline = Duration::from_secs(30);
+
+    loop {
+        if frames > 0 && saved >= frames {
+            break;
+        }
+        if duration_secs > 0 && started.elapsed() >= Duration::from_secs(duration_secs) {
+            break;
+        }
+        let frame = read_frame_timeout(&mut conn, frame_deadline, "desktop frame").await?;
+        match frame {
+            Some(Frame::DesktopFrame {
+                session_id: frame_session,
+                seq,
+                width,
+                height,
+                format: frame_format,
+                data,
+            }) if frame_session == session_id => {
+                // Skip a frame older than the last one shown: on a
+                // slow link the newest frame is the one that matters.
+                if let Some(last) = last_seq {
+                    if seq <= last && seq != 0 {
+                        continue;
+                    }
+                }
+                last_seq = Some(seq);
+                let fmt = DesktopFormat::from_u8(frame_format).unwrap_or(format);
+                let name = format!("frame-{:06}.{}", seq, fmt.extension());
+                let path = out_dir.join(&name);
+                fs::write(&path, &data)
+                    .await
+                    .with_context(|| format!("cannot write {:?}", path))?;
+                saved += 1;
+                println!(
+                    "saved {} ({}x{}, {} bytes, seq {})",
+                    path.display(),
+                    width,
+                    height,
+                    data.len(),
+                    seq
+                );
+                if !inputs_sent {
+                    inputs_sent = true;
+                    send_scripted_inputs(&conn, session_id, &scripted).await?;
+                }
+            }
+            Some(Frame::DesktopStop {
+                session_id: stop_id,
+            }) if stop_id == session_id => {
+                stopped_by_client = true;
+                println!("client ended the desktop session");
+                break;
+            }
+            Some(_) => {}
+            None => anyhow::bail!("server closed the connection"),
+        }
+    }
+
+    // Tell the client to stop capturing (a no-op if it already did),
+    // then give the detached writer task a moment to flush that frame
+    // before this process exits: without the wait, the server only
+    // learns about the stop from the TCP close and logs it as a
+    // disconnect. (The sweep would still stop the capture, so this is
+    // about a clean shutdown, not correctness.)
+    let _ = conn.tx.send(Frame::DesktopStop { session_id });
+    drop(conn);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    if stopped_by_client {
+        println!(
+            "desktop session ended by the client: {} frame(s) saved to {}",
+            saved,
+            out_dir.display()
+        );
+    } else {
+        println!(
+            "desktop session ended: {} frame(s) saved to {}",
+            saved,
+            out_dir.display()
+        );
+    }
+    Ok(saved)
+}
+
+/// Send the scripted `--input` events, in the order given on the
+/// command line. A click is move + button down + button up; a key is
+/// press + release. Small sleeps between the down/up halves so the
+/// client sees two distinct events.
+async fn send_scripted_inputs(
+    conn: &OperatorConn,
+    session_id: u32,
+    scripted: &[ScriptedInput],
+) -> Result<()> {
+    for ev in scripted {
+        match ev {
+            ScriptedInput::Move { x, y } => {
+                println!("input: mouse move to {},{}", x, y);
+                conn.tx
+                    .send(Frame::DesktopInput {
+                        session_id,
+                        kind: 0,
+                        x: *x,
+                        y: *y,
+                        key: 0,
+                        pressed: 0,
+                    })
+                    .map_err(|_| anyhow::anyhow!("control writer gone"))?;
+            }
+            ScriptedInput::Click { x, y } => {
+                println!("input: click at {},{}", x, y);
+                for (kind, key, pressed) in [
+                    (0u8, 0u32, 0u8), // move to the spot first
+                    (1u8, 1u32, 1u8), // button 1 down
+                    (1u8, 1u32, 0u8), // button 1 up
+                ] {
+                    conn.tx
+                        .send(Frame::DesktopInput {
+                            session_id,
+                            kind,
+                            x: *x,
+                            y: *y,
+                            key,
+                            pressed,
+                        })
+                        .map_err(|_| anyhow::anyhow!("control writer gone"))?;
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            }
+            ScriptedInput::Key { keysym } => {
+                println!("input: key {:#x}", keysym);
+                for pressed in [1u8, 0u8] {
+                    conn.tx
+                        .send(Frame::DesktopInput {
+                            session_id,
+                            kind: 2,
+                            x: 0,
+                            y: 0,
+                            key: *keysym,
+                            pressed,
+                        })
+                        .map_err(|_| anyhow::anyhow!("control writer gone"))?;
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    Ok(())
 }
