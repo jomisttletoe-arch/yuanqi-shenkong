@@ -42,15 +42,15 @@ Credentials are split, and this is the first thing to get straight:
 
 ### 安装包 · Packages
 
-发布包有三个，内容如下（三个包都包含 README）：
+发布包有三个，内容如下（三个包都包含 README、USAGE 和 LICENSE）：
 
-There are three release packages (all three include the README):
+There are three release packages (all three include README, USAGE, and LICENSE):
 
 | 包 Package | 内容 Contents | 安装与运行 Install & run |
 | ---------- | ------------- | ------------------------ |
-| `yuanqi-shenkong-linux-x86_64.tar.gz` | CLI `yuanqi-shenkong` + 桌面端图形界面 `yuanqi-gui` + README / CLI + desktop GUI `yuanqi-gui` + README | 解压后直接运行 / unpack and run: `tar xzf yuanqi-shenkong-linux-x86_64.tar.gz && ./yuanqi-shenkong-linux-x86_64/yuanqi-shenkong server --listen 0.0.0.0:7000 --token YOUR-SECRET-TOKEN --operator-token YOUR-OPERATOR-TOKEN` |
-| `yuanqi-shenkong_<version>_amd64.deb` | 仅 CLI：`/usr/bin/yuanqi-shenkong` + README / CLI only: `/usr/bin/yuanqi-shenkong` + README | `sudo dpkg -i yuanqi-shenkong_0.1.0_amd64.deb`（或 `sudo apt install ./yuanqi-shenkong_0.1.0_amd64.deb`），然后直接运行 `yuanqi-shenkong` / install, then just run `yuanqi-shenkong` |
-| `yuanqi-shenkong-windows-x86_64.zip` | `yuanqi-shenkong.exe` + `yuanqi-gui.exe` + README | 解压后双击 `yuanqi-gui.exe` 打开图形界面，或在命令行运行 `yuanqi-shenkong.exe` / unzip, then double-click `yuanqi-gui.exe` for the GUI, or run `yuanqi-shenkong.exe` from a command prompt |
+| `yuanqi-shenkong-linux-x86_64.tar.gz` | CLI + 桌面 GUI + PNG 图标/desktop 文件 + README/USAGE/LICENSE / CLI + desktop GUI + PNG icons/desktop entry + README/USAGE/LICENSE | 解压后直接运行 / unpack and run: `tar xzf yuanqi-shenkong-linux-x86_64.tar.gz && ./yuanqi-shenkong-linux-x86_64/yuanqi-shenkong server --listen 0.0.0.0:7000 --token YOUR-SECRET-TOKEN --operator-token YOUR-OPERATOR-TOKEN` |
+| `yuanqi-shenkong_<version>_amd64.deb` | CLI + 桌面 GUI（已构建时）+ 应用菜单与 hicolor 图标 + 文档/许可证 / CLI + desktop GUI when built + launcher/hicolor icons + docs/license | `sudo dpkg -i yuanqi-shenkong_0.1.0_amd64.deb`（或 `sudo apt install ./yuanqi-shenkong_0.1.0_amd64.deb`），然后直接运行 `yuanqi-shenkong` / install, then just run `yuanqi-shenkong` |
+| `yuanqi-shenkong-windows-x86_64.zip` | `yuanqi-shenkong.exe` + 带 logo 图标的 `yuanqi-gui.exe` + `.ico` + README/USAGE/LICENSE / CLI + GUI with logo icon + `.ico` + README/USAGE/LICENSE | 解压后双击 `yuanqi-gui.exe` 打开图形界面，或在命令行运行 `yuanqi-shenkong.exe` / unzip, then double-click `yuanqi-gui.exe` for the GUI, or run `yuanqi-shenkong.exe` from a command prompt |
 
 ### 从源码构建 · Building from Source
 
@@ -464,9 +464,9 @@ Input coordinates are validated against the screen size the client last captured
 
 ## 桌面端图形界面 · Desktop GUI
 
-图形界面程序叫 `yuanqi-gui`，Linux 和 Windows 包里都有（见“拿到软件”）。它提供与命令行相同的能力——隧道客户端、远程 shell、文件浏览、远程桌面查看——不用记命令。双击或在终端运行即可：
+图形界面程序叫 `yuanqi-gui`，Linux 和 Windows 包里都有（见“拿到软件”）。它提供与命令行相同的能力——隧道客户端、远程 shell、文件浏览、远程桌面查看——不用记命令。界面采用与 logo 一致的深蓝、青色和金色：顶部常驻操作端、本机客户端和当前目标状态；左侧依次是连接、已连接客户端、本机客户端与端口转发；右侧 Shell / Files / Desktop 三个大按钮一键切换。连接建立后，右侧常驻流量卡，显示最近 2 分钟上传/下载曲线、当前速率、本次合计、峰值，以及操作端/本机客户端分角色明细；未连接时流量卡也不会消失。窗口图标和程序图标使用元启深空 logo。双击或在终端运行即可：
 
-The GUI program is `yuanqi-gui`, included in both the Linux and Windows packages (see "Getting the Software"). It offers the same capabilities as the CLI — tunnel client, remote shell, file browsing, remote desktop viewing — without memorizing commands. Double-click it or run it from a terminal:
+The GUI program is `yuanqi-gui`, included in both the Linux and Windows packages (see "Getting the Software"). It offers the same capabilities as the CLI — tunnel client, remote shell, file browsing, remote desktop viewing — without memorizing commands. The deep-blue, cyan, and gold interface matches the logo: operator, this-machine client, and target status stay in the header; connection, connected clients, this machine, and forwards are stacked on the left; large Shell / Files / Desktop buttons on the right switch in one click. Once connected, a traffic card stays visible with two-minute upload/download curves, current rates, session totals, peak rate, and per-role operator/client totals; it remains present while idle. The window and program icons use the Yuanqi Shenkong logo. Double-click it or run it from a terminal:
 
 ```sh
 ./yuanqi-gui
@@ -478,13 +478,13 @@ The GUI program is `yuanqi-gui`, included in both the Linux and Windows packages
 
 The GUI has two separate token fields: **Client token** (used when this machine acts as a tunnel client) and **Operator token** (used when it acts as an operator). Both must be at least 32 characters and match the server's two tokens respectively.
 
-1. 在顶部填 Server（`host:port`，如 `YOUR-SERVER:7000`）和 Operator token，点 **Connect as operator** 以操作端身份连上服务端。服务端没配置操作端 token、或这里填的是客户端 token，都会被拒绝。
+1. 在左侧“连接”卡填 Server（`host:port`，如 `YOUR-SERVER:7000`）、Operator token 和 Client token。Operator token 用于控制别的机器，Client token 用于本机被连接；两个 token 必须不同。点连接操作端按钮后，顶部状态药丸会显示连接结果；服务端没配置操作端 token、或这里填的是客户端 token，都会被拒绝并在界面上显示错误。
 2. 左侧 **Clients** 列表会显示当前已连接的客户端，点一个选中它，后面的 Shell / Files / Desktop 都作用在选中的这台上。目标客户端没开启对应功能（shell / files / desktop）时，请求会被拒绝并在界面上说明原因。
-3. **Start client** 把本机也作为客户端连上去：用 Client token 登录，按 Forwards 列表转发端口（格式与命令行 `--forward` 相同）。本机是否允许别人远程 shell / 传文件 / 看屏幕，由三个默认不勾选的勾选框决定（shell、files、desktop，与命令行的 `--enable-shell` / `--enable-files` / `--desktop` 对应），不勾就是不开。这样同一台机器既能当操作端看别人，也能被别人连。
+3. **启动本机客户端 Start client** 把本机也作为客户端连上去：用 Client token 登录，按左侧 Forwards 卡转发端口（格式与命令行 `--forward` 相同；改完转发后重启本机客户端生效）。本机是否允许别人远程 shell / 传文件 / 看屏幕，由“本机客户端”卡里三个默认关闭的开关决定（shell、files、desktop，与命令行的 `--enable-shell` / `--enable-files` / `--desktop` 对应），开启时会显示提醒。这样同一台机器既能当操作端看别人，也能被别人连。
 
-1. At the top, enter the Server (`host:port`, e.g. `YOUR-SERVER:7000`) and the Operator token, then click **Connect as operator**. If the server has no operator token configured, or you entered the client token here, the connection is rejected.
+1. In the Connection card on the left, enter the Server (`host:port`, e.g. `YOUR-SERVER:7000`), Operator token, and Client token. The operator token controls other machines; the client token is for this machine being connected to; they must differ. After connecting as operator, the header status pills show the result. If the server has no operator token configured, or you entered the client token here, the connection is rejected and the error is shown in the UI.
 2. The **Clients** list on the left shows the currently connected clients; click one to select it. Shell / Files / Desktop then act on the selected machine. If the target client has not enabled the matching feature (shell / files / desktop), the request is refused with the reason shown in the UI.
-3. **Start client** also connects this machine as a tunnel client: it logs in with the Client token and forwards the ports in the Forwards list (same format as the CLI `--forward`). Whether others may run shell commands, transfer files, or watch this machine's screen is controlled by three checkboxes — shell, files, desktop, matching the CLI's `--enable-shell` / `--enable-files` / `--desktop` — all unticked by default; unticked means off. One machine can thus operate others and be operated at the same time.
+3. **Start client** also connects this machine as a tunnel client: it logs in with the Client token and forwards the ports in the Forwards card on the left (same format as the CLI `--forward`; restart this-machine client after changing forwards). Whether others may run shell commands, transfer files, or watch this machine's screen is controlled by three switches in the This machine card — shell, files, desktop, matching the CLI's `--enable-shell` / `--enable-files` / `--desktop` — all off by default, with a warning shown when enabled. One machine can thus operate others and be operated at the same time.
 
 ### 三个标签页 · The Three Tabs
 
@@ -539,33 +539,35 @@ Chinese text note: the app loads Noto Sans CJK from the system at startup; if no
 
 The Android app source lives in the repository's `android/` directory. No APK has been published yet and it has not run on a real device yet. This section documents how the app itself is used; once an APK exists, install it and follow along.
 
-应用有五个标签页。所有页面共用同一套连接信息：服务端地址（`host:port`）和 token，在 Connect 页填写。
+应用顶部常驻 logo、连接状态药丸；底部有“连接 / 设备 / 终端 / 文件 / 桌面”五个入口，任何页面都能一键到达。连接页和设备页还提供常用功能快捷按钮。只要隧道客户端或操作端任一连接建立，顶部下方就常驻流量卡，显示最近 2 分钟上传/下载曲线、当前速率与合计；断开后隐藏。启动图标和应用内品牌图使用元启深空 logo。
 
-注意：应用只填**一个** token，而服务端现在把客户端 token 和操作端 token 分开了。所以填哪个 token，就决定了应用当前是哪种角色：
+The app header always shows the logo and a colour-coded connection-status pill. Bottom navigation provides Connect / Devices / Terminal / Files / Desktop, each one tap from anywhere; the Connect and Devices screens also expose common shortcuts. Whenever either the tunnel-client or operator connection is up, a traffic card stays under the header with two-minute upload/download curves, current rates, and totals; it hides when disconnected. The launcher icon and in-app branding use the Yuanqi Shenkong logo.
 
-- 填**客户端 token**：Connect 页能把手机作为隧道客户端连上；Clients / Shell / Files / Desktop 这些操作端功能会被服务端拒绝。
-- 填**操作端 token**：Clients / Shell / Files / Desktop 能用（目标客户端还须开启对应功能）；Connect 页把手机作为隧道客户端连接会被拒绝。
-- 要换角色，就改 Connect 页里填的 token。两个 token 都至少 32 字符。
+连接页分别填写**客户端令牌**和**操作端令牌**，两者至少 32 字符且必须不同：
 
-The app has five tabs. All of them share the same connection details — server address (`host:port`) and token — entered on the Connect tab.
+- **客户端令牌**：手机作为隧道客户端加入服务端时使用。
+- **操作端令牌**：手机查看设备、运行终端、传文件或看远程桌面时使用。只让手机加入隧道、不操作其他设备时可以留空。
+- 旧版保存的单个 token 只会迁移为客户端令牌，操作端令牌保持空白，不会悄悄共用同一凭证。
+- “远程终端”和“远程文件”开关默认关闭；只有明确开启后，其他操作端才能对这台手机执行受限命令或访问应用私有共享目录。安卓版不支持分享本机屏幕，桌面共享始终关闭。
 
-Note: the app takes a **single** token, while the server now splits the client token and the operator token. Which token you enter therefore decides which role the app is in:
+The Connect screen has separate **client-token** and **operator-token** fields. Both must be at least 32 characters and must differ:
 
-- Enter the **client token**: the Connect tab can connect the phone as a tunnel client; the operator features (Clients / Shell / Files / Desktop) are rejected by the server.
-- Enter the **operator token**: Clients / Shell / Files / Desktop work (the target client must still have the matching feature enabled); connecting the phone as a tunnel client on the Connect tab is rejected.
-- To switch roles, change the token entered on the Connect tab. Both tokens are at least 32 characters.
+- **Client token**: used when the phone joins the server as a tunnel client.
+- **Operator token**: used to list devices, run terminal commands, transfer files, or view a remote desktop. Leave it empty if the phone only joins the tunnel and never operates other devices.
+- A legacy saved single token migrates only to the client token; the operator token starts empty, so credentials are never silently shared.
+- Remote terminal and remote files switches are off by default. Only after explicit opt-in can another operator run bounded commands on the phone or access its app-private shared directory. The Android app cannot share the phone screen; desktop sharing is always off.
 
-- **Connect**：把这台手机作为隧道客户端。填服务端地址、token、客户端名字、转发列表（`远程端口:本地主机:本地端口`，一行一条），点 Connect 连接、Disconnect 断开；下方有实时状态日志。连上后，服务端上的转发端口就能到达转发列表里写的本地服务。
-- **Clients**：列出当前连在服务端上的客户端，点一台选中它，作为 Shell / Files / Desktop 的目标。
-- **Shell**：在选中客户端上执行命令，可选 shell（`auto` / `sh` / `cmd` / `powershell`），stdout/stderr 流式显示，带退出码。
-- **Files**：列选中客户端某个目录（相对它的文件根目录），下载文件（大小 + SHA-256 校验，不对就删掉半成品），用系统文件选择器挑文件上传。
-- **Desktop**：看选中客户端的屏幕（对方须用 `--desktop` 启动）。全帧 JPEG/PNG，按请求的帧率和质量传；点一下 = 左键点击，拖动 = 移动指针，输入框打字发送按键。键位映射有开关：Linux 远端用 X11 keysym，Windows 远端用虚拟键码，按远端系统选。
+- **连接**：填服务端地址、双令牌、客户端名字和转发列表（`远程端口:本地主机:本地端口`，一行一条），设置远程终端/文件开关，点大按钮连接或断开；状态、错误和有界日志都在本页可见。
+- **设备**：列出当前连在服务端上的客户端，点一台选中它，再一键进入终端、文件或桌面。
+- **终端**：在选中客户端上执行命令，可选 shell（`auto` / `sh` / `cmd` / `powershell`），stdout/stderr 流式显示，带退出码；目标未开启 shell 时明确显示拒绝原因。
+- **文件**：列选中客户端目录（相对其文件根目录），下载文件（大小 + SHA-256 校验），用系统文件选择器上传；目标未开启文件访问时明确拒绝。
+- **桌面**：看选中客户端的屏幕（对方须开启桌面共享）。全帧 JPEG/PNG；点按、拖动和输入框按键发送到远端。键位映射可切换 Linux X11 keysym / Windows 虚拟键码。
 
-- **Connect**: this phone as a tunnel client. Enter the server address, token, client name, and forwards (`remote-port:local-host:local-port`, one per line); tap Connect / Disconnect; a live status log shows below. Once connected, the server's forwarded ports reach the local services named in the forwards list.
-- **Clients**: list the clients currently connected to the server; tap one to select it as the target for Shell / Files / Desktop.
-- **Shell**: run a command on the selected client, with shell choice (`auto` / `sh` / `cmd` / `powershell`), streamed stdout/stderr, and the exit code.
-- **Files**: list a directory on the selected client (relative to its file root), download files (size + SHA-256 verified, partial file deleted on mismatch), and upload files picked with the system file picker.
-- **Desktop**: watch the selected client's screen (it must have been started with `--desktop`). Full JPEG/PNG frames at the requested fps/quality; tap = left click, drag = move pointer, the type box sends key presses. A key-map toggle switches between X11 keysyms (Linux remote) and Windows virtual-key codes — pick the one matching the remote system.
+- **Connect**: enter the server address, both tokens, client name, and forwards (`remote-port:local-host:local-port`, one per line); set the remote-terminal/files switches; use the large connect/disconnect button. Status, errors, and a bounded log stay visible on this screen.
+- **Devices**: list clients currently connected to the server, tap one to select it, then jump to Terminal, Files, or Desktop in one tap.
+- **Terminal**: run a command on the selected client with shell choice (`auto` / `sh` / `cmd` / `powershell`), streamed stdout/stderr, and exit code; a target without shell enabled shows the refusal reason.
+- **Files**: list a selected client's directory relative to its file root, download with size + SHA-256 verification, and upload through the system file picker; a target without file access enabled is refused explicitly.
+- **Desktop**: watch the selected client's screen (the target must enable desktop sharing). Full JPEG/PNG frames; tap, drag, and typed keys are sent remotely. The key map can switch between Linux X11 keysyms and Windows virtual-key codes.
 
 ### 安卓权限 · Android Permissions
 
@@ -599,7 +601,7 @@ Older versions used one token for both clients and operators, with shell and fil
 4. 操作端：改用 `--operator-token YOUR-OPERATOR-TOKEN`。旧写法 `--token` 在操作端命令上仍可作已不推荐的别名，但填的必须是操作端 token；配置文件 `[operator]` 段改写 `operator_token`（旧 `token` 键仍可作回退）。多台客户端在线时，操作命令必须显式写 `--client`。
 5. 图形界面：Client token 填客户端 token，Operator token 填操作端 token，并按需勾选 shell / files / desktop 三个开关。
 6. 转发用了小于 1024 的远程端口的，要么换到 1024 以上，要么给服务端加 `--allow-privileged-ports`。
-7. 安卓应用只填一个 token：按当前用途填操作端 token（用操作端功能）或客户端 token（作隧道客户端），换角色就改填的 token。
+7. 安卓应用分别填客户端令牌和操作端令牌；只加入隧道时操作端令牌可留空。远程终端/文件开关默认关闭，按需开启。
 
 1. Generate two different random tokens of at least 32 characters (run `openssl rand -hex 24` twice). If the old token is shorter than 32 characters it must be replaced; even if it is long enough, rotating both is recommended, because the old token once carried both roles' privileges.
 2. Server: put the client token in `--token` and add `--operator-token` with the operator token (or `token` / `operator_token` in the config). The server refuses to start if the two are equal; with no operator token configured, operators cannot connect.
@@ -607,7 +609,7 @@ Older versions used one token for both clients and operators, with shell and fil
 4. Operators: switch to `--operator-token YOUR-OPERATOR-TOKEN`. The old `--token` spelling still works as a deprecated alias on operator commands, but the value must now be the operator token; in the config file, write `operator_token` in `[operator]` (the old `token` key remains as a fallback). With several clients connected, operator commands must name `--client` explicitly.
 5. GUI: fill Client token with the client token and Operator token with the operator token, and tick the shell / files / desktop checkboxes as needed.
 6. If a forward uses a remote port below 1024, either move it to 1024 or above, or start the server with `--allow-privileged-ports`.
-7. The Android app takes a single token: enter the operator token for operator features or the client token to act as a tunnel client, and change the entered token to switch roles.
+7. The Android app takes separate client and operator tokens; leave the operator token empty if the phone only joins the tunnel. Remote terminal/files switches are off by default and should be enabled only when needed.
 
 ## 安全说明 · Security Notes
 
@@ -616,7 +618,7 @@ Older versions used one token for both clients and operators, with shell and fil
 - 鉴权失败按 IP 限速并临时封禁，连接数有上限，空闲连接会超时断开——这些是减速带，不是替代强 token 的理由。
 - 控制通道是明文 TCP，还没有 TLS。不要在没有防火墙和访问控制的情况下把控制端口暴露到公网；把服务端放在你自己的访问控制之后。token 只是鉴权凭证，不是加密——能截获流量的人能看到内容。
 - 文件访问限定在客户端的文件根目录内，但 shell 以客户端自身的权限运行，工作目录就是文件根目录，标准输入关闭。只把客户端连接到你信任的服务端，只把操作端 token 交给信任这些机器的人。文件根目录也别指到整个磁盘，够用就行。
-- 远程 shell、文件、桌面都必须由客户端显式开启（`--enable-shell` / `--enable-files` / `--desktop`，或图形界面里勾选）。没开的客户端会拒绝请求并说明原因。
+- 远程 shell、文件、桌面都必须由客户端显式开启（`--enable-shell` / `--enable-files` / `--desktop`，或桌面 GUI / 安卓应用里的开关）。没开的客户端会拒绝请求并说明原因；安卓桌面共享始终关闭。
 - token 优先用环境变量（`YUANQI_TOKEN` / `YUANQI_OPERATOR_TOKEN`）或配置文件传，少写在命令行里。配置文件里有 token，不要提交、不要发给别人；Unix 上请设为仅本人可读（`chmod 600`），组/其他用户可读时程序会警告；图形界面的设置文件已设为仅本人可读。
 - 日志不记录 token、shell 命令文本、文件内容或桌面帧内容；客户端名、文件名进日志前会清洗控制字符。服务端记录每次操作请求，客户端记录每次 shell 执行和文件传输（只记元信息）。出了事，先看日志。
 
@@ -625,7 +627,7 @@ Older versions used one token for both clients and operators, with shell and fil
 - Auth failures are rate-limited per IP with temporary bans, connection counts are capped, and idle connections time out — speed bumps, not a substitute for strong tokens.
 - The control channel is plain TCP; there is no TLS yet. Do not expose the control port to the open internet without a firewall and access controls; put the server behind your own access controls. A token is an auth credential, not encryption — anyone who can capture the traffic can read it.
 - File access is confined to the client's file root, but the shell runs with the client's own privileges, with the file root as its working directory and stdin closed. Only connect a client to a server you trust, and only hand the operator token to people you trust with those machines. Do not point the file root at a whole disk; keep it as small as the job allows.
-- Remote shell, files, and desktop must each be explicitly enabled on the client (`--enable-shell` / `--enable-files` / `--desktop`, or the GUI checkboxes). A client without the switch refuses the request with a reason.
+- Remote shell, files, and desktop must each be explicitly enabled on the client (`--enable-shell` / `--enable-files` / `--desktop`, or the desktop GUI / Android switches). A client without the switch refuses the request with a reason; Android desktop sharing is always off.
 - Prefer passing tokens via the environment (`YUANQI_TOKEN` / `YUANQI_OPERATOR_TOKEN`) or a config file rather than the command line. Config files hold tokens: never commit them, never send them to anyone; on Unix keep them owner-only (`chmod 600`) — the program warns if they are group- or world-readable — and the GUI settings file is already written owner-only.
 - Logs never contain tokens, shell command text, file contents, or desktop frame contents; client names and file names are sanitized of control characters before logging. The server logs every operator request and the client logs every shell run and file transfer (metadata only). When something looks wrong, read the logs first.
 
@@ -682,7 +684,7 @@ The limitations below are stated plainly:
 - **命令行桌面没有实时窗口。**帧存成图片文件；实时查看用图形界面。
 - **单文件 100 MiB 上限，shell 输出 10 MiB 上限、默认 60 秒超时（最长 3600 秒）。**超了会被杀掉并说明原因；大文件、长命令请拆分或调参。
 - **文件权限不随传输保留。**上传/下载落盘的文件用默认权限，执行位等不保留；需要时在目标机器上自己 `chmod`。
-- **安卓应用只填一个 token。**客户端 token 与操作端 token 只能填一个，应用同一时间只能是一种角色（见“安卓应用”一节）。
+- **安卓端不能分享本机屏幕。**它可以作为隧道客户端、受限终端/文件目标和操作端查看电脑桌面，但不能把手机屏幕共享给别人，也不能接受远程触控。
 
 - **No TLS on the control channel.** Plain TCP; the token is a shared secret, not encryption. TLS is planned, not implemented.
 - **Windows binaries are cross-compiled only, never run on real Windows.** Both CLI and GUI are built (PE32+), but neither has run on a real Windows machine; the Windows desktop path (GDI capture, SendInput injection) is compiled but never executed.
@@ -693,7 +695,7 @@ The limitations below are stated plainly:
 - **The CLI desktop has no live window.** Frames are saved as image files; use the GUI for live viewing.
 - **100 MiB per-file cap; shell output cap 10 MiB, 60-second default timeout (3600 maximum).** Past either, the run is killed with a reason; split big files and long commands, or tune the parameters.
 - **File permissions are not preserved across transfers.** Uploaded/downloaded files land with default permissions; the executable bit and friends do not travel. `chmod` on the target machine if needed.
-- **The Android app takes a single token.** Only one of the client/operator tokens can be entered, so the app is one role at a time (see the "Android App" section).
+- **Android cannot share its own screen.** It can join as a tunnel client, serve bounded terminal/files when opted in, and operate a computer desktop, but it cannot share the phone screen or accept remote touch input.
 
 ## 许可证 · License
 

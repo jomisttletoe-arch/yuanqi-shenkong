@@ -514,3 +514,44 @@ changes, in the audit's priority order:
 - Control channel is still plain TCP (no TLS yet).
 - GUI keyboard/upload paths are implemented and unit-tested but not
   yet verified end-to-end on a real desktop.
+
+## UI phase (2026-12-05)
+
+Desktop GUI and Android source were redesigned around the Yuanqi Shenkong
+logo palette (deep blue, cyan, gold), with prominent connection status,
+one-click/one-tap Shell, Files, Desktop, devices, and forwards entry
+points, and a live two-minute upload/download traffic graph while
+connected. Traffic accounting uses relaxed atomic byte counters and
+bounded 120-sample histories; frames are counted after successful writes
+on desktop/core paths, preserving the bounded-channel/backpressure design.
+
+### Verification
+
+- `cargo build --release --workspace`: clean, zero warnings.
+- `cargo test --release --workspace`: 59 passed (45 lib + 14 GUI).
+- Windows cross-build (`x86_64-pc-windows-gnu`, CLI + GUI): clean;
+  GUI executable contains the embedded logo `.rsrc`; not run on Windows.
+- Xvfb end-to-end: local server + CLI client + GUI, real forwarded
+  traffic, live graph screenshot with non-zero curves/rates/totals;
+  GUI Shell command returned exit 0 and Files listed the test file.
+  Screenshots are kept locally under `shots-ui/` and are not published.
+- CLI regression: tunnel curl, client listing, shell, download/upload,
+  and clean refusal when shell is not enabled all passed.
+- Android source: 23 XML files well-formed; 115 resource references,
+  `R.*`, and view-binding fields resolve; exactly one `INTERNET`
+  permission; Kotlin core and full app/core compile against JVM/Android
+  API stubs; socket-free unit/codec checks pass. No APK was built and
+  no on-device/live-socket verification was performed, per standing
+  decision. Android Studio/device verification remains outstanding.
+
+### Packages (rebuilt 2026-12-05, include icons + LICENSE + USAGE.md)
+
+| Package | Size | SHA-256 |
+|---|---:|---|
+| `dist/yuanqi-shenkong-linux-x86_64.tar.gz` | 11,193,225 | `19c23450c49a59b6a5ae987ac5820140cd327e1c6482b7ef8677078ae84551ff` |
+| `dist/yuanqi-shenkong-windows-x86_64.zip` | 10,798,463 | `c1015f2457b4a22869c5439017bbc938b3efeb76092d1bf52b341cb71b4a81e0` |
+| `dist/yuanqi-shenkong_0.1.0_amd64.deb` | 8,228,874 | `d4e8c2891b8768c68735cda706eeda42f2e26a13527972da121eddbd17bbf912` |
+
+The Linux tarball includes PNG icons and a desktop entry; the Windows
+zip includes the multi-size `.ico`; the `.deb` includes the GUI, desktop
+entry, and hicolor icons when the GUI binary has been built.
