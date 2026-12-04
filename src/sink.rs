@@ -10,10 +10,13 @@
 //!   data, plus the terminal frames that must stay ordered behind
 //!   them). Originating producers (socket pumps, file readers) await
 //!   [`FrameSink::send_data`], which pauses reading their source —
-//!   true backpressure. Relay paths use
-//!   [`FrameSink::try_send_data`] and close the stream/transfer on
-//!   [`SinkError::Full`] instead of blocking a dispatch loop or
-//!   growing memory.
+//!   true backpressure. Relay paths (a dispatch loop forwarding
+//!   frames to another connection) await capacity for a bounded
+//!   [`RELAY_WAIT`] via [`FrameSink::send_data_timeout`]: the wait
+//!   propagates backpressure to the sender instead of dropping a
+//!   healthy bulk transfer the moment a queue fills, and only a
+//!   consumer stuck past the bound loses its stream/transfer
+//!   ([`SinkError::Full`]). Memory stays bounded either way.
 //! - **Desktop mailbox**: one slot per desktop session id holding
 //!   only the latest frame. [`FrameSink::send_desktop`] never blocks;
 //!   a stale frame is overwritten, never queued.
@@ -48,6 +51,12 @@ use tokio::task::JoinHandle;
 pub const CONTROL_CAPACITY: usize = 64;
 /// Capacity of the data channel.
 pub const DATA_CAPACITY: usize = 64;
+/// How long a relay path waits for data-channel capacity before
+/// declaring the consumer stuck and closing the stream/transfer.
+/// Below the 20 s ping interval and 60 s idle timeout, so a wedged
+/// consumer is cut before keepalives are starved for good; far
+/// above the milliseconds a healthy queue needs to drain.
+pub const RELAY_WAIT: std::time::Duration = std::time::Duration::from_secs(15);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SinkError {
@@ -222,8 +231,24 @@ impl FrameSink {
         }
     }
 
-    /// Try to send a data frame without waiting. Relay paths use
-    /// this and close the stream/transfer on `Full`.
+    /// Send a data frame, awaiting capacity for at most `wait`.
+    /// Relay paths use this with [`RELAY_WAIT`]: a momentarily full
+    /// queue applies backpressure to the sender; only a consumer
+    /// stuck past the bound gets [`SinkError::Full`] and loses its
+    /// stream/transfer.
+    pub async fn send_data_timeout(
+        &self,
+        frame: Frame,
+        wait: std::time::Duration,
+    ) -> Result<(), SinkError> {
+        match tokio::time::timeout(wait, self.send_data(frame)).await {
+            Ok(result) => result,
+            Err(_) => Err(SinkError::Full),
+        }
+    }
+
+    /// Try to send a data frame without waiting. Only for frames
+    /// that may be dropped when the channel is full (desktop input).
     pub fn try_send_data(&self, frame: Frame) -> Result<(), SinkError> {
         if self.close_state.is_closed() {
             return Err(SinkError::Closed);

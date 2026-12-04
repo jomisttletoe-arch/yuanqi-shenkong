@@ -53,6 +53,7 @@
 use crate::config::sanitize_for_log;
 use crate::stats::TrafficCounters;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime};
 use rustls::{CertificateError, ClientConfig, DigitallySignedStruct, Error as RustlsError};
 use rustls::{RootCertStore, ServerConfig, SignatureScheme};
@@ -1341,10 +1342,8 @@ fn load_ca_roots(path: &Path) -> Result<RootCertStore, TlsError> {
             MAX_PEM_FILE_BYTES
         )));
     }
-    let mut reader = io::BufReader::new(
-        std::fs::File::open(path).map_err(|e| invalid(format!("cannot open file: {}", e)))?,
-    );
-    let certs: Vec<CertificateDer<'static>> = rustls_pemfile::certs(&mut reader)
+    let pem = std::fs::read(path).map_err(|e| invalid(format!("cannot read file: {}", e)))?;
+    let certs: Vec<CertificateDer<'static>> = CertificateDer::pem_slice_iter(&pem)
         .collect::<Result<_, _>>()
         .map_err(|e| invalid(format!("cannot parse PEM: {}", e)))?;
     if certs.is_empty() {
@@ -1815,8 +1814,7 @@ fn build_acceptor(
     generated: bool,
 ) -> Result<ServerIdentity, TlsError> {
     let cert_pem = read_pem_file(cert_path, "certificate file")?;
-    let mut cert_reader = io::BufReader::new(&cert_pem[..]);
-    let chain: Vec<CertificateDer<'static>> = rustls_pemfile::certs(&mut cert_reader)
+    let chain: Vec<CertificateDer<'static>> = CertificateDer::pem_slice_iter(&cert_pem)
         .collect::<Result<_, _>>()
         .map_err(|e| {
             identity_err(format!(
@@ -1836,22 +1834,15 @@ fn build_acceptor(
     warn_identity_problems(cert_path, key_path, chain[0].as_ref());
 
     let key_pem = read_pem_file(key_path, "key file")?;
-    let mut key_reader = io::BufReader::new(&key_pem[..]);
     // Accepts PKCS#8, EC (SEC1) and RSA (PKCS#1) PEM keys. The key
     // bytes are never logged or included in errors.
-    let key: PrivateKeyDer<'static> = rustls_pemfile::private_key(&mut key_reader)
-        .map_err(|e| {
-            identity_err(format!(
-                "cannot parse key file {}: {}",
-                key_path.display(),
-                e
-            ))
-        })?
-        .ok_or_else(|| {
+    let key: PrivateKeyDer<'static> =
+        PrivateKeyDer::from_pem_slice(&key_pem).map_err(|e| {
             identity_err(format!(
                 "key file {} holds no supported private key (expected \
-                 an unencrypted PKCS#8, EC or RSA PEM key)",
-                key_path.display()
+                 an unencrypted PKCS#8, EC or RSA PEM key): {}",
+                key_path.display(),
+                e
             ))
         })?;
 
@@ -2454,7 +2445,7 @@ mod tests {
         stream.read_exact(&mut buf).await.unwrap();
         drop(stream);
         assert_eq!(prompts.load(Ordering::SeqCst), 1);
-        let req = &seen.lock().unwrap()[0];
+        let req = seen.lock().unwrap()[0].clone();
         assert_eq!(req.fingerprint, fingerprint);
         assert!(req.ca_error.is_some());
         // Pin stored; second connect needs no prompt.
@@ -2860,8 +2851,7 @@ mod tests {
         let dir = TempDir::new("validity");
         let identity = test_identity(dir.path());
         let pem = std::fs::read(&identity.cert_path).unwrap();
-        let mut reader = io::BufReader::new(&pem[..]);
-        let certs: Vec<CertificateDer<'static>> = rustls_pemfile::certs(&mut reader)
+        let certs: Vec<CertificateDer<'static>> = CertificateDer::pem_slice_iter(&pem)
             .collect::<Result<_, _>>()
             .unwrap();
         let (not_before, not_after) = cert_validity(certs[0].as_ref()).unwrap();

@@ -41,6 +41,7 @@ use anyhow::Result;
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
@@ -224,11 +225,46 @@ struct PendingDownload {
     deadline: Instant,
 }
 
+/// Cancellation flag for one upload task. Deliberately not a
+/// oneshot channel: the dispatcher removes the `UploadWait` entry
+/// when the final `FileResult` arrives, and dropping a oneshot
+/// sender resolves its receiver with `Err` — which the upload
+/// task's `select!` raced against the (successful) result and
+/// sometimes reported a completed upload as "upload cancelled".
+/// With a flag + notify, only an explicit cancel sets it; the
+/// dispatcher dropping its handle means nothing.
+#[derive(Default)]
+struct CancelFlag {
+    cancelled: AtomicBool,
+    notify: Notify,
+}
+
+impl CancelFlag {
+    fn cancel(&self) {
+        self.cancelled.store(true, Ordering::SeqCst);
+        self.notify.notify_waiters();
+    }
+
+    fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::SeqCst)
+    }
+
+    /// Resolve only when explicitly cancelled.
+    async fn wait(&self) {
+        loop {
+            if self.is_cancelled() {
+                return;
+            }
+            self.notify.notified().await;
+        }
+    }
+}
+
 /// Where an in-flight upload waits for its two answers.
 struct UploadWait {
     ack_tx: Option<oneshot::Sender<std::result::Result<(), String>>>,
     result_tx: Option<oneshot::Sender<std::result::Result<(), String>>>,
-    cancel_tx: Option<oneshot::Sender<()>>,
+    cancel: Arc<CancelFlag>,
     abort: Option<tokio::task::AbortHandle>,
 }
 
@@ -657,15 +693,16 @@ async fn dispatcher(
                         let request_id = alloc_id(&mut ids, |id| uploads.contains_key(&id));
                         let (ack_tx, ack_rx) = oneshot::channel();
                         let (result_tx, result_rx) = oneshot::channel();
-                        let (cancel_tx, cancel_rx) = oneshot::channel();
+                        let cancel = Arc::new(CancelFlag::default());
                         let task = tokio::spawn(upload_task(
                             request_id, client_id, local, remote,
-                            sink.clone(), event_tx.clone(), ack_rx, result_rx, cancel_rx,
+                            sink.clone(), event_tx.clone(), ack_rx, result_rx,
+                            cancel.clone(),
                         ));
                         uploads.insert(request_id, UploadWait {
                             ack_tx: Some(ack_tx),
                             result_tx: Some(result_tx),
-                            cancel_tx: Some(cancel_tx),
+                            cancel,
                             abort: Some(task.abort_handle()),
                         });
                     }
@@ -738,10 +775,8 @@ async fn dispatcher(
                         }
                     }
                     SessionCmd::CancelUpload { request_id } => {
-                        if let Some(mut wait) = uploads.remove(&request_id) {
-                            if let Some(cancel) = wait.cancel_tx.take() {
-                                let _ = cancel.send(());
-                            }
+                        if let Some(wait) = uploads.remove(&request_id) {
+                            wait.cancel.cancel();
                             // The upload task emits UploadDone; late
                             // ack/result frames find no entry and are
                             // ignored.
@@ -1234,8 +1269,8 @@ async fn handle_incoming(
                 }
             }
         }
-        Frame::DesktopStop { session_id } => {
-            if desktop_sessions.remove(&session_id).is_some() {
+        Frame::DesktopStop { session_id }
+            if desktop_sessions.remove(&session_id).is_some() => {
                 if matches!(pending_desktop,
                     Some(SessionEvent::DesktopFrame { session_id: id, .. }) if *id == session_id)
                 {
@@ -1243,7 +1278,6 @@ async fn handle_incoming(
                 }
                 send_event(event_tx, SessionEvent::DesktopStopped { session_id }).await;
             }
-        }
         _ => {}
     }
 }
@@ -1262,7 +1296,7 @@ async fn upload_task(
     event_tx: mpsc::Sender<SessionEvent>,
     ack_rx: oneshot::Receiver<std::result::Result<(), String>>,
     result_rx: oneshot::Receiver<std::result::Result<(), String>>,
-    mut cancel_rx: oneshot::Receiver<()>,
+    cancel: Arc<CancelFlag>,
 ) {
     let deadline = Instant::now() + TRANSFER_DEADLINE;
     let mut announced = false;
@@ -1285,7 +1319,7 @@ async fn upload_task(
         let mut buf = vec![0u8; DATA_CHUNK_SIZE];
         let mut remaining = size;
         while remaining > 0 {
-            if cancel_rx.try_recv().is_ok() {
+            if cancel.is_cancelled() {
                 return Err("upload cancelled".to_string());
             }
             let want = remaining.min(buf.len() as u64) as usize;
@@ -1313,11 +1347,11 @@ async fn upload_task(
         .map_err(|_| "control writer gone".to_string())?;
         announced = true;
         tokio::select! {
-            _ = &mut cancel_rx => return Err("upload cancelled".to_string()),
+            _ = cancel.wait() => return Err("upload cancelled".to_string()),
             ack = timeout(Duration::from_secs(30), ack_rx) => match ack {
                 Ok(Ok(Ok(()))) => {}
                 Ok(Ok(Err(msg))) => return Err(msg),
-                Ok(Err(_)) => return Err("upload cancelled".to_string()),
+                Ok(Err(_)) => return Err("operator session closed during upload".to_string()),
                 Err(_) => return Err("timed out waiting for upload acknowledgement".to_string()),
             }
         }
@@ -1346,7 +1380,7 @@ async fn upload_task(
             // Await capacity: a slow link pauses reading the file
             // instead of queueing it in memory (audit C1).
             tokio::select! {
-                _ = &mut cancel_rx => return Err("upload cancelled".to_string()),
+                _ = cancel.wait() => return Err("upload cancelled".to_string()),
                 res = sink.send_data(Frame::FileData {
                     request_id,
                     data: buf[..n].to_vec(),
@@ -1373,11 +1407,11 @@ async fn upload_task(
         announced = false; // transfer properly ended; no cleanup End needed
         let remaining_time = deadline.saturating_duration_since(Instant::now());
         tokio::select! {
-            _ = &mut cancel_rx => Err("upload cancelled".to_string()),
+            _ = cancel.wait() => Err("upload cancelled".to_string()),
             res = timeout(remaining_time, result_rx) => match res {
                 Ok(Ok(Ok(()))) => Ok(()),
                 Ok(Ok(Err(msg))) => Err(msg),
-                Ok(Err(_)) => Err("upload cancelled".to_string()),
+                Ok(Err(_)) => Err("operator session closed during upload".to_string()),
                 Err(_) => Err("timed out waiting for upload result".to_string()),
             }
         }

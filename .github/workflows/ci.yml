@@ -1,0 +1,88 @@
+# CI for 元启深空 (Yuanqi Shenkong), from the WeChat public account
+# 「元启深空」. Linux build + full test suite (unit + end-to-end
+# integration tests on localhost), Windows GNU cross-compile of the
+# CLI and GUI, and format/clippy checks.
+#
+# 本文件随 P1 工程化阶段上线；GitHub Actions 的实际运行结果以仓库
+# Actions 页为准。/ This workflow ships with the P1 engineering
+# phase; the Actions tab is the source of truth for run results.
+
+name: CI
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+  workflow_dispatch:
+
+# A newer push to the same ref supersedes a still-running CI.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  linux:
+    name: Linux build, test, fmt, clippy
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install GUI system libraries
+        # eframe/egui (X11 + Wayland) and rfd file dialogs.
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev \
+            libxkbcommon-dev libwayland-dev libgtk-3-dev
+
+      - name: Install Rust (stable, with rustfmt + clippy)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Format check (new test/bench code)
+        # The existing hand-formatted sources are not rustfmt-clean
+        # repo-wide; reformatting them would bury real changes in
+        # churn. New code under tests/ and examples/ is kept
+        # rustfmt-clean and checked here.
+        run: rustfmt --edition 2021 --check tests/common/mod.rs tests/e2e_tunnel.rs tests/e2e_operator.rs tests/e2e_tls.rs examples/bench.rs
+
+      - name: Clippy (warnings are errors)
+        run: cargo clippy --release --workspace --all-targets -- -D warnings
+
+      - name: Build (release, workspace)
+        run: cargo build --release --workspace
+
+      - name: "Test (release, workspace: unit + integration)"
+        run: cargo test --release --workspace
+
+  windows-gnu:
+    name: Windows GNU cross-compile (CLI + GUI)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install MinGW-w64
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends gcc-mingw-w64-x86-64
+
+      - name: Install Rust (stable, Windows GNU target)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-gnu
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: windows-gnu
+
+      - name: Cross-compile CLI + GUI (release)
+        run: cargo build --release --workspace --target x86_64-pc-windows-gnu
