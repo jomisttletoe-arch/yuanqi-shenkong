@@ -64,6 +64,9 @@ class MainActivity : AppCompatActivity() {
     private lateinit var binding: ActivityMainBinding
     private var currentTag: String = TAB_CONNECT
 
+    // Animated header logo; plays only while the activity is resumed.
+    private var headerLogo: AnimatedLogo? = null
+
     // -- TLS prompt plumbing ----------------------------------------------
     // One confirmation dialog at a time (the core already deduplicates
     // simultaneous prompts for the same endpoint+fingerprint, so tunnel
@@ -108,6 +111,7 @@ class MainActivity : AppCompatActivity() {
         state = SessionState(this)
         binding = ActivityMainBinding.inflate(layoutInflater)
         setContentView(binding.root)
+        headerLogo = AnimatedLogo(binding.imageLogo).also { it.attach() }
         binding.tabConnect.setOnClickListener { showTab(TAB_CONNECT) }
         binding.tabClients.setOnClickListener { showTab(TAB_CLIENTS) }
         binding.tabShell.setOnClickListener { showTab(TAB_SHELL) }
@@ -119,12 +123,14 @@ class MainActivity : AppCompatActivity() {
 
     override fun onResume() {
         super.onResume()
+        headerLogo?.start()
         lastSampleAtMs = 0L
         tickHandler.removeCallbacks(tick)
         tickHandler.post(tick)
     }
 
     override fun onPause() {
+        headerLogo?.stop()
         tickHandler.removeCallbacks(tick)
         super.onPause()
     }
@@ -139,6 +145,8 @@ class MainActivity : AppCompatActivity() {
         state.tunnel = null
         state.operator?.disconnect()
         state.operator = null
+        headerLogo?.release()
+        headerLogo = null
         super.onDestroy()
     }
 

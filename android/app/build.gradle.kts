@@ -130,8 +130,32 @@ val generateLauncherIcons by tasks.registering {
     }
 }
 
-tasks.named("preBuild") { dependsOn(generateLauncherIcons) }
+// ---------------------------------------------------------------------------
+// Animated in-app logo, same route: the master is tracked as text in
+// ../../assets/logo-anim.gif.b64 (600x600 transparent GIF, base64) and
+// decoded into res/raw/logo_anim.gif before resource processing. The
+// generated GIF is gitignored. Only the in-app logo areas play it
+// (AnimatedLogo.kt); the launcher/round/adaptive program icons above
+// stay static.
+val animatedLogoSource = layout.projectDirectory.file("../../assets/logo-anim.gif.b64")
+
+val generateAnimatedLogo by tasks.registering {
+    description = "Decode assets/logo-anim.gif.b64 into res/raw/logo_anim.gif"
+    inputs.file(animatedLogoSource)
+    outputs.file(resDir.file("raw/logo_anim.gif"))
+    doLast {
+        val gif = Base64.getMimeDecoder().decode(animatedLogoSource.asFile.readText())
+        check(gif.size > 6 && gif.decodeToString(0, 4) == "GIF8") {
+            "decoded animated logo is not a GIF: ${animatedLogoSource.asFile}"
+        }
+        val out = resDir.file("raw/logo_anim.gif").asFile
+        out.parentFile.mkdirs()
+        out.writeBytes(gif)
+    }
+}
+
+tasks.named("preBuild") { dependsOn(generateLauncherIcons, generateAnimatedLogo) }
 tasks.matching {
     (it.name.startsWith("merge") || it.name.startsWith("process")) &&
         it.name.endsWith("Resources")
-}.configureEach { dependsOn(generateLauncherIcons) }
+}.configureEach { dependsOn(generateLauncherIcons, generateAnimatedLogo) }

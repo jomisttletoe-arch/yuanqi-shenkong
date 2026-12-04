@@ -29,6 +29,9 @@ class ConnectFragment : Fragment() {
     private var _binding: FragmentConnectBinding? = null
     private val binding get() = _binding!!
 
+    // Animated logo in the status card; plays only while resumed.
+    private var logo: AnimatedLogo? = null
+
     // Expected fingerprint is stored per endpoint; remember which
     // endpoint the field was loaded for (and its loaded value) so
     // editing the server address never saves one server's expected
@@ -56,6 +59,7 @@ class ConnectFragment : Fragment() {
     }
 
     override fun onViewCreated(view: View, savedInstanceState: Bundle?) {
+        logo = AnimatedLogo(binding.imageLogo).also { it.attach() }
         val state = activity().state
         binding.editServer.setText(state.server)
         binding.editClientToken.setText(state.clientToken)
@@ -85,11 +89,13 @@ class ConnectFragment : Fragment() {
 
     override fun onResume() {
         super.onResume()
+        logo?.start()
         handler.removeCallbacks(refresher)
         handler.post(refresher)
     }
 
     override fun onPause() {
+        logo?.stop()
         handler.removeCallbacks(refresher)
         // Persist edits (e.g. the operator token) even when the user
         // switches tabs without tapping Connect.
@@ -98,6 +104,8 @@ class ConnectFragment : Fragment() {
     }
 
     override fun onDestroyView() {
+        logo?.release()
+        logo = null
         handler.removeCallbacks(refresher)
         _binding = null
         super.onDestroyView()

@@ -49,3 +49,4 @@ android/app/src/main/res/mipmap-*/ic_launcher.png
 android/app/src/main/res/mipmap-*/ic_launcher_round.png
 android/app/src/main/res/drawable-nodpi/logo.png
 android/app/src/main/res/drawable-nodpi/ic_launcher_foreground.png
+android/app/src/main/res/raw/logo_anim.gif

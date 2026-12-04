@@ -18,6 +18,8 @@
         android:paddingRight="14dp"
         android:paddingBottom="8dp">
 
+        <!-- Animated at runtime (AnimatedLogo, transparent GIF);
+             src is the static logo placeholder/fallback. -->
         <ImageView
             android:id="@+id/image_logo"
             android:layout_width="44dp"
