@@ -24,6 +24,7 @@ use std::path::Path;
 pub struct FileConfig {
     pub server: Option<ServerSection>,
     pub client: Option<ClientSection>,
+    pub operator: Option<OperatorSection>,
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -38,6 +39,16 @@ pub struct ClientSection {
     pub server: Option<String>,
     pub token: Option<String>,
     pub forward: Option<Vec<String>>,
+    pub name: Option<String>,
+    pub file_root: Option<String>,
+}
+
+/// Shared by the operator subcommands (shell, clients, ls, download,
+/// upload): which server to talk to and the token that gates it.
+#[derive(Debug, Deserialize, Default)]
+pub struct OperatorSection {
+    pub server: Option<String>,
+    pub token: Option<String>,
 }
 
 impl FileConfig {

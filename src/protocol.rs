@@ -45,6 +45,40 @@ pub const FRAME_STREAM_DATA: u8 = 0x06;
 pub const FRAME_STREAM_CLOSE: u8 = 0x07;
 pub const FRAME_PING: u8 = 0x08;
 pub const FRAME_PONG: u8 = 0x09;
+pub const FRAME_CLIENT_HELLO: u8 = 0x0A;
+pub const FRAME_OPERATOR_HELLO: u8 = 0x0B;
+pub const FRAME_LIST_CLIENTS: u8 = 0x0C;
+pub const FRAME_CLIENTS_LIST: u8 = 0x0D;
+pub const FRAME_SHELL_RUN: u8 = 0x10;
+pub const FRAME_SHELL_OUTPUT: u8 = 0x11;
+pub const FRAME_SHELL_EXIT: u8 = 0x12;
+pub const FRAME_FILE_LIST: u8 = 0x20;
+pub const FRAME_FILE_LIST_RESULT: u8 = 0x21;
+pub const FRAME_FILE_GET: u8 = 0x22;
+pub const FRAME_FILE_GET_META: u8 = 0x23;
+pub const FRAME_FILE_DATA: u8 = 0x24;
+pub const FRAME_FILE_DATA_END: u8 = 0x25;
+pub const FRAME_FILE_PUT: u8 = 0x26;
+pub const FRAME_FILE_PUT_ACK: u8 = 0x27;
+pub const FRAME_FILE_RESULT: u8 = 0x28;
+
+/// One connected tunnel client, as shown to an operator.
+#[derive(Debug, Clone)]
+pub struct ClientInfo {
+    pub id: u32,
+    pub name: String,
+    pub peer: String,
+}
+
+/// One directory entry returned by a file listing.
+#[derive(Debug, Clone)]
+pub struct FileEntry {
+    pub name: String,
+    pub is_dir: bool,
+    pub size: u64,
+    /// Last-modified time, seconds since the Unix epoch (0 if unknown).
+    pub modified: u64,
+}
 
 /// A single protocol frame.
 #[derive(Debug, Clone)]
@@ -77,6 +111,101 @@ pub enum Frame {
     Ping,
     /// Either direction. Answer to Ping.
     Pong,
+    /// Client -> server. Sent right after a successful auth; announces
+    /// the client's display name so an operator can pick it later.
+    ClientHello { name: String },
+    /// Operator -> server. Sent right after a successful auth; marks this
+    /// connection as an operator session (no forwards, no listeners).
+    /// An operator routes shell/file requests to a chosen client.
+    OperatorHello,
+    /// Operator -> server. Ask for the list of connected clients.
+    ListClients,
+    /// Server -> operator. Answers ListClients.
+    ClientsList { clients: Vec<ClientInfo> },
+    /// Operator -> server -> client. Run `command` on client `client_id`
+    /// with the platform shell (`shell`: "auto", "sh", "cmd", "powershell").
+    /// `timeout_secs` bounds the whole run (0 = server default).
+    ShellRun {
+        session_id: u32,
+        client_id: u32,
+        shell: String,
+        command: String,
+        timeout_secs: u32,
+    },
+    /// Client -> server -> operator. A chunk of shell output.
+    /// `stream`: 1 = stdout, 2 = stderr.
+    ShellOutput {
+        session_id: u32,
+        stream: u8,
+        data: Vec<u8>,
+    },
+    /// Client -> server -> operator. The shell command finished.
+    /// `code`: exit code, or -1 when it was killed / timed out / failed
+    /// to start (see `message`).
+    ShellExit {
+        session_id: u32,
+        code: i32,
+        message: String,
+    },
+    /// Operator -> server -> client. List directory `path` (relative to
+    /// the client's file root).
+    FileList {
+        request_id: u32,
+        client_id: u32,
+        path: String,
+    },
+    /// Client -> server -> operator. Answers FileList.
+    FileListResult {
+        request_id: u32,
+        ok: bool,
+        message: String,
+        entries: Vec<FileEntry>,
+    },
+    /// Operator -> server -> client. Download file `path` from the client.
+    FileGet {
+        request_id: u32,
+        client_id: u32,
+        path: String,
+    },
+    /// Client -> server -> operator. Answers FileGet; `sha256` is the
+    /// hash of the whole file, used by the operator to verify the download.
+    /// `size` is 0 and `sha256` all zeros when `ok` is false.
+    FileGetMeta {
+        request_id: u32,
+        ok: bool,
+        message: String,
+        size: u64,
+        sha256: [u8; 32],
+    },
+    /// Either direction. One chunk of a file transfer (download:
+    /// client -> operator; upload: operator -> client).
+    FileData { request_id: u32, data: Vec<u8> },
+    /// Either direction. No more chunks for `request_id`; the receiver
+    /// verifies size + hash and answers (upload: FileResult).
+    FileDataEnd { request_id: u32 },
+    /// Operator -> server -> client. Upload a file to `path` on the client.
+    /// `size` and `sha256` describe the whole file.
+    FilePut {
+        request_id: u32,
+        client_id: u32,
+        path: String,
+        size: u64,
+        sha256: [u8; 32],
+    },
+    /// Client -> server -> operator. Answers FilePut: ready to receive
+    /// chunks, or refused (`ok` false with a reason).
+    FilePutAck {
+        request_id: u32,
+        ok: bool,
+        message: String,
+    },
+    /// Client -> server -> operator. Final result of an upload, after the
+    /// client verified size + hash of the received bytes.
+    FileResult {
+        request_id: u32,
+        ok: bool,
+        message: String,
+    },
     /// Either direction. A frame type this build does not know yet.
     /// Kept (not an error) so newer peers can add message kinds without
     /// breaking older endpoints: the frame is ignored, the connection lives.
@@ -89,6 +218,21 @@ fn put_u16(buf: &mut Vec<u8>, v: u16) {
 
 fn put_u32(buf: &mut Vec<u8>, v: u32) {
     buf.extend_from_slice(&v.to_be_bytes());
+}
+
+fn put_u64(buf: &mut Vec<u8>, v: u64) {
+    buf.extend_from_slice(&v.to_be_bytes());
+}
+
+fn put_i32(buf: &mut Vec<u8>, v: i32) {
+    buf.extend_from_slice(&v.to_be_bytes());
+}
+
+/// Length-prefixed string (u16 length + UTF-8 bytes). Use for string
+/// fields that are not the last field of a frame.
+fn put_str(buf: &mut Vec<u8>, s: &str) {
+    put_u16(buf, s.len() as u16);
+    buf.extend_from_slice(s.as_bytes());
 }
 
 fn put_bytes(buf: &mut Vec<u8>, data: &[u8]) {
@@ -111,6 +255,47 @@ fn get_u32(src: &[u8], pos: &mut usize) -> io::Result<u32> {
     let v = u32::from_be_bytes([src[*pos], src[*pos + 1], src[*pos + 2], src[*pos + 3]]);
     *pos += 4;
     Ok(v)
+}
+
+fn get_u64(src: &[u8], pos: &mut usize) -> io::Result<u64> {
+    if src.len() < *pos + 8 {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "short u64"));
+    }
+    let mut b = [0u8; 8];
+    b.copy_from_slice(&src[*pos..*pos + 8]);
+    *pos += 8;
+    Ok(u64::from_be_bytes(b))
+}
+
+fn get_i32(src: &[u8], pos: &mut usize) -> io::Result<i32> {
+    if src.len() < *pos + 4 {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "short i32"));
+    }
+    let mut b = [0u8; 4];
+    b.copy_from_slice(&src[*pos..*pos + 4]);
+    *pos += 4;
+    Ok(i32::from_be_bytes(b))
+}
+
+fn get_str(src: &[u8], pos: &mut usize) -> io::Result<String> {
+    let len = get_u16(src, pos)? as usize;
+    if src.len() < *pos + len {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "short string"));
+    }
+    let s = String::from_utf8(src[*pos..*pos + len].to_vec())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid utf-8 string"))?;
+    *pos += len;
+    Ok(s)
+}
+
+fn get_hash(src: &[u8], pos: &mut usize) -> io::Result<[u8; 32]> {
+    if src.len() < *pos + 32 {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "short hash"));
+    }
+    let mut h = [0u8; 32];
+    h.copy_from_slice(&src[*pos..*pos + 32]);
+    *pos += 32;
+    Ok(h)
 }
 
 fn get_u8(src: &[u8], pos: &mut usize) -> io::Result<u8> {
@@ -183,6 +368,150 @@ impl Frame {
             }
             Frame::Ping => buf.push(FRAME_PING),
             Frame::Pong => buf.push(FRAME_PONG),
+            Frame::ClientHello { name } => {
+                buf.push(FRAME_CLIENT_HELLO);
+                put_str(&mut buf, name);
+            }
+            Frame::OperatorHello => buf.push(FRAME_OPERATOR_HELLO),
+            Frame::ListClients => buf.push(FRAME_LIST_CLIENTS),
+            Frame::ClientsList { clients } => {
+                buf.push(FRAME_CLIENTS_LIST);
+                put_u32(&mut buf, clients.len() as u32);
+                for c in clients {
+                    put_u32(&mut buf, c.id);
+                    put_str(&mut buf, &c.name);
+                    put_str(&mut buf, &c.peer);
+                }
+            }
+            Frame::ShellRun {
+                session_id,
+                client_id,
+                shell,
+                command,
+                timeout_secs,
+            } => {
+                buf.push(FRAME_SHELL_RUN);
+                put_u32(&mut buf, *session_id);
+                put_u32(&mut buf, *client_id);
+                put_str(&mut buf, shell);
+                put_str(&mut buf, command);
+                put_u32(&mut buf, *timeout_secs);
+            }
+            Frame::ShellOutput {
+                session_id,
+                stream,
+                data,
+            } => {
+                buf.push(FRAME_SHELL_OUTPUT);
+                put_u32(&mut buf, *session_id);
+                buf.push(*stream);
+                put_bytes(&mut buf, data);
+            }
+            Frame::ShellExit {
+                session_id,
+                code,
+                message,
+            } => {
+                buf.push(FRAME_SHELL_EXIT);
+                put_u32(&mut buf, *session_id);
+                put_i32(&mut buf, *code);
+                put_bytes(&mut buf, message.as_bytes());
+            }
+            Frame::FileList {
+                request_id,
+                client_id,
+                path,
+            } => {
+                buf.push(FRAME_FILE_LIST);
+                put_u32(&mut buf, *request_id);
+                put_u32(&mut buf, *client_id);
+                put_str(&mut buf, path);
+            }
+            Frame::FileListResult {
+                request_id,
+                ok,
+                message,
+                entries,
+            } => {
+                buf.push(FRAME_FILE_LIST_RESULT);
+                put_u32(&mut buf, *request_id);
+                buf.push(if *ok { 1 } else { 0 });
+                put_str(&mut buf, message);
+                put_u32(&mut buf, entries.len() as u32);
+                for e in entries {
+                    put_str(&mut buf, &e.name);
+                    buf.push(if e.is_dir { 1 } else { 0 });
+                    put_u64(&mut buf, e.size);
+                    put_u64(&mut buf, e.modified);
+                }
+            }
+            Frame::FileGet {
+                request_id,
+                client_id,
+                path,
+            } => {
+                buf.push(FRAME_FILE_GET);
+                put_u32(&mut buf, *request_id);
+                put_u32(&mut buf, *client_id);
+                put_str(&mut buf, path);
+            }
+            Frame::FileGetMeta {
+                request_id,
+                ok,
+                message,
+                size,
+                sha256,
+            } => {
+                buf.push(FRAME_FILE_GET_META);
+                put_u32(&mut buf, *request_id);
+                buf.push(if *ok { 1 } else { 0 });
+                put_str(&mut buf, message);
+                put_u64(&mut buf, *size);
+                put_bytes(&mut buf, sha256);
+            }
+            Frame::FileData { request_id, data } => {
+                buf.push(FRAME_FILE_DATA);
+                put_u32(&mut buf, *request_id);
+                put_bytes(&mut buf, data);
+            }
+            Frame::FileDataEnd { request_id } => {
+                buf.push(FRAME_FILE_DATA_END);
+                put_u32(&mut buf, *request_id);
+            }
+            Frame::FilePut {
+                request_id,
+                client_id,
+                path,
+                size,
+                sha256,
+            } => {
+                buf.push(FRAME_FILE_PUT);
+                put_u32(&mut buf, *request_id);
+                put_u32(&mut buf, *client_id);
+                put_str(&mut buf, path);
+                put_u64(&mut buf, *size);
+                put_bytes(&mut buf, sha256);
+            }
+            Frame::FilePutAck {
+                request_id,
+                ok,
+                message,
+            } => {
+                buf.push(FRAME_FILE_PUT_ACK);
+                put_u32(&mut buf, *request_id);
+                buf.push(if *ok { 1 } else { 0 });
+                put_bytes(&mut buf, message.as_bytes());
+            }
+            Frame::FileResult {
+                request_id,
+                ok,
+                message,
+            } => {
+                buf.push(FRAME_FILE_RESULT);
+                put_u32(&mut buf, *request_id);
+                buf.push(if *ok { 1 } else { 0 });
+                put_bytes(&mut buf, message.as_bytes());
+            }
             Frame::Unknown { ty, payload } => {
                 buf.push(*ty);
                 put_bytes(&mut buf, payload);
@@ -247,6 +576,155 @@ impl Frame {
             }
             FRAME_PING => Ok(Frame::Ping),
             FRAME_PONG => Ok(Frame::Pong),
+            FRAME_CLIENT_HELLO => Ok(Frame::ClientHello {
+                name: get_str(payload, &mut pos)?,
+            }),
+            FRAME_OPERATOR_HELLO => Ok(Frame::OperatorHello),
+            FRAME_LIST_CLIENTS => Ok(Frame::ListClients),
+            FRAME_CLIENTS_LIST => {
+                let count = get_u32(payload, &mut pos)? as usize;
+                let mut clients = Vec::with_capacity(count.min(1024));
+                for _ in 0..count {
+                    clients.push(ClientInfo {
+                        id: get_u32(payload, &mut pos)?,
+                        name: get_str(payload, &mut pos)?,
+                        peer: get_str(payload, &mut pos)?,
+                    });
+                }
+                Ok(Frame::ClientsList { clients })
+            }
+            FRAME_SHELL_RUN => {
+                let session_id = get_u32(payload, &mut pos)?;
+                let client_id = get_u32(payload, &mut pos)?;
+                let shell = get_str(payload, &mut pos)?;
+                let command = get_str(payload, &mut pos)?;
+                let timeout_secs = get_u32(payload, &mut pos)?;
+                Ok(Frame::ShellRun {
+                    session_id,
+                    client_id,
+                    shell,
+                    command,
+                    timeout_secs,
+                })
+            }
+            FRAME_SHELL_OUTPUT => {
+                let session_id = get_u32(payload, &mut pos)?;
+                let stream = get_u8(payload, &mut pos)?;
+                let data = payload[pos..].to_vec();
+                Ok(Frame::ShellOutput {
+                    session_id,
+                    stream,
+                    data,
+                })
+            }
+            FRAME_SHELL_EXIT => {
+                let session_id = get_u32(payload, &mut pos)?;
+                let code = get_i32(payload, &mut pos)?;
+                let message = get_string(payload, &mut pos)?;
+                Ok(Frame::ShellExit {
+                    session_id,
+                    code,
+                    message,
+                })
+            }
+            FRAME_FILE_LIST => {
+                let request_id = get_u32(payload, &mut pos)?;
+                let client_id = get_u32(payload, &mut pos)?;
+                let path = get_str(payload, &mut pos)?;
+                Ok(Frame::FileList {
+                    request_id,
+                    client_id,
+                    path,
+                })
+            }
+            FRAME_FILE_LIST_RESULT => {
+                let request_id = get_u32(payload, &mut pos)?;
+                let ok = get_u8(payload, &mut pos)? != 0;
+                let message = get_str(payload, &mut pos)?;
+                let count = get_u32(payload, &mut pos)? as usize;
+                let mut entries = Vec::with_capacity(count.min(100_000));
+                for _ in 0..count {
+                    entries.push(FileEntry {
+                        name: get_str(payload, &mut pos)?,
+                        is_dir: get_u8(payload, &mut pos)? != 0,
+                        size: get_u64(payload, &mut pos)?,
+                        modified: get_u64(payload, &mut pos)?,
+                    });
+                }
+                Ok(Frame::FileListResult {
+                    request_id,
+                    ok,
+                    message,
+                    entries,
+                })
+            }
+            FRAME_FILE_GET => {
+                let request_id = get_u32(payload, &mut pos)?;
+                let client_id = get_u32(payload, &mut pos)?;
+                let path = get_str(payload, &mut pos)?;
+                Ok(Frame::FileGet {
+                    request_id,
+                    client_id,
+                    path,
+                })
+            }
+            FRAME_FILE_GET_META => {
+                let request_id = get_u32(payload, &mut pos)?;
+                let ok = get_u8(payload, &mut pos)? != 0;
+                let message = get_str(payload, &mut pos)?;
+                let size = get_u64(payload, &mut pos)?;
+                let sha256 = get_hash(payload, &mut pos)?;
+                Ok(Frame::FileGetMeta {
+                    request_id,
+                    ok,
+                    message,
+                    size,
+                    sha256,
+                })
+            }
+            FRAME_FILE_DATA => {
+                let request_id = get_u32(payload, &mut pos)?;
+                let data = payload[pos..].to_vec();
+                Ok(Frame::FileData { request_id, data })
+            }
+            FRAME_FILE_DATA_END => {
+                let request_id = get_u32(payload, &mut pos)?;
+                Ok(Frame::FileDataEnd { request_id })
+            }
+            FRAME_FILE_PUT => {
+                let request_id = get_u32(payload, &mut pos)?;
+                let client_id = get_u32(payload, &mut pos)?;
+                let path = get_str(payload, &mut pos)?;
+                let size = get_u64(payload, &mut pos)?;
+                let sha256 = get_hash(payload, &mut pos)?;
+                Ok(Frame::FilePut {
+                    request_id,
+                    client_id,
+                    path,
+                    size,
+                    sha256,
+                })
+            }
+            FRAME_FILE_PUT_ACK => {
+                let request_id = get_u32(payload, &mut pos)?;
+                let ok = get_u8(payload, &mut pos)? != 0;
+                let message = get_string(payload, &mut pos)?;
+                Ok(Frame::FilePutAck {
+                    request_id,
+                    ok,
+                    message,
+                })
+            }
+            FRAME_FILE_RESULT => {
+                let request_id = get_u32(payload, &mut pos)?;
+                let ok = get_u8(payload, &mut pos)? != 0;
+                let message = get_string(payload, &mut pos)?;
+                Ok(Frame::FileResult {
+                    request_id,
+                    ok,
+                    message,
+                })
+            }
             other => Ok(Frame::Unknown {
                 ty: other,
                 payload: payload[pos..].to_vec(),
