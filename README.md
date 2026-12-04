@@ -152,7 +152,7 @@ Older versions used one token for both clients and operators. To migrate:
 4. 操作端：改用 `--operator-token YOUR-OPERATOR-TOKEN`。旧写法 `--token` 在操作端命令上仍可作别名使用，但填的必须是操作端 token，且已不推荐；配置文件 `[operator]` 段改写 `operator_token`（旧的 `token` 键仍可作回退）。
 5. 图形界面：Client token 填客户端 token，Operator token 填操作端 token，并按需勾选 shell / files 两个开关。
 6. 如果转发用了小于 1024 的远程端口，要么换到 1024 以上，要么给服务端加 `--allow-privileged-ports`。
-7. 安卓应用只填一个 token：填操作端 token 才能用操作端功能，填客户端 token 才能作为隧道客户端连接，按当前用途填对应的那个。
+7. 安卓应用分别填写客户端令牌和操作端令牌：前者用于手机作为隧道客户端，后者用于操作其他设备；只加入隧道时操作端令牌可留空。远程终端和远程文件开关默认关闭。
 
 1. Generate two different random tokens of at least 32 characters (see `openssl rand -hex 24` above). If the old token is shorter than 32 characters it must be replaced; even if it is long enough, rotating both is recommended, because the old token once carried both roles' privileges.
 2. Server: put the client token in `--token` and add `--operator-token` with the operator token (or `token` / `operator_token` in the config). The server refuses to start if the two are equal.
@@ -160,7 +160,7 @@ Older versions used one token for both clients and operators. To migrate:
 4. Operators: switch to `--operator-token YOUR-OPERATOR-TOKEN`. The old `--token` spelling still works as a deprecated alias on operator commands, but the value must now be the operator token; in the config file, write `operator_token` in `[operator]` (the old `token` key remains as a fallback).
 5. GUI: fill Client token with the client token and Operator token with the operator token, and tick the shell / files checkboxes as needed.
 6. If a forward uses a remote port below 1024, either move it to 1024 or above, or start the server with `--allow-privileged-ports`.
-7. The Android app takes a single token: enter the operator token for operator features, or the client token to connect as a tunnel client — whichever role you are using it as.
+7. The Android app has separate client-token and operator-token fields: the first joins the phone as a tunnel client, the second operates other devices; leave the operator token empty if the phone only joins. Remote terminal and remote files switches are off by default.
 
 日志每行记录一个事件（连接建立/关闭、鉴权、转发状态）。日志不记录 token、shell 命令文本、文件内容或桌面帧内容。需要更详细的信息可设置 `RUST_LOG=debug`。
 
@@ -290,23 +290,23 @@ On Linux, remote desktop needs X11 and libXtst (present on most desktop systems;
 | Linux x86_64 | 已构建并通过端到端测试（含桌面端图形界面 `yuanqi-gui`）/ built and end-to-end tested (desktop GUI `yuanqi-gui` included) |
 | Windows x86_64 | 已交叉编译通过（`x86_64-pc-windows-gnu`，MinGW 链接器；CLI 与 GUI 均已编出），尚未在 Windows 上实测运行 / cross-compiled (`x86_64-pc-windows-gnu`, MinGW linker; CLI and GUI both built), not yet run-tested on Windows |
 | macOS | 计划中（交叉编译需要 macOS SDK / osxcross）/ planned (needs macOS SDK / osxcross for cross builds) |
-| Android (aarch64) | 源码在 `android/`，APK 尚未发布、未真机验证；应用只填一个 token，按角色填客户端 token 或操作端 token（见 USAGE.md）/ source in `android/`, no APK published or device-verified yet; the app takes a single token — enter the client or operator token for the role in use (see USAGE.md) |
+| Android (aarch64) | 源码在 `android/`，APK 尚未发布、未真机验证；应用分别填写客户端/操作端令牌，带实时流量曲线与启动图标（见 USAGE.md）/ source in `android/`, no APK published or device-verified yet; separate client/operator token fields, live traffic graph, and launcher icon included (see USAGE.md) |
 
 ## 安装包 · Packages
 
-从源码构建见上文；发布包由 `packaging/` 下的脚本生成（`pack-linux.sh`、 `pack-deb.sh`、`pack-windows.sh`，均不联网、不依赖第三方服务）。三个包都包含本 README。
+从源码构建见上文；发布包由 `packaging/` 下的脚本生成（`pack-linux.sh`、 `pack-deb.sh`、`pack-windows.sh`，均不联网、不依赖第三方服务）。三个包都包含本 README。logo 主图以 base64 文本存放在 `assets/logo.png.b64`，全部图标（窗口、Linux 应用菜单、Windows `.ico`、安卓启动图标）在构建/打包时自动生成，源码树里没有二进制图片。
 
-Build from source as above; release packages are produced by the scripts in `packaging/` (`pack-linux.sh`, `pack-deb.sh`, `pack-windows.sh`; no network, no third-party service). All three packages include this README.
+Build from source as above; release packages are produced by the scripts in `packaging/` (`pack-linux.sh`, `pack-deb.sh`, `pack-windows.sh`; no network, no third-party service). All three packages include this README. The master logo is stored as base64 text in `assets/logo.png.b64`; every icon (window, Linux launcher, Windows `.ico`, Android launcher) is generated automatically at build/packaging time, so the source tree contains no binary images.
 
 | 包 Package | 内容 Contents | 安装与运行 Install & run |
 | ---------- | ------------- | ------------------------ |
-| `yuanqi-shenkong-linux-x86_64.tar.gz` | CLI `yuanqi-shenkong` + 桌面端图形界面 `yuanqi-gui` + README / CLI + desktop GUI `yuanqi-gui` + README | 解压后直接运行 / unpack and run: `tar xzf yuanqi-shenkong-linux-x86_64.tar.gz && ./yuanqi-shenkong-linux-x86_64/yuanqi-shenkong server --listen 0.0.0.0:7000 --token YOUR-SECRET-TOKEN --operator-token YOUR-OPERATOR-TOKEN` |
-| `yuanqi-shenkong_<version>_amd64.deb` | 仅 CLI：`/usr/bin/yuanqi-shenkong` + README / CLI only: `/usr/bin/yuanqi-shenkong` + README | `sudo dpkg -i yuanqi-shenkong_0.1.0_amd64.deb`（或 `sudo apt install ./yuanqi-shenkong_0.1.0_amd64.deb`），然后直接运行 `yuanqi-shenkong` / install, then just run `yuanqi-shenkong` |
-| `yuanqi-shenkong-windows-x86_64.zip` | `yuanqi-shenkong.exe` + `yuanqi-gui.exe` + README | 解压后双击 `yuanqi-gui.exe` 打开图形界面，或在命令行运行 `yuanqi-shenkong.exe` / unzip, then double-click `yuanqi-gui.exe` for the GUI, or run `yuanqi-shenkong.exe` from a command prompt |
+| `yuanqi-shenkong-linux-x86_64.tar.gz` | CLI + 桌面 GUI + 图标/desktop 文件 + README/USAGE/LICENSE / CLI + desktop GUI + icons/desktop entry + README/USAGE/LICENSE | 解压后直接运行 / unpack and run: `tar xzf yuanqi-shenkong-linux-x86_64.tar.gz && ./yuanqi-shenkong-linux-x86_64/yuanqi-shenkong server --listen 0.0.0.0:7000 --token YOUR-SECRET-TOKEN --operator-token YOUR-OPERATOR-TOKEN` |
+| `yuanqi-shenkong_<version>_amd64.deb` | CLI + 桌面 GUI（已构建时）+ 应用菜单图标 + 文档/许可证 / CLI + desktop GUI when built + launcher icons + docs/license | `sudo dpkg -i yuanqi-shenkong_0.1.0_amd64.deb`（或 `sudo apt install ./yuanqi-shenkong_0.1.0_amd64.deb`），然后直接运行 `yuanqi-shenkong` / install, then just run `yuanqi-shenkong` |
+| `yuanqi-shenkong-windows-x86_64.zip` | `yuanqi-shenkong.exe` + 带 logo 图标的 `yuanqi-gui.exe` + `.ico` + README/USAGE/LICENSE / CLI + GUI with logo icon + `.ico` + README/USAGE/LICENSE | 解压后双击 `yuanqi-gui.exe` 打开图形界面，或在命令行运行 `yuanqi-shenkong.exe` / unzip, then double-click `yuanqi-gui.exe` for the GUI, or run `yuanqi-shenkong.exe` from a command prompt |
 
-图形界面 `yuanqi-gui` 提供与命令行相同的能力（隧道客户端、远程 shell、文件浏览、远程桌面查看），无需记命令。界面上有分开的 **Client token** 与 **Operator token** 两个字段（都至少 32 字符），以及 shell / files / desktop 三个默认关闭的勾选框，与命令行的 `--enable-shell` / `--enable-files` / `--desktop` 对应。Linux 上远程桌面需要 X11 与 libXtst（见上文）。
+图形界面 `yuanqi-gui` 提供与命令行相同的能力（隧道客户端、远程 shell、文件浏览、远程桌面查看），无需记命令。深蓝界面顶部常驻操作端/本机客户端/目标状态，Shell / Files / Desktop 一键切换，连接后常驻显示最近 2 分钟上传/下载实时流量曲线、当前速率与合计。界面上有分开的 **Client token** 与 **Operator token** 两个字段（都至少 32 字符），以及 shell / files / desktop 三个默认关闭的开关，与命令行的 `--enable-shell` / `--enable-files` / `--desktop` 对应。窗口、Linux 应用菜单和 Windows 程序图标均使用元启深空 logo。Linux 上远程桌面需要 X11 与 libXtst（见上文）。
 
-The GUI `yuanqi-gui` offers the same capabilities as the CLI (tunnel client, remote shell, file browsing, remote desktop viewing) without memorizing commands. It has separate **Client token** and **Operator token** fields (both at least 32 characters) and shell / files / desktop checkboxes, all off by default, matching the CLI's `--enable-shell` / `--enable-files` / `--desktop`. On Linux, remote desktop needs X11 and libXtst (see above).
+The GUI `yuanqi-gui` offers the same capabilities as the CLI (tunnel client, remote shell, file browsing, remote desktop viewing) without memorizing commands. Its dark-blue header always shows operator / this-machine client / target status; Shell, Files, and Desktop are one click away; while connected it keeps a live two-minute upload/download traffic graph, current rates, and totals on screen. It has separate **Client token** and **Operator token** fields (both at least 32 characters) and shell / files / desktop switches, all off by default, matching the CLI's `--enable-shell` / `--enable-files` / `--desktop`. The window, Linux launcher, and Windows program icons use the Yuanqi Shenkong logo. On Linux, remote desktop needs X11 and libXtst (see above).
 
 ## 协议 · Protocol
 

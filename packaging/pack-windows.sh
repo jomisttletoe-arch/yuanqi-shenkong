@@ -10,7 +10,8 @@
 # download and unzip. Override inputs with env vars:
 #   CLI_EXE, GUI_EXE, README, OUT_DIR, VERSION
 #
-# Only needs: zip, sha256sum. No network, no third-party service.
+# Only needs: zip, sha256sum, python3 (standard library only;
+# generates the .ico from assets/logo.png.b64). No network.
 
 set -euo pipefail
 
@@ -51,6 +52,12 @@ if [ -f "$GUI_EXE" ]; then
 else
     echo "warning: GUI exe not found at $GUI_EXE — skipping it (not built yet)"
 fi
+
+# Windows icon (multi-size .ico generated from the base64 master
+# logo, assets/logo.png.b64; the GUI exe also embeds it).
+command -v python3 >/dev/null 2>&1 || { echo "error: python3 not found in PATH (needed to generate the icon)" >&2; exit 1; }
+python3 "$ROOT/tools/generate_icons.py" ico "$STAGING/$NAME/yuanqi-shenkong.ico" >/dev/null
+echo "including generated yuanqi-shenkong.ico"
 
 cp "$README" "$STAGING/$NAME/README.md"
 # License terms must accompany distribution (PolyForm Noncommercial).

@@ -16,6 +16,8 @@
 //! by bytes, and long lists render virtualised.
 
 use crate::backend::{BackendCmd, BackendEvent, BackendHandle};
+use crate::theme;
+use crate::traffic::TrafficView;
 use crate::config::{GuiConfig, LoadedConfig};
 use std::collections::{HashSet, VecDeque};
 use std::path::PathBuf;
@@ -183,11 +185,18 @@ pub struct GuiApp {
 
     log: VecDeque<String>,
     log_bytes: usize,
+
+    /// Branding texture decoded from the embedded logo.
+    logo_texture: Option<egui::TextureHandle>,
+    /// Live traffic graph state (fed by 1 Hz backend samples).
+    traffic: TrafficView,
 }
 
 impl GuiApp {
     pub fn new(cc: &eframe::CreationContext<'_>, loaded: LoadedConfig) -> Self {
         install_cjk_font(&cc.egui_ctx);
+        theme::apply(&cc.egui_ctx);
+        let logo_texture = load_logo_texture(&cc.egui_ctx);
         let cfg = loaded.config;
         GuiApp {
             backend: crate::backend::spawn_backend(),
@@ -247,6 +256,8 @@ impl GuiApp {
             stashed_keys: Vec::new(),
             log: VecDeque::new(),
             log_bytes: 0,
+            logo_texture,
+            traffic: TrafficView::default(),
         }
     }
 
@@ -982,6 +993,9 @@ impl GuiApp {
 
     fn on_backend_event(&mut self, ctx: &egui::Context, ev: BackendEvent) {
         match ev {
+            BackendEvent::Traffic { operator, client } => {
+                self.traffic.on_sample(operator, client);
+            }
             BackendEvent::Session(se) => self.on_session_event(se),
             BackendEvent::Client(ce) => self.on_client_event(ce),
             BackendEvent::OperatorConnectFailed(msg) => {
@@ -1626,282 +1640,466 @@ impl eframe::App for GuiApp {
             Duration::from_secs(1)
         });
 
-        egui::TopBottomPanel::top("top").show(ctx, |ui| {
-            ui.horizontal(|ui| {
-                ui.heading("元启深空 Yuanqi Shenkong");
-                ui.label("— tunnel client · operator · remote desktop");
-            });
-            if self.backend_dead {
-                ui.label(
-                    egui::RichText::new(
-                        "Backend thread died — everything is disconnected. Restart the GUI.",
-                    )
-                    .color(egui::Color32::LIGHT_RED)
-                    .strong(),
-                );
-            }
-            if let Some(warning) = &self.config_warning {
-                ui.label(egui::RichText::new(warning).color(egui::Color32::YELLOW));
-            }
-        });
-
-        egui::TopBottomPanel::bottom("bottom").show(ctx, |ui| {
-            ui.horizontal(|ui| {
-                ui.label(format!("operator: {}", self.operator_status));
-                ui.separator();
-                ui.label(format!("client: {}", self.client_status));
-                if !self.save_status.is_empty() {
-                    ui.separator();
-                    let text = egui::RichText::new(&self.save_status);
-                    ui.label(if self.save_failed {
-                        text.color(egui::Color32::LIGHT_RED)
-                    } else {
-                        text.weak()
+        // ---- Top bar: branding + prominent connection status ----
+        egui::TopBottomPanel::top("top")
+            .frame(
+                egui::Frame::new()
+                    .fill(theme::BG)
+                    .inner_margin(egui::Margin::symmetric(14, 10)),
+            )
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    if let Some(logo) = &self.logo_texture {
+                        ui.add(
+                            egui::Image::new(logo)
+                                .fit_to_exact_size(egui::vec2(46.0, 46.0))
+                                .corner_radius(egui::CornerRadius::same(10)),
+                        );
+                    }
+                    ui.vertical(|ui| {
+                        ui.label(
+                            egui::RichText::new("元启深空")
+                                .strong()
+                                .size(22.0)
+                                .color(theme::TEXT),
+                        );
+                        ui.label(
+                            egui::RichText::new(
+                                "Yuanqi Shenkong · 内网穿透 · 远程控制 · 远程桌面",
+                            )
+                            .small()
+                            .color(theme::GOLD),
+                        );
                     });
+                    ui.add_space(18.0);
+                    let (op_label, op_color) = match self.operator_state {
+                        OperatorState::Connected => ("操作端 已连接", theme::GREEN),
+                        OperatorState::Connecting { .. } => ("操作端 连接中…", theme::AMBER),
+                        OperatorState::Disconnected => ("操作端 未连接", theme::MUTED),
+                    };
+                    theme::status_pill(ui, op_label, op_color);
+                    let (cl_label, cl_color) = match self.client_state {
+                        ClientState::Running => ("本机客户端 运行中", theme::GREEN),
+                        ClientState::Starting => ("本机客户端 连接中…", theme::AMBER),
+                        ClientState::Stopping { .. } => ("本机客户端 停止中…", theme::AMBER),
+                        ClientState::Stopped => ("本机客户端 未启动", theme::MUTED),
+                    };
+                    theme::status_pill(ui, cl_label, cl_color);
+                    if self.selected_client.is_some() {
+                        theme::status_pill(
+                            ui,
+                            &format!("目标 {}", self.selected_client_name()),
+                            theme::CYAN,
+                        );
+                    }
+                });
+                if self.backend_dead {
+                    ui.add_space(6.0);
+                    theme::error_banner(
+                        ui,
+                        "后端线程已停止，全部连接已断开，请重启图形界面。Backend thread died — restart the GUI.",
+                    );
+                }
+                if let Some(warning) = &self.config_warning {
+                    ui.add_space(6.0);
+                    theme::warning_banner(ui, warning);
                 }
             });
-            if !self.log.is_empty() {
-                let row_height = ui.text_style_height(&egui::TextStyle::Body);
-                egui::ScrollArea::vertical()
-                    .id_salt("log")
-                    .max_height(60.0)
-                    .stick_to_bottom(true)
-                    .show_rows(ui, row_height, self.log.len(), |ui, range| {
-                        for i in range {
-                            if let Some(line) = self.log.get(i) {
-                                ui.label(line);
-                            }
-                        }
-                    });
-            }
-        });
 
+        // ---- Bottom bar: status lines + log ----
+        egui::TopBottomPanel::bottom("bottom")
+            .frame(
+                egui::Frame::new()
+                    .fill(theme::BG)
+                    .inner_margin(egui::Margin::symmetric(14, 8)),
+            )
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new(format!("操作端：{}", self.operator_status))
+                            .small()
+                            .color(theme::MUTED),
+                    );
+                    ui.separator();
+                    ui.label(
+                        egui::RichText::new(format!("客户端：{}", self.client_status))
+                            .small()
+                            .color(theme::MUTED),
+                    );
+                    if !self.save_status.is_empty() {
+                        ui.separator();
+                        let text = egui::RichText::new(&self.save_status).small();
+                        ui.label(if self.save_failed {
+                            text.color(theme::RED)
+                        } else {
+                            text.color(theme::MUTED)
+                        });
+                    }
+                });
+                if !self.log.is_empty() {
+                    let row_height = ui.text_style_height(&egui::TextStyle::Small);
+                    egui::ScrollArea::vertical()
+                        .id_salt("log")
+                        .max_height(52.0)
+                        .stick_to_bottom(true)
+                        .show_rows(ui, row_height, self.log.len(), |ui, range| {
+                            for i in range {
+                                if let Some(line) = self.log.get(i) {
+                                    ui.label(
+                                        egui::RichText::new(line)
+                                            .small()
+                                            .color(theme::MUTED),
+                                    );
+                                }
+                            }
+                        });
+                }
+            });
+
+        // ---- Left column: connection, clients, this machine ----
         egui::SidePanel::left("left")
-            .default_width(320.0)
+            .default_width(352.0)
+            .min_width(320.0)
+            .frame(
+                egui::Frame::new()
+                    .fill(theme::PANEL)
+                    .inner_margin(egui::Margin::same(12)),
+            )
             .show(ctx, |ui| {
                 egui::ScrollArea::vertical()
                     .id_salt("left-scroll")
                     .show(ui, |ui| self.show_left_panel(ui));
             });
 
-        egui::CentralPanel::default().show(ctx, |ui| {
-            ui.horizontal(|ui| {
-                ui.selectable_value(&mut self.tab, Tab::Shell, "Shell 远程命令");
-                ui.selectable_value(&mut self.tab, Tab::Files, "Files 文件");
-                ui.selectable_value(&mut self.tab, Tab::Desktop, "Desktop 远程桌面");
-                ui.separator();
-                ui.label(format!("target: {}", self.selected_client_name()));
+        // ---- Centre: one-click features + live traffic + tab ----
+        egui::CentralPanel::default()
+            .frame(
+                egui::Frame::new()
+                    .fill(theme::PANEL)
+                    .inner_margin(egui::Margin::same(12)),
+            )
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    if theme::nav_button(ui, "Shell 远程命令", self.tab == Tab::Shell).clicked()
+                    {
+                        self.tab = Tab::Shell;
+                    }
+                    if theme::nav_button(ui, "Files 文件", self.tab == Tab::Files).clicked() {
+                        self.tab = Tab::Files;
+                    }
+                    if theme::nav_button(ui, "Desktop 远程桌面", self.tab == Tab::Desktop)
+                        .clicked()
+                    {
+                        self.tab = Tab::Desktop;
+                    }
+                    ui.label(
+                        egui::RichText::new(format!("目标 target: {}", self.selected_client_name()))
+                            .color(theme::MUTED),
+                    );
+                });
+                ui.add_space(8.0);
+                // Live traffic graph: always rendered, prominent
+                // while either role is connected.
+                let connected = self.operator_connected()
+                    || matches!(self.client_state, ClientState::Running | ClientState::Starting);
+                self.traffic.show(ui, connected);
+                ui.add_space(10.0);
+                match self.tab {
+                    Tab::Shell => self.show_shell(ui),
+                    Tab::Files => self.show_files(ui),
+                    Tab::Desktop => self.show_desktop(ctx, ui),
+                }
             });
-            ui.separator();
-            match self.tab {
-                Tab::Shell => self.show_shell(ui),
-                Tab::Files => self.show_files(ui),
-                Tab::Desktop => self.show_desktop(ctx, ui),
-            }
-        });
     }
 }
 
 impl GuiApp {
     fn show_left_panel(&mut self, ui: &mut egui::Ui) {
         let connecting = matches!(self.operator_state, OperatorState::Connecting { .. });
-        ui.heading("连接 Connection");
-        ui.horizontal(|ui| {
-            ui.label("Server");
-            ui.add_enabled(
-                !connecting,
-                egui::TextEdit::singleline(&mut self.cfg.server),
-            );
-        });
-        ui.horizontal(|ui| {
-            ui.label("Client token");
-            ui.add_enabled(
-                !connecting,
-                egui::TextEdit::singleline(&mut self.cfg.token).password(true),
-            );
-        });
-        ui.horizontal(|ui| {
-            ui.label("Operator token");
-            ui.add_enabled(
-                !connecting,
-                egui::TextEdit::singleline(&mut self.cfg.operator_token).password(true),
-            );
-        });
-        ui.label(
-            egui::RichText::new(
-                "Tokens need at least 32 characters. Operator token blank = use the client token.",
-            )
-            .weak()
-            .small(),
-        );
 
-        ui.separator();
-        ui.label("Operator（操作端）");
-        ui.horizontal(|ui| {
-            match self.operator_state {
-                OperatorState::Connected => {
-                    if ui.button("Disconnect").clicked() {
-                        self.disconnect_operator();
-                    }
-                }
-                OperatorState::Connecting { .. } => {
-                    ui.label("connecting …");
-                    if ui.button("Cancel").clicked() {
-                        self.disconnect_operator();
-                    }
-                }
-                OperatorState::Disconnected => {
-                    if ui
-                        .add_enabled(!self.backend_dead, egui::Button::new("Connect as operator"))
-                        .clicked()
-                    {
-                        self.connect_operator();
-                    }
-                }
-            }
-            if ui
-                .add_enabled(
-                    self.operator_connected(),
-                    egui::Button::new("Refresh clients"),
-                )
-                .clicked()
-            {
-                self.send(BackendCmd::RefreshClients);
-                self.last_refresh = Some(Instant::now());
-            }
-        });
-
-        ui.separator();
-        ui.label("Client（本机客户端）");
-        ui.horizontal(|ui| {
-            ui.label("Name");
-            ui.text_edit_singleline(&mut self.cfg.client_name);
-        });
-        ui.horizontal(|ui| {
-            ui.label("File root");
-            ui.text_edit_singleline(&mut self.cfg.file_root);
-        });
-        let root_abs = absolute_display(&PathBuf::from(self.cfg.file_root.trim()));
-        ui.label(
-            egui::RichText::new(format!("file root (absolute): {}", root_abs))
-                .weak()
-                .small(),
-        );
-        ui.checkbox(
-            &mut self.cfg.shell_enabled,
-            "Allow remote shell on this machine",
-        );
-        ui.checkbox(
-            &mut self.cfg.files_enabled,
-            "Allow remote file access under the file root",
-        );
-        ui.checkbox(&mut self.cfg.desktop_enabled, "Share this screen (desktop)");
-        if self.cfg.shell_enabled || self.cfg.files_enabled || self.cfg.desktop_enabled {
+        // ---- Connection card ----
+        theme::card().show(ui, |ui| {
+            theme::section_title(ui, "连接 Connection");
+            ui.label(egui::RichText::new("服务器 Server (host:port)").small().color(theme::MUTED));
+            ui.add_enabled(
+                !connecting,
+                egui::TextEdit::singleline(&mut self.cfg.server)
+                    .hint_text("YOUR-SERVER:7000")
+                    .desired_width(f32::INFINITY),
+            );
+            ui.add_space(4.0);
             ui.label(
-                egui::RichText::new(
-                    "Anyone with the operator token can use the enabled features on this machine.",
-                )
-                .color(egui::Color32::YELLOW)
-                .small(),
+                egui::RichText::new("Operator token（操作端：控制别的机器时用）")
+                    .small()
+                    .color(theme::CYAN),
             );
-        }
-        ui.horizontal(|ui| match self.client_state {
-            ClientState::Stopped => {
+            ui.add_enabled(
+                !connecting,
+                egui::TextEdit::singleline(&mut self.cfg.operator_token)
+                    .password(true)
+                    .hint_text("至少 32 字符，与服务端 --operator-token 一致")
+                    .desired_width(f32::INFINITY),
+            );
+            ui.add_space(4.0);
+            ui.label(
+                egui::RichText::new("Client token（本机客户端：本机被连接时用）")
+                    .small()
+                    .color(theme::GOLD),
+            );
+            ui.add_enabled(
+                !connecting,
+                egui::TextEdit::singleline(&mut self.cfg.token)
+                    .password(true)
+                    .hint_text("至少 32 字符，与服务端 --token 一致")
+                    .desired_width(f32::INFINITY),
+            );
+            theme::hint(
+                ui,
+                "两个 token 必须不同、各至少 32 字符。Operator token 留空时回退用 Client token（服务端已拆分凭证时会被拒绝）。",
+            );
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                match self.operator_state {
+                    OperatorState::Connected => {
+                        if ui.button("断开操作端 Disconnect").clicked() {
+                            self.disconnect_operator();
+                        }
+                    }
+                    OperatorState::Connecting { .. } => {
+                        ui.spinner();
+                        ui.label("连接中 connecting …");
+                        if ui.button("取消 Cancel").clicked() {
+                            self.disconnect_operator();
+                        }
+                    }
+                    OperatorState::Disconnected => {
+                        let resp = ui.add_enabled(
+                            !self.backend_dead,
+                            egui::Button::new(
+                                egui::RichText::new("连接操作端 Connect as operator")
+                                    .strong()
+                                    .color(theme::ON_ACCENT),
+                            )
+                            .fill(theme::CYAN)
+                            .corner_radius(egui::CornerRadius::same(8)),
+                        );
+                        if resp.clicked() {
+                            self.connect_operator();
+                        }
+                    }
+                }
                 if ui
-                    .add_enabled(!self.backend_dead, egui::Button::new("Start client"))
+                    .add_enabled(
+                        self.operator_connected(),
+                        egui::Button::new("刷新 Refresh"),
+                    )
                     .clicked()
                 {
-                    self.start_client();
+                    self.send(BackendCmd::RefreshClients);
+                    self.last_refresh = Some(Instant::now());
+                }
+            });
+            if self.operator_state == OperatorState::Disconnected
+                && self.operator_status != "not connected"
+            {
+                ui.add_space(6.0);
+                theme::error_banner(ui, &self.operator_status);
+            }
+        });
+
+        ui.add_space(10.0);
+
+        // ---- Clients card ----
+        theme::card().show(ui, |ui| {
+            theme::section_title(ui, "已连接客户端 Clients");
+            if self.clients.is_empty() {
+                theme::hint(
+                    ui,
+                    if self.operator_connected() {
+                        "暂无客户端在线。先在目标机器上启动客户端。"
+                    } else {
+                        "先连接操作端，这里会列出在线客户端，点选一台作为目标。"
+                    },
+                );
+            }
+            // No per-frame clone of the client list (M18): render by
+            // index, act on the click afterwards.
+            let row_height = 30.0;
+            let total = self.clients.len();
+            let mut clicked: Option<u32> = None;
+            egui::ScrollArea::vertical()
+                .id_salt("clients")
+                .max_height(200.0)
+                .show_rows(ui, row_height, total, |ui, range| {
+                    for i in range {
+                        let c = &self.clients[i];
+                        let selected = self.selected_client == Some(c.id);
+                        let label = format!(
+                            "{} {}  (id {}, {})",
+                            if selected { "●" } else { "○" },
+                            sanitize(&c.name, 128),
+                            c.id,
+                            sanitize(&c.peer, 64)
+                        );
+                        let text = egui::RichText::new(label).color(if selected {
+                            theme::CYAN
+                        } else {
+                            theme::TEXT
+                        });
+                        if ui.selectable_label(selected, text).clicked() {
+                            clicked = Some(c.id);
+                        }
+                    }
+                });
+            if let Some(id) = clicked {
+                if self.selected_client != Some(id) {
+                    // Switching target stops the old desktop session
+                    // and clears bound state before anything else (H11).
+                    self.reset_target_state(true);
+                    self.selected_client = Some(id);
+                    self.file_path = ".".to_string();
+                    self.list_dir();
                 }
             }
-            ClientState::Stopping { .. } => {
-                ui.label("stopping …");
+        });
+
+        ui.add_space(10.0);
+
+        // ---- This machine (tunnel client) card ----
+        theme::card().show(ui, |ui| {
+            theme::section_title(ui, "本机客户端 This machine");
+            ui.label(egui::RichText::new("名字 Name").small().color(theme::MUTED));
+            ui.add(
+                egui::TextEdit::singleline(&mut self.cfg.client_name)
+                    .desired_width(f32::INFINITY),
+            );
+            ui.label(
+                egui::RichText::new("文件根目录 File root（远程文件只能访问这里面）")
+                    .small()
+                    .color(theme::MUTED),
+            );
+            ui.add(
+                egui::TextEdit::singleline(&mut self.cfg.file_root)
+                    .desired_width(f32::INFINITY),
+            );
+            let root_abs = absolute_display(&PathBuf::from(self.cfg.file_root.trim()));
+            theme::hint(ui, &format!("绝对路径：{}", root_abs));
+            ui.add_space(6.0);
+            ui.label(
+                egui::RichText::new("允许别人对本机做什么（默认全关，勾选才开启）")
+                    .small()
+                    .color(theme::MUTED),
+            );
+            ui.checkbox(
+                &mut self.cfg.shell_enabled,
+                "远程命令 Shell（--enable-shell）",
+            );
+            ui.checkbox(
+                &mut self.cfg.files_enabled,
+                "远程文件 Files（--enable-files）",
+            );
+            ui.checkbox(
+                &mut self.cfg.desktop_enabled,
+                "分享屏幕 Desktop（--desktop）",
+            );
+            if self.cfg.shell_enabled || self.cfg.files_enabled || self.cfg.desktop_enabled {
+                ui.add_space(4.0);
+                theme::warning_banner(
+                    ui,
+                    "已开启的功能，任何持有 Operator token 的人都能对本机使用。",
+                );
             }
-            ClientState::Starting | ClientState::Running => {
-                if ui.button("Stop client").clicked() {
-                    self.stop_client();
+            ui.add_space(8.0);
+            ui.horizontal(|ui| match self.client_state {
+                ClientState::Stopped => {
+                    let resp = ui.add_enabled(
+                        !self.backend_dead,
+                        egui::Button::new(
+                            egui::RichText::new("启动本机客户端 Start client")
+                                .strong()
+                                .color(theme::ON_ACCENT),
+                        )
+                        .fill(theme::GOLD)
+                        .corner_radius(egui::CornerRadius::same(8)),
+                    );
+                    if resp.clicked() {
+                        self.start_client();
+                    }
                 }
-                ui.label(if self.client_state == ClientState::Running {
-                    "running"
-                } else {
-                    "starting/reconnecting"
+                ClientState::Stopping { .. } => {
+                    ui.spinner();
+                    ui.label("停止中 stopping …");
+                }
+                ClientState::Starting | ClientState::Running => {
+                    if ui.button("停止客户端 Stop client").clicked() {
+                        self.stop_client();
+                    }
+                    theme::status_pill(
+                        ui,
+                        if self.client_state == ClientState::Running {
+                            "运行中 running"
+                        } else {
+                            "连接/重连中 reconnecting"
+                        },
+                        if self.client_state == ClientState::Running {
+                            theme::GREEN
+                        } else {
+                            theme::AMBER
+                        },
+                    );
+                }
+            });
+        });
+
+        ui.add_space(10.0);
+
+        // ---- Forwards card ----
+        theme::card().show(ui, |ui| {
+            theme::section_title(ui, "端口转发 Forwards");
+            theme::hint(
+                ui,
+                "把本机服务暴露到服务器端口。格式 remote:local 或 remote:host:local，如 8080:127.0.0.1:80。",
+            );
+            let mut remove: Option<usize> = None;
+            for (i, spec) in self.cfg.forwards.iter().enumerate() {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new(sanitize(spec, 128))
+                            .monospace()
+                            .color(theme::CYAN),
+                    );
+                    if ui.small_button("删除").clicked() {
+                        remove = Some(i);
+                    }
                 });
             }
-        });
-
-        ui.separator();
-        ui.label("Forwards（端口转发）");
-        let mut remove: Option<usize> = None;
-        for (i, spec) in self.cfg.forwards.iter().enumerate() {
+            if let Some(i) = remove {
+                self.cfg.forwards.remove(i);
+            }
             ui.horizontal(|ui| {
-                ui.label(sanitize(spec, 128));
-                if ui.small_button("x").clicked() {
-                    remove = Some(i);
-                }
-            });
-        }
-        if let Some(i) = remove {
-            self.cfg.forwards.remove(i);
-        }
-        ui.horizontal(|ui| {
-            ui.text_edit_singleline(&mut self.new_forward);
-            if ui.button("Add").clicked() {
-                let spec = self.new_forward.trim().to_string();
-                if !spec.is_empty() {
-                    match Forward::parse(&spec) {
-                        Ok(_) => {
-                            self.cfg.forwards.push(spec);
-                            self.new_forward.clear();
-                        }
-                        Err(e) => {
-                            self.client_status = format!("bad forward {:?}: {}", spec, e);
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.new_forward)
+                        .hint_text("8080:127.0.0.1:80")
+                        .desired_width(200.0),
+                );
+                if theme::primary_button(ui, "添加 Add").clicked() {
+                    let spec = self.new_forward.trim().to_string();
+                    if !spec.is_empty() {
+                        match Forward::parse(&spec) {
+                            Ok(_) => {
+                                self.cfg.forwards.push(spec);
+                                self.new_forward.clear();
+                            }
+                            Err(e) => {
+                                self.client_status =
+                                    format!("转发格式不对 bad forward {:?}: {}", spec, e);
+                            }
                         }
                     }
                 }
-            }
+            });
+            theme::hint(ui, "改完转发后重启本机客户端生效。");
         });
-        ui.label("format: remote:local  or  remote:host:local");
-
-        ui.separator();
-        ui.label("Clients（已连接客户端）");
-        if self.clients.is_empty() {
-            ui.label("(none — connect as operator first)");
-        }
-        // No per-frame clone of the client list (M18): render by
-        // index, act on the click afterwards.
-        let row_height = ui.spacing().interact_size.y;
-        let total = self.clients.len();
-        let mut clicked: Option<u32> = None;
-        egui::ScrollArea::vertical()
-            .id_salt("clients")
-            .max_height(220.0)
-            .show_rows(ui, row_height, total, |ui, range| {
-                for i in range {
-                    let c = &self.clients[i];
-                    let label = format!(
-                        "{}  (id {}, {})",
-                        sanitize(&c.name, 128),
-                        c.id,
-                        sanitize(&c.peer, 64)
-                    );
-                    if ui
-                        .selectable_label(self.selected_client == Some(c.id), label)
-                        .clicked()
-                    {
-                        clicked = Some(c.id);
-                    }
-                }
-            });
-        if let Some(id) = clicked {
-            if self.selected_client != Some(id) {
-                // Switching target stops the old desktop session
-                // and clears bound state before anything else (H11).
-                self.reset_target_state(true);
-                self.selected_client = Some(id);
-                self.file_path = ".".to_string();
-                self.list_dir();
-            }
-        }
     }
 
     fn show_shell(&mut self, ui: &mut egui::Ui) {
@@ -1954,7 +2152,7 @@ impl GuiApp {
                     if let Some((stderr, line)) = self.shell_lines.get(i) {
                         let text = egui::RichText::new(line).monospace();
                         let text = if *stderr {
-                            text.color(egui::Color32::LIGHT_RED)
+                            text.color(theme::RED)
                         } else {
                             text
                         };
@@ -2005,7 +2203,7 @@ impl GuiApp {
             }
         });
         if !self.file_error.is_empty() {
-            ui.label(egui::RichText::new(&self.file_error).color(egui::Color32::LIGHT_RED));
+            theme::error_banner(ui, &self.file_error.clone());
         }
         if !self.transfer_status.is_empty() {
             ui.label(&self.transfer_status);
@@ -2785,6 +2983,18 @@ fn absolute_display(path: &std::path::Path) -> String {
 /// the collection header is probed before `set_fonts`, because
 /// epaint panics on an out-of-range index (M19). If nothing usable
 /// is found the UI still works — Chinese text shows as boxes.
+/// Decode the embedded logo (the hexagonal circuit board +
+/// golden crescent; stored as `assets/logo.png.b64`, decoded by
+/// `build.rs` into `OUT_DIR/logo.png`) into a texture for the top
+/// bar. Failure is non-fatal: branding just falls back to text.
+fn load_logo_texture(ctx: &egui::Context) -> Option<egui::TextureHandle> {
+    let bytes = include_bytes!(concat!(env!("OUT_DIR"), "/logo.png"));
+    let img = image::load_from_memory(bytes).ok()?.to_rgba8();
+    let (w, h) = img.dimensions();
+    let color = egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], img.as_raw());
+    Some(ctx.load_texture("yuanqi-logo", color, egui::TextureOptions::LINEAR))
+}
+
 fn install_cjk_font(ctx: &egui::Context) {
     #[allow(unused_mut)]
     let mut candidates: Vec<(PathBuf, u32)> = vec![

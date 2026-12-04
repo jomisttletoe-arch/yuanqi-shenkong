@@ -1,4 +1,14 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">元启深空</string>
+    <string name="app_tagline">内网穿透 · 远程运维</string>
+    <string name="tab_connect">连接</string>
+    <string name="tab_clients">设备</string>
+    <string name="tab_shell">终端</string>
+    <string name="tab_files">文件</string>
+    <string name="tab_desktop">桌面</string>
+    <string name="status_disconnected">未连接</string>
+    <string name="traffic_upload">上传</string>
+    <string name="traffic_download">下载</string>
+    <string name="traffic_title">实时流量</string>
 </resources>

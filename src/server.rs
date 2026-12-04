@@ -20,8 +20,11 @@
 //! queues with dedicated writer tasks.
 
 use crate::config::{sanitize_for_log, validate_token, Forward};
-use crate::protocol::{read_frame, read_frame_limited, ClientInfo, Frame, DATA_CHUNK_SIZE};
-use crate::sink::{spawn_writer, FrameSink, SinkError};
+use crate::protocol::{
+    read_frame_counted, read_frame_limited_counted, ClientInfo, Frame, DATA_CHUNK_SIZE,
+};
+use crate::sink::{spawn_writer_with_stats, FrameSink, SinkError};
+use crate::stats::{format_bytes, TrafficCounters};
 use anyhow::Result;
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
@@ -838,6 +841,9 @@ struct ServerState {
     auth_limiter: Arc<AuthLimiter>,
     conn_limiter: Arc<ConnLimiter>,
     hub: Arc<Hub>,
+    /// Process-wide traffic total; each connection counts into a
+    /// child of this (see `handle_connection`).
+    traffic_total: Arc<TrafficCounters>,
 }
 
 /// Run the server until the process is stopped.
@@ -852,6 +858,7 @@ pub async fn run_server(opts: ServerOptions) -> Result<()> {
         auth_limiter: Arc::new(AuthLimiter::default()),
         conn_limiter: Arc::new(ConnLimiter::default()),
         hub: Arc::new(Hub::new()),
+        traffic_total: TrafficCounters::new(),
     });
     tracing::info!("server listening for clients on {}", opts.listen);
     tracing::info!("forwarded ports will bind on {}", opts.bind_host);
@@ -927,17 +934,26 @@ async fn handle_connection(stream: TcpStream, peer: SocketAddr, state: Arc<Serve
         return;
     }
     let (mut reader, writer) = stream.into_split();
-    let (sink, mut writer_task) = spawn_writer(writer);
+    // Per-connection traffic counters feeding the server total;
+    // logged when the connection ends.
+    let stats = TrafficCounters::child_of(state.traffic_total.clone());
+    let (sink, mut writer_task) = spawn_writer_with_stats(writer, Some(stats.clone()));
 
     // First frame must be an AuthRequest, within 10 seconds, small.
     let given = match timeout(
         Duration::from_secs(10),
-        read_frame_limited(&mut reader, PRE_AUTH_MAX_FRAME),
+        read_frame_limited_counted(&mut reader, PRE_AUTH_MAX_FRAME),
     )
     .await
     {
-        Ok(Ok(Some(Frame::AuthRequest { token }))) => Some(token),
-        Ok(Ok(Some(_))) => None,
+        Ok(Ok(Some((Frame::AuthRequest { token }, bytes)))) => {
+            stats.add_down(bytes as u64);
+            Some(token)
+        }
+        Ok(Ok(Some((_frame, bytes)))) => {
+            stats.add_down(bytes as u64);
+            None
+        }
         Ok(Ok(None)) => {
             finish_writer(&sink, &mut writer_task).await;
             return;
@@ -991,11 +1007,14 @@ async fn handle_connection(stream: TcpStream, peer: SocketAddr, state: Arc<Serve
     // The hello must match the credential's role.
     let hello = match timeout(
         Duration::from_secs(10),
-        read_frame_limited(&mut reader, PRE_AUTH_MAX_FRAME),
+        read_frame_limited_counted(&mut reader, PRE_AUTH_MAX_FRAME),
     )
     .await
     {
-        Ok(Ok(Some(f))) => f,
+        Ok(Ok(Some((f, bytes)))) => {
+            stats.add_down(bytes as u64);
+            f
+        }
         _ => {
             tracing::info!("peer {} sent no hello frame; closing", peer);
             finish_writer(&sink, &mut writer_task).await;
@@ -1010,7 +1029,7 @@ async fn handle_connection(stream: TcpStream, peer: SocketAddr, state: Arc<Serve
                 finish_writer(&sink, &mut writer_task).await;
                 return;
             }
-            run_client_session(reader, sink, writer_task, peer, state, name).await;
+            run_client_session(reader, sink, writer_task, peer, state, name, stats).await;
         }
         (Credential::ClientNamed(expected), Frame::ClientHello { name }) => {
             if name != expected {
@@ -1022,13 +1041,21 @@ async fn handle_connection(stream: TcpStream, peer: SocketAddr, state: Arc<Serve
                 finish_writer(&sink, &mut writer_task).await;
                 return;
             }
-            run_client_session(reader, sink, writer_task, peer, state, name).await;
+            run_client_session(reader, sink, writer_task, peer, state, name, stats).await;
         }
         (Credential::Operator, Frame::OperatorHello) => {
             let operator_id = state.hub.alloc_operator_id();
             tracing::info!("operator {} connected from {}", operator_id, peer);
             let ping_task = spawn_ping(sink.clone());
-            run_operator_loop(&mut reader, sink.clone(), state.clone(), operator_id, peer).await;
+            run_operator_loop(
+                &mut reader,
+                sink.clone(),
+                state.clone(),
+                operator_id,
+                peer,
+                stats.clone(),
+            )
+            .await;
             ping_task.abort();
             state.hub.sweep_operator(operator_id).await;
             tracing::info!("operator {} disconnected", peer);
@@ -1071,6 +1098,7 @@ async fn run_client_session(
     peer: SocketAddr,
     state: Arc<ServerState>,
     name: String,
+    stats: Arc<TrafficCounters>,
 ) {
     let id = state.hub.alloc_client_id();
     let allowed_ports = state.client_ports.get(&name).cloned();
@@ -1092,12 +1120,21 @@ async fn run_client_session(
         old.shutdown().await;
     }
     let ping_task = spawn_ping(sink.clone());
-    run_tunnel_loop(&mut reader, session.clone(), state.clone()).await;
+    run_tunnel_loop(&mut reader, session.clone(), state.clone(), stats.clone()).await;
     ping_task.abort();
     state.hub.unregister(id).await;
     session.shutdown().await;
-    tracing::info!("client {} session ended", peer);
     finish_writer(&sink, &mut writer_task).await;
+    let snap = stats.snapshot();
+    let total = state.traffic_total.snapshot();
+    tracing::info!(
+        "client {} session ended (traffic up {} down {}; server total up {} down {})",
+        peer,
+        format_bytes(snap.up_bytes),
+        format_bytes(snap.down_bytes),
+        format_bytes(total.up_bytes),
+        format_bytes(total.down_bytes)
+    );
 }
 
 /// Rewrite a response frame's id from wire id to the operator's id.
@@ -1297,6 +1334,7 @@ async fn run_tunnel_loop(
     reader: &mut OwnedReadHalf,
     session: Arc<Session>,
     state: Arc<ServerState>,
+    stats: Arc<TrafficCounters>,
 ) {
     let peer = session.peer;
     loop {
@@ -1309,8 +1347,11 @@ async fn run_tunnel_loop(
         let frame = tokio::select! {
             biased;
             _ = &mut shutdown => break,
-            r = timeout(IDLE_TIMEOUT, read_frame(reader)) => match r {
-                Ok(Ok(Some(f))) => f,
+            r = timeout(IDLE_TIMEOUT, read_frame_counted(reader)) => match r {
+                Ok(Ok(Some((f, bytes)))) => {
+                    stats.add_down(bytes as u64);
+                    f
+                }
                 Ok(Ok(None)) => {
                     tracing::info!("client {} closed control connection", peer);
                     break;
@@ -1917,12 +1958,16 @@ async fn run_operator_loop(
     state: Arc<ServerState>,
     operator_id: u32,
     peer: SocketAddr,
+    stats: Arc<TrafficCounters>,
 ) {
     let hub = state.hub.clone();
     let op_state = Arc::new(OperatorState::default());
     loop {
-        let frame = match timeout(IDLE_TIMEOUT, read_frame(reader)).await {
-            Ok(Ok(Some(f))) => f,
+        let frame = match timeout(IDLE_TIMEOUT, read_frame_counted(reader)).await {
+            Ok(Ok(Some((f, bytes)))) => {
+                stats.add_down(bytes as u64);
+                f
+            }
             Ok(Ok(None)) => break,
             Ok(Err(e)) => {
                 tracing::info!("operator {} read error: {}", peer, e);
@@ -2311,7 +2356,7 @@ async fn run_operator_loop(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::protocol::write_frame;
+    use crate::protocol::{read_frame, write_frame};
 
     const CLIENT_TOKEN: &str = "client-token-for-tests-0123456789abcdef";
     const OPERATOR_TOKEN: &str = "operator-token-for-tests-0123456789abc";

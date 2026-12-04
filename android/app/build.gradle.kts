@@ -1,3 +1,11 @@
+import java.awt.AlphaComposite
+import java.awt.RenderingHints
+import java.awt.geom.Ellipse2D
+import java.awt.image.BufferedImage
+import java.io.ByteArrayInputStream
+import java.util.Base64
+import javax.imageio.ImageIO
+
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
@@ -42,3 +50,88 @@ android {
 dependencies {
     implementation("androidx.appcompat:appcompat:1.7.0")
 }
+
+// ---------------------------------------------------------------------------
+// Launcher icons are generated, not committed. The master logo is stored
+// as text in ../../assets/logo.png.b64 (616x616 PNG, base64) so the whole
+// source tree stays UTF-8; this task decodes it and renders the launcher,
+// round, adaptive-foreground, and in-app images into src/main/res before
+// resource processing. The generated PNGs are gitignored. The same set is
+// produced for desktop/packaging by tools/generate_icons.py.
+val logoSource = layout.projectDirectory.file("../../assets/logo.png.b64")
+val resDir = layout.projectDirectory.dir("src/main/res")
+val mipmapSizes = linkedMapOf(
+    "mipmap-mdpi" to 48,
+    "mipmap-hdpi" to 72,
+    "mipmap-xhdpi" to 96,
+    "mipmap-xxhdpi" to 144,
+    "mipmap-xxxhdpi" to 192
+)
+
+val generateLauncherIcons by tasks.registering {
+    description = "Generate launcher/round/adaptive/in-app icons from assets/logo.png.b64"
+    inputs.file(logoSource)
+    outputs.files(
+        mipmapSizes.keys.flatMap { folder ->
+            listOf(
+                resDir.file("$folder/ic_launcher.png"),
+                resDir.file("$folder/ic_launcher_round.png")
+            )
+        } + listOf(
+            resDir.file("drawable-nodpi/logo.png"),
+            resDir.file("drawable-nodpi/ic_launcher_foreground.png")
+        )
+    )
+    doLast {
+        val png = Base64.getMimeDecoder().decode(logoSource.asFile.readText())
+        val master = ImageIO.read(ByteArrayInputStream(png))
+            ?: error("cannot decode logo PNG from ${logoSource.asFile}")
+
+        fun scaled(size: Int, type: Int): BufferedImage {
+            val img = BufferedImage(size, size, type)
+            val g = img.createGraphics()
+            g.setRenderingHint(
+                RenderingHints.KEY_INTERPOLATION,
+                RenderingHints.VALUE_INTERPOLATION_BILINEAR
+            )
+            g.drawImage(master, 0, 0, size, size, null)
+            g.dispose()
+            return img
+        }
+
+        fun write(img: BufferedImage, relative: String) {
+            val out = resDir.file(relative).asFile
+            out.parentFile.mkdirs()
+            check(ImageIO.write(img, "png", out)) { "cannot write $out" }
+        }
+
+        for ((folder, size) in mipmapSizes) {
+            write(scaled(size, BufferedImage.TYPE_INT_RGB), "$folder/ic_launcher.png")
+            val round = scaled(size, BufferedImage.TYPE_INT_ARGB)
+            val g = round.createGraphics()
+            g.composite = AlphaComposite.DstIn
+            g.fill(Ellipse2D.Float(0f, 0f, size.toFloat(), size.toFloat()))
+            g.dispose()
+            write(round, "$folder/ic_launcher_round.png")
+        }
+        // In-app branding image.
+        write(scaled(256, BufferedImage.TYPE_INT_RGB), "drawable-nodpi/logo.png")
+        // Adaptive-icon foreground: logo at 340x340 centred on a
+        // transparent 432x432 canvas (background is a colour resource).
+        val foreground = BufferedImage(432, 432, BufferedImage.TYPE_INT_ARGB)
+        val g = foreground.createGraphics()
+        g.setRenderingHint(
+            RenderingHints.KEY_INTERPOLATION,
+            RenderingHints.VALUE_INTERPOLATION_BILINEAR
+        )
+        g.drawImage(master, 46, 46, 340, 340, null)
+        g.dispose()
+        write(foreground, "drawable-nodpi/ic_launcher_foreground.png")
+    }
+}
+
+tasks.named("preBuild") { dependsOn(generateLauncherIcons) }
+tasks.matching {
+    (it.name.startsWith("merge") || it.name.startsWith("process")) &&
+        it.name.endsWith("Resources")
+}.configureEach { dependsOn(generateLauncherIcons) }

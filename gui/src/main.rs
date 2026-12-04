@@ -12,6 +12,8 @@
 mod app;
 mod backend;
 mod config;
+mod theme;
+mod traffic;
 
 fn main() -> eframe::Result<()> {
     // Desktop capture/input helper mode: the client code re-executes
@@ -31,10 +33,15 @@ fn main() -> eframe::Result<()> {
     // window opens; any warning is shown in the UI, not on stderr
     // where a GUI user would never see it.
     let loaded = config::GuiConfig::load();
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_inner_size([1280.0, 820.0])
+        .with_min_inner_size([1024.0, 640.0])
+        .with_title("元启深空 Yuanqi Shenkong");
+    if let Some(icon) = load_window_icon() {
+        viewport = viewport.with_icon(icon);
+    }
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_inner_size([1120.0, 720.0])
-            .with_title("元启深空 Yuanqi Shenkong"),
+        viewport,
         ..Default::default()
     };
     eframe::run_native(
@@ -42,4 +49,23 @@ fn main() -> eframe::Result<()> {
         options,
         Box::new(move |cc| Ok(Box::new(app::GuiApp::new(cc, loaded)))),
     )
+}
+
+/// Window/taskbar icon from the embedded logo, downscaled to
+/// 256x256. The master logo is stored as text
+/// (`assets/logo.png.b64`); `build.rs` decodes it into
+/// `OUT_DIR/logo.png` at build time. Packaging icons (.ico / PNG
+/// sizes) are generated from the same source; see `packaging/`.
+fn load_window_icon() -> Option<egui::IconData> {
+    let bytes = include_bytes!(concat!(env!("OUT_DIR"), "/logo.png"));
+    let img = image::load_from_memory(bytes).ok()?;
+    let img = img
+        .resize(256, 256, image::imageops::FilterType::Lanczos3)
+        .to_rgba8();
+    let (width, height) = img.dimensions();
+    Some(egui::IconData {
+        rgba: img.into_raw(),
+        width,
+        height,
+    })
 }

@@ -39,6 +39,7 @@ const val FRAME_CLIENT_HELLO = 0x0A
 const val FRAME_OPERATOR_HELLO = 0x0B
 const val FRAME_LIST_CLIENTS = 0x0C
 const val FRAME_CLIENTS_LIST = 0x0D
+const val FRAME_STREAM_CLOSE_WRITE = 0x0E
 const val FRAME_SHELL_RUN = 0x10
 const val FRAME_SHELL_OUTPUT = 0x11
 const val FRAME_SHELL_EXIT = 0x12
@@ -87,6 +88,8 @@ sealed class Frame {
     data class OpenStream(val streamId: Int, val remotePort: Int) : Frame()
     data class StreamData(val streamId: Int, val data: ByteArray) : Frame()
     data class StreamClose(val streamId: Int) : Frame()
+    /** Half-close: sender will send no more StreamData for this stream. */
+    data class StreamCloseWrite(val streamId: Int) : Frame()
     object Ping : Frame()
     object Pong : Frame()
     data class ClientHello(val name: String) : Frame()
@@ -154,6 +157,10 @@ object FrameCodec {
             }
             is Frame.StreamClose -> {
                 out.u8(FRAME_STREAM_CLOSE)
+                out.u32(frame.streamId)
+            }
+            is Frame.StreamCloseWrite -> {
+                out.u8(FRAME_STREAM_CLOSE_WRITE)
                 out.u32(frame.streamId)
             }
             is Frame.Ping -> out.u8(FRAME_PING)
@@ -329,6 +336,7 @@ object FrameCodec {
                 Frame.StreamData(id, r.restBytes())
             }
             FRAME_STREAM_CLOSE -> Frame.StreamClose(r.u32())
+            FRAME_STREAM_CLOSE_WRITE -> Frame.StreamCloseWrite(r.u32())
             FRAME_PING -> Frame.Ping
             FRAME_PONG -> Frame.Pong
             FRAME_CLIENT_HELLO -> Frame.ClientHello(r.str())

@@ -9,6 +9,11 @@ license = "PolyForm-Noncommercial-1.0.0"
 name = "yuanqi-gui"
 path = "src/main.rs"
 
+[build-dependencies]
+# build.rs decodes assets/logo.png.b64 and, for Windows targets,
+# renders the multi-size .ico that gets embedded in the exe.
+image = { version = "0.25", default-features = false, features = ["png"] }
+
 [dependencies]
 # Library only: no clap / tracing-subscriber in the GUI binary.
 yuanqi-shenkong = { path = "..", default-features = false }

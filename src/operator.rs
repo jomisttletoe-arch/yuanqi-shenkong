@@ -19,8 +19,12 @@
 use crate::client::{check_download_chunk, connect_any, random_suffix, IdGen, MAX_FILE_SIZE};
 use crate::config::{sanitize_for_log, validate_token};
 use crate::desktop::{parse_keyspec, DesktopFormat};
-use crate::protocol::{read_frame, read_frame_limited, ClientInfo, Frame, DATA_CHUNK_SIZE};
-use crate::sink::{spawn_writer, FrameSink};
+use crate::protocol::{
+    read_frame_counted, read_frame_limited_counted, ClientInfo, Frame, DATA_CHUNK_SIZE,
+};
+use crate::sink::{spawn_writer_with_stats, FrameSink};
+use crate::stats::TrafficCounters;
+use std::sync::Arc;
 use anyhow::{Context, Result};
 use sha2::{Digest, Sha256};
 use std::io::Write;
@@ -41,13 +45,16 @@ struct OperatorConn {
     reader: tokio::net::tcp::OwnedReadHalf,
     sink: FrameSink,
     ids: IdGen,
+    /// Wire bytes up/down on this connection (logged at debug).
+    stats: Arc<TrafficCounters>,
 }
 
 async fn connect_operator(server: &str, token: &str) -> Result<OperatorConn> {
     validate_token(token, "operator token")?;
     let stream = connect_any(server).await?;
     let (mut reader, writer) = stream.into_split();
-    let (sink, _writer_task) = spawn_writer(writer);
+    let stats = TrafficCounters::new();
+    let (sink, _writer_task) = spawn_writer_with_stats(writer, Some(stats.clone()));
     sink.send_control(Frame::AuthRequest {
         token: token.to_string(),
     })
@@ -55,13 +62,16 @@ async fn connect_operator(server: &str, token: &str) -> Result<OperatorConn> {
     .map_err(|_| anyhow::anyhow!("control writer gone"))?;
     let auth = timeout(
         Duration::from_secs(10),
-        read_frame_limited(&mut reader, 64 * 1024),
+        read_frame_limited_counted(&mut reader, 64 * 1024),
     )
     .await
     .context("timed out waiting for auth response")??;
+    if let Some((_frame, bytes)) = &auth {
+        stats.add_down(*bytes as u64);
+    }
     match auth {
-        Some(Frame::AuthResponse { ok: true, .. }) => {}
-        Some(Frame::AuthResponse { ok: false, message }) => {
+        Some((Frame::AuthResponse { ok: true, .. }, _)) => {}
+        Some((Frame::AuthResponse { ok: false, message }, _)) => {
             anyhow::bail!("server rejected auth: {}", sanitize_for_log(&message));
         }
         _ => anyhow::bail!("server sent an unexpected frame during auth"),
@@ -73,6 +83,7 @@ async fn connect_operator(server: &str, token: &str) -> Result<OperatorConn> {
         reader,
         sink,
         ids: IdGen::new(),
+        stats,
     })
 }
 
@@ -93,15 +104,18 @@ where
         if remaining.is_zero() {
             anyhow::bail!("timed out waiting for {}", what);
         }
-        let frame = timeout(remaining, read_frame(&mut conn.reader))
+        let frame = timeout(remaining, read_frame_counted(&mut conn.reader))
             .await
             .map_err(|_| anyhow::anyhow!("timed out waiting for {}", what))?
             .with_context(|| format!("failed to read {}", what))?;
+        if let Some((_frame, bytes)) = &frame {
+            conn.stats.add_down(*bytes as u64);
+        }
         match frame {
-            Some(Frame::Ping) => {
+            Some((Frame::Ping, _)) => {
                 let _ = conn.sink.send_control(Frame::Pong).await;
             }
-            Some(f) if pred(&f) => return Ok(f),
+            Some((f, _)) if pred(&f) => return Ok(f),
             Some(_) => continue, // unrelated frame; keep waiting
             None => anyhow::bail!("server closed the connection"),
         }

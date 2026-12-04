@@ -23,3 +23,14 @@ Thumbs.db
 
 # Test / scratch output
 /tmp/
+
+# Logo: the master image is stored as base64 text
+# (assets/logo.png.b64, tracked) so the tree stays UTF-8. The
+# original photo and every generated icon are build outputs.
+assets/logo.jpg
+assets/logo.png
+assets/icons/
+android/app/src/main/res/mipmap-*/ic_launcher.png
+android/app/src/main/res/mipmap-*/ic_launcher_round.png
+android/app/src/main/res/drawable-nodpi/logo.png
+android/app/src/main/res/drawable-nodpi/ic_launcher_foreground.png

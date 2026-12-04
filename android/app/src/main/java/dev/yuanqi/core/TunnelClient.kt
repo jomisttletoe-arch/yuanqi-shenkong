@@ -2,26 +2,66 @@
 //
 // Original code written for this project. Mirrors the Rust core's
 // src/client.rs: one persistent control connection to the server,
-// authenticate, announce a name, register forwards, dial the local
-// service whenever the server opens a stream, answer pings, and
-// reconnect with backoff (1s, doubling, max 30s) when the connection
-// drops.
+// authenticate with the client token, announce a name, register
+// forwards, dial the local service whenever the server opens a stream,
+// answer pings, and reconnect with backoff (1s, doubling, max 30s;
+// 60s after an auth rejection) when the connection drops.
 //
-// This file has no Android dependency: it compiles on a plain JVM.
+// Serving remote-control requests is opt-in and default off, exactly
+// like the Rust client (--enable-shell / --enable-files / --desktop):
+// with an opt-in off, a routed request is refused cleanly with the
+// protocol's own error frame so the operator never hangs. Shell and
+// file serving, when the user turns them on, are bounded (concurrency
+// caps, timeout, output/size caps, a confined file root, a bounded
+// upload queue with try-offer-and-abort). Desktop sharing is not
+// available in the Android client and is always refused as such.
+//
+// Backpressure: everything this client originates is written on the
+// producing thread, so a slow server pauses the producer (local socket
+// read, shell output pump, file read) instead of growing a queue.
+// Relayed stream bytes are written to the local socket on the dispatch
+// thread; a wedged local service therefore stalls dispatch rather than
+// buffering without bound, and the 45s frame deadline ends a session
+// whose peer has gone silent.
+//
+// This file has no Android dependency: it compiles on a plain JVM. The
+// app passes an app-private directory as the file root.
 
 package dev.yuanqi.core
 
 import java.io.DataInputStream
+import java.io.File
+import java.io.FileInputStream
+import java.io.FileOutputStream
 import java.io.IOException
 import java.net.InetSocketAddress
 import java.net.Socket
+import java.net.SocketTimeoutException
+import java.security.MessageDigest
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.Semaphore
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
-import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 
 /** One forward: the server listens on [remotePort] and sends the traffic
  *  to [localHost]:[localPort] on this device. */
 data class ForwardSpec(val remotePort: Int, val localHost: String, val localPort: Int)
+
+/**
+ * What this client agrees to serve to operators. All default off.
+ * [fileRoot] confines file serving (and is the shell working
+ * directory); file serving stays off when it is null.
+ */
+data class ServeOptions(
+    val enableShell: Boolean = false,
+    val enableFiles: Boolean = false,
+    val fileRoot: File? = null
+)
+
+/** Coarse connection state for the UI status pill. */
+enum class ConnState { STOPPED, CONNECTING, CONNECTED, RECONNECTING, AUTH_FAILED }
 
 /**
  * The tunnel client: this phone joins the server as a client so the
@@ -37,6 +77,7 @@ class TunnelClient(
     private val token: String,
     private val clientName: String,
     private val forwards: List<ForwardSpec>,
+    private val serve: ServeOptions = ServeOptions(),
     private val listener: Listener
 ) {
     interface Listener {
@@ -44,16 +85,38 @@ class TunnelClient(
         fun onStatus(text: String)
         /** The server answered a RegisterForward. */
         fun onForwardAck(remotePort: Int, ok: Boolean, message: String)
+        /** Coarse state changed (for a prominent status indicator). */
+        fun onState(next: ConnState) {}
     }
 
+    /** Wire-byte counters for the traffic graph (headers included). */
+    val traffic = TrafficMeter()
+
     private val running = AtomicBoolean(false)
-    private val nextStreamId = AtomicInteger(1)
 
     @Volatile
     private var controlSocket: Socket? = null
 
+    @Volatile
+    var state: ConnState = ConnState.STOPPED
+        private set
+
     /** Open local sockets, by stream id. */
     private val streams = ConcurrentHashMap<Int, Socket>()
+
+    /** Streams whose local side hit EOF (we half-closed towards server). */
+    private val localEof = ConcurrentHashMap.newKeySet<Int>()
+
+    /** In-flight uploads, by request id: bounded chunk queues. */
+    private val uploads = ConcurrentHashMap<Int, LinkedBlockingQueue<Frame>>()
+
+    private val shellPermits = Semaphore(MAX_SHELL_RUNS)
+    private val transferPermits = Semaphore(MAX_TRANSFERS)
+
+    init {
+        validateToken(token, "client token")
+        require(forwards.size <= MAX_FORWARDS) { "too many forwards (max $MAX_FORWARDS)" }
+    }
 
     /** True while the client is started (including while reconnecting). */
     fun isRunning(): Boolean = running.get()
@@ -70,28 +133,55 @@ class TunnelClient(
         closeQuietly(controlSocket)
         for (s in streams.values) closeQuietly(s)
         streams.clear()
+        setState(ConnState.STOPPED)
     }
+
+    private fun setState(next: ConnState) {
+        if (state != next) {
+            state = next
+            listener.onState(next)
+        }
+    }
+
+    private class AuthRejected(message: String) : IOException(message)
 
     private fun runLoop() {
         var delayMs = 1000L
         val maxDelayMs = 30_000L
         while (running.get()) {
+            var authRejected = false
             try {
+                setState(ConnState.CONNECTING)
                 runSession()
-                listener.onStatus("control connection closed; reconnecting")
+                if (running.get()) {
+                    listener.onStatus("control connection closed; reconnecting")
+                    setState(ConnState.RECONNECTING)
+                }
+            } catch (e: AuthRejected) {
+                authRejected = true
+                if (running.get()) {
+                    listener.onStatus(
+                        "server rejected the client token (${e.message}); " +
+                            "check the client token and server configuration. " +
+                            "Retrying slowly in ${AUTH_REJECT_DELAY_MS / 1000}s"
+                    )
+                    setState(ConnState.AUTH_FAILED)
+                }
             } catch (e: Exception) {
                 if (running.get()) {
                     listener.onStatus("session error: ${e.message}; reconnecting in ${delayMs}ms")
+                    setState(ConnState.RECONNECTING)
                 }
             }
             if (!running.get()) break
             try {
-                Thread.sleep(delayMs)
+                Thread.sleep(if (authRejected) AUTH_REJECT_DELAY_MS else delayMs)
             } catch (e: InterruptedException) {
                 break
             }
-            delayMs = minOf(delayMs * 2, maxDelayMs)
+            delayMs = if (authRejected) 1000L else minOf(delayMs * 2, maxDelayMs)
         }
+        setState(ConnState.STOPPED)
         listener.onStatus("tunnel client stopped")
     }
 
@@ -101,8 +191,8 @@ class TunnelClient(
         val socket = Socket()
         socket.connect(InetSocketAddress(serverHost, serverPort), 10_000)
         controlSocket = socket
-        val out = socket.getOutputStream()
-        val input = DataInputStream(socket.getInputStream())
+        val out = traffic.countingOut(socket.getOutputStream())
+        val input = DataInputStream(traffic.countingIn(socket.getInputStream()))
         val writeLock = Any()
         fun send(frame: Frame) {
             synchronized(writeLock) { FrameCodec.writeFrame(out, frame) }
@@ -113,16 +203,19 @@ class TunnelClient(
             send(Frame.AuthRequest(token))
             when (val auth = FrameCodec.readFrame(input)) {
                 is Frame.AuthResponse -> {
-                    if (!auth.ok) throw IOException("server rejected auth: ${auth.message}")
+                    if (!auth.ok) throw AuthRejected(auth.message)
                 }
                 null -> throw IOException("server closed connection during auth")
                 else -> throw IOException("server sent an unexpected frame during auth")
             }
-            socket.soTimeout = 0 // main loop blocks without a timeout
+            // Frame deadline: no frame (Pong included) for 45s ends the
+            // session and triggers reconnect. Ping stays at 20s.
+            socket.soTimeout = FRAME_DEADLINE_MS
+            setState(ConnState.CONNECTED)
             listener.onStatus("authenticated with $serverHost:$serverPort")
 
             // Announce ourselves so an operator can pick this client by name.
-            send(Frame.ClientHello(clientName))
+            send(Frame.ClientHello(clientName.take(128)))
 
             // Register all forwards.
             for (fwd in forwards) {
@@ -133,6 +226,11 @@ class TunnelClient(
             } else {
                 listener.onStatus("registered ${forwards.size} forward(s)")
             }
+            listener.onStatus(
+                "serving on this device: shell ${onOff(serve.enableShell)}, " +
+                    "files ${onOff(serve.enableFiles && serve.fileRoot != null)}, " +
+                    "desktop off (not available on Android)"
+            )
 
             // Keepalive: ping the server every 20 seconds.
             val pingThread = Thread({
@@ -154,7 +252,11 @@ class TunnelClient(
             val forwardByPort = forwards.associateBy { it.remotePort }
             try {
                 while (running.get()) {
-                    val frame = FrameCodec.readFrame(input) ?: throw IOException("server closed control connection")
+                    val frame = try {
+                        FrameCodec.readFrame(input)
+                    } catch (e: SocketTimeoutException) {
+                        throw IOException("no frame from server for ${FRAME_DEADLINE_MS / 1000}s")
+                    } ?: throw IOException("server closed control connection")
                     when (frame) {
                         is Frame.OpenStream -> handleOpenStream(frame, forwardByPort, ::send)
                         is Frame.StreamData -> {
@@ -168,10 +270,49 @@ class TunnelClient(
                                 }
                             }
                         }
+                        is Frame.StreamCloseWrite -> {
+                            // Peer will send no more; half-close the local
+                            // side. If local already EOF'd, fully close.
+                            val local = streams[frame.streamId]
+                            if (local != null) {
+                                try {
+                                    local.shutdownOutput()
+                                } catch (ignored: IOException) {
+                                }
+                                if (localEof.contains(frame.streamId)) {
+                                    closeStream(frame.streamId, null)
+                                }
+                            }
+                        }
                         is Frame.StreamClose -> closeStream(frame.streamId, null)
                         is Frame.Ping -> send(Frame.Pong)
                         is Frame.Pong -> { /* keepalive answer; nothing to do */ }
                         is Frame.ForwardAck -> listener.onForwardAck(frame.remotePort, frame.ok, frame.message)
+                        is Frame.ShellRun -> handleShellRun(frame, ::send)
+                        is Frame.FileList -> handleFileList(frame, ::send)
+                        is Frame.FileGet -> handleFileGet(frame, ::send)
+                        is Frame.FilePut -> handleFilePut(frame, ::send)
+                        is Frame.FileData -> {
+                            val queue = uploads[frame.requestId]
+                            if (queue != null && !queue.offer(frame)) {
+                                // Bounded queue full: abort this upload
+                                // rather than grow memory (backpressure).
+                                uploads.remove(frame.requestId)
+                                queue.offer(Frame.FileDataEnd(frame.requestId))
+                                listener.onStatus("upload ${frame.requestId} aborted: too fast for this device")
+                            }
+                        }
+                        is Frame.FileDataEnd -> uploads[frame.requestId]?.offer(frame)
+                        is Frame.DesktopStart -> {
+                            listener.onStatus("desktop session ${frame.sessionId} refused: sharing not available on Android")
+                            send(
+                                Frame.DesktopStartAck(
+                                    frame.sessionId, false,
+                                    "desktop sharing is not available in the Android client",
+                                    0, 0
+                                )
+                            )
+                        }
                         else -> { /* unknown or operator-only frame; ignore */ }
                     }
                 }
@@ -183,8 +324,14 @@ class TunnelClient(
             if (controlSocket === socket) controlSocket = null
             for (s in streams.values) closeQuietly(s)
             streams.clear()
+            localEof.clear()
+            uploads.clear()
         }
     }
+
+    private fun onOff(v: Boolean): String = if (v) "ON (opted in)" else "off"
+
+    // -- forwards ---------------------------------------------------------
 
     private fun handleOpenStream(
         frame: Frame.OpenStream,
@@ -194,11 +341,12 @@ class TunnelClient(
         val fwd = forwardByPort[frame.remotePort]
         if (fwd == null) {
             listener.onStatus("server asked for unknown remote port ${frame.remotePort}; refusing stream ${frame.streamId}")
-            try {
-                send(Frame.StreamClose(frame.streamId))
-            } catch (e: IOException) {
-                // control connection is going away anyway
-            }
+            sendQuietly(send, Frame.StreamClose(frame.streamId))
+            return
+        }
+        if (streams.size >= MAX_STREAMS) {
+            listener.onStatus("stream cap $MAX_STREAMS reached; refusing stream ${frame.streamId}")
+            sendQuietly(send, Frame.StreamClose(frame.streamId))
             return
         }
         val streamId = frame.streamId
@@ -207,16 +355,20 @@ class TunnelClient(
             local.connect(InetSocketAddress(fwd.localHost, fwd.localPort), 10_000)
         } catch (e: IOException) {
             listener.onStatus("cannot dial local ${fwd.localHost}:${fwd.localPort} for stream $streamId")
-            try {
-                send(Frame.StreamClose(streamId))
-            } catch (ignored: IOException) {
-            }
+            sendQuietly(send, Frame.StreamClose(streamId))
             closeQuietly(local)
             return
         }
-        streams[streamId] = local
+        if (streams.putIfAbsent(streamId, local) != null) {
+            listener.onStatus("duplicate stream $streamId; refusing")
+            sendQuietly(send, Frame.StreamClose(streamId))
+            closeQuietly(local)
+            return
+        }
         listener.onStatus("stream $streamId opened: public :${frame.remotePort} -> local ${fwd.localHost}:${fwd.localPort}")
         // Pump bytes from the local service into the control channel.
+        // Writing blocks when the server is slow, which pauses the local
+        // read: true backpressure, no intermediate queue.
         Thread({
             val buf = ByteArray(DATA_CHUNK_SIZE)
             try {
@@ -226,22 +378,346 @@ class TunnelClient(
                     if (n < 0) break
                     send(Frame.StreamData(streamId, buf.copyOf(n)))
                 }
+                // Local EOF: half-close towards the server; the other
+                // direction may still deliver data.
+                localEof.add(streamId)
+                sendQuietly(send, Frame.StreamCloseWrite(streamId))
             } catch (e: IOException) {
-                // local side closed or control broke; fall through
-            } finally {
                 closeStream(streamId, send)
             }
         }, "ys-stream-$streamId").apply { isDaemon = true }.start()
     }
 
     private fun closeStream(streamId: Int, send: ((Frame) -> Unit)?) {
+        localEof.remove(streamId)
         val local = streams.remove(streamId) ?: return
         closeQuietly(local)
-        if (send != null) {
+        if (send != null) sendQuietly(send, Frame.StreamClose(streamId))
+    }
+
+    // -- shell serving (opt-in, default off) ------------------------------
+
+    private fun handleShellRun(frame: Frame.ShellRun, send: (Frame) -> Unit) {
+        if (!serve.enableShell) {
+            listener.onStatus("shell run refused (session ${frame.sessionId}): shell not enabled on this client")
+            sendQuietly(
+                send,
+                Frame.ShellExit(
+                    frame.sessionId, -1,
+                    "shell is not enabled on this client (turn on the shell opt-in in the app)"
+                )
+            )
+            return
+        }
+        if (frame.shell != "auto" && frame.shell != "sh") {
+            sendQuietly(
+                send,
+                Frame.ShellExit(frame.sessionId, -1, "shell \"${frame.shell}\" is not available on Android (use auto/sh)")
+            )
+            return
+        }
+        if (!shellPermits.tryAcquire()) {
+            sendQuietly(
+                send,
+                Frame.ShellExit(frame.sessionId, -1, "too many concurrent shell runs (max $MAX_SHELL_RUNS)")
+            )
+            return
+        }
+        // Never log the command text: it may contain passwords.
+        listener.onStatus("shell run requested (session ${frame.sessionId})")
+        Thread({
             try {
-                send(Frame.StreamClose(streamId))
-            } catch (ignored: IOException) {
+                runShell(frame, send)
+            } finally {
+                shellPermits.release()
             }
+        }, "ys-serve-shell-${frame.sessionId}").apply { isDaemon = true }.start()
+    }
+
+    private fun runShell(frame: Frame.ShellRun, send: (Frame) -> Unit) {
+        val timeoutSecs = when {
+            frame.timeoutSecs <= 0 -> DEFAULT_SHELL_TIMEOUT_SECS
+            else -> minOf(frame.timeoutSecs.toLong(), MAX_SHELL_TIMEOUT_SECS)
+        }
+        val process = try {
+            val shellPath = if (File("/system/bin/sh").exists()) "/system/bin/sh" else "sh"
+            val builder = ProcessBuilder(shellPath, "-c", frame.command)
+            serve.fileRoot?.let { root ->
+                root.mkdirs()
+                builder.directory(root)
+            }
+            builder.start()
+        } catch (e: Exception) {
+            sendQuietly(send, Frame.ShellExit(frame.sessionId, -1, "cannot start shell: ${e.message}"))
+            return
+        }
+        // Stdin closed: a command reading stdin gets EOF, never hangs us.
+        try {
+            process.outputStream.close()
+        } catch (ignored: IOException) {
+        }
+        val sent = AtomicLong(0)
+        val capped = AtomicBoolean(false)
+        fun pump(input: java.io.InputStream, stream: Int): Thread {
+            return Thread({
+                val buf = ByteArray(DATA_CHUNK_SIZE)
+                try {
+                    while (true) {
+                        val n = input.read(buf)
+                        if (n < 0) break
+                        if (sent.addAndGet(n.toLong()) > SHELL_OUTPUT_CAP) {
+                            if (capped.compareAndSet(false, true)) {
+                                listener.onStatus("shell session ${frame.sessionId} output cap reached; killing")
+                                process.destroyForcibly()
+                            }
+                            break
+                        }
+                        send(Frame.ShellOutput(frame.sessionId, stream, buf.copyOf(n)))
+                    }
+                } catch (ignored: IOException) {
+                    // process killed or control broke; exit frame follows
+                }
+            }, "ys-serve-shell-out-${frame.sessionId}-$stream").apply { isDaemon = true; start() }
+        }
+        val outThread = pump(process.inputStream, SHELL_STREAM_STDOUT)
+        val errThread = pump(process.errorStream, SHELL_STREAM_STDERR)
+        val finished = try {
+            process.waitFor(timeoutSecs, TimeUnit.SECONDS)
+        } catch (e: InterruptedException) {
+            false
+        }
+        if (!finished) {
+            process.destroyForcibly()
+        }
+        outThread.join(2_000)
+        errThread.join(2_000)
+        val (code, message) = when {
+            capped.get() -> -1 to "output cap exceeded (${SHELL_OUTPUT_CAP / (1024 * 1024)} MiB)"
+            !finished -> -1 to "timed out after ${timeoutSecs}s"
+            else -> process.exitValue() to ""
+        }
+        sendQuietly(send, Frame.ShellExit(frame.sessionId, code, message))
+    }
+
+    // -- file serving (opt-in, default off, confined root) ----------------
+
+    private fun filesEnabled(): Boolean = serve.enableFiles && serve.fileRoot != null
+
+    private fun refuseFiles(send: (Frame) -> Unit, frame: Frame) {
+        val message =
+            "file access is not enabled on this client (turn on the files opt-in in the app)"
+        when (frame) {
+            is Frame.FileList ->
+                sendQuietly(send, Frame.FileListResult(frame.requestId, false, message, emptyList()))
+            is Frame.FileGet ->
+                sendQuietly(send, Frame.FileGetMeta(frame.requestId, false, message, 0, ByteArray(32)))
+            is Frame.FilePut ->
+                sendQuietly(send, Frame.FilePutAck(frame.requestId, false, message))
+            else -> { /* not a file request */ }
+        }
+    }
+
+    /** Resolve [path] inside the file root; null when it escapes. */
+    private fun resolveInRoot(path: String): File? {
+        val root = serve.fileRoot ?: return null
+        root.mkdirs()
+        val rootCanon = root.canonicalFile
+        val target = File(rootCanon, path).canonicalFile
+        val rootPath = rootCanon.path
+        return if (target.path == rootPath || target.path.startsWith(rootPath + File.separator)) {
+            target
+        } else {
+            null
+        }
+    }
+
+    private fun handleFileList(frame: Frame.FileList, send: (Frame) -> Unit) {
+        if (!filesEnabled()) {
+            refuseFiles(send, frame)
+            return
+        }
+        Thread({
+            val dir = resolveInRoot(frame.path)
+            if (dir == null || !dir.isDirectory) {
+                sendQuietly(
+                    send,
+                    Frame.FileListResult(frame.requestId, false, "not a directory inside the file root", emptyList())
+                )
+                return@Thread
+            }
+            val children = dir.listFiles()?.sortedBy { it.name } ?: emptyList()
+            val truncated = children.size > MAX_LIST_ENTRIES
+            val entries = children.take(MAX_LIST_ENTRIES).map { f ->
+                FileEntry(
+                    name = f.name,
+                    isDir = f.isDirectory,
+                    size = if (f.isFile) f.length() else 0L,
+                    modified = f.lastModified() / 1000
+                )
+            }
+            sendQuietly(
+                send,
+                Frame.FileListResult(
+                    frame.requestId, true,
+                    if (truncated) "truncated to $MAX_LIST_ENTRIES entries" else "",
+                    entries
+                )
+            )
+        }, "ys-serve-list-${frame.requestId}").apply { isDaemon = true }.start()
+    }
+
+    private fun handleFileGet(frame: Frame.FileGet, send: (Frame) -> Unit) {
+        if (!filesEnabled()) {
+            refuseFiles(send, frame)
+            return
+        }
+        if (!transferPermits.tryAcquire()) {
+            sendQuietly(
+                send,
+                Frame.FileGetMeta(frame.requestId, false, "too many concurrent transfers (max $MAX_TRANSFERS)", 0, ByteArray(32))
+            )
+            return
+        }
+        Thread({
+            try {
+                val file = resolveInRoot(frame.path)
+                if (file == null || !file.isFile) {
+                    sendQuietly(
+                        send,
+                        Frame.FileGetMeta(frame.requestId, false, "not a file inside the file root", 0, ByteArray(32))
+                    )
+                    return@Thread
+                }
+                if (file.length() > MAX_FILE_SIZE) {
+                    sendQuietly(
+                        send,
+                        Frame.FileGetMeta(frame.requestId, false, "file too large (max ${MAX_FILE_SIZE / (1024 * 1024)} MiB)", 0, ByteArray(32))
+                    )
+                    return@Thread
+                }
+                val digest = MessageDigest.getInstance("SHA-256")
+                FileInputStream(file).use { input ->
+                    val buf = ByteArray(DATA_CHUNK_SIZE)
+                    while (true) {
+                        val n = input.read(buf)
+                        if (n < 0) break
+                        digest.update(buf, 0, n)
+                    }
+                }
+                send(Frame.FileGetMeta(frame.requestId, true, "", file.length(), digest.digest()))
+                // Stream chunks; each send blocks on the socket, which
+                // pauses the file read (backpressure, no queue).
+                FileInputStream(file).use { input ->
+                    val buf = ByteArray(DATA_CHUNK_SIZE)
+                    while (true) {
+                        val n = input.read(buf)
+                        if (n < 0) break
+                        send(Frame.FileData(frame.requestId, buf.copyOf(n)))
+                    }
+                }
+                send(Frame.FileDataEnd(frame.requestId))
+            } catch (e: Exception) {
+                listener.onStatus("file download ${frame.requestId} failed: ${e.message}")
+            } finally {
+                transferPermits.release()
+            }
+        }, "ys-serve-get-${frame.requestId}").apply { isDaemon = true }.start()
+    }
+
+    private fun handleFilePut(frame: Frame.FilePut, send: (Frame) -> Unit) {
+        if (!filesEnabled()) {
+            refuseFiles(send, frame)
+            return
+        }
+        if (frame.size < 0 || frame.size > MAX_FILE_SIZE) {
+            sendQuietly(
+                send,
+                Frame.FilePutAck(frame.requestId, false, "file too large (max ${MAX_FILE_SIZE / (1024 * 1024)} MiB)")
+            )
+            return
+        }
+        val target = resolveInRoot(frame.path)
+        if (target == null || target.isDirectory) {
+            sendQuietly(send, Frame.FilePutAck(frame.requestId, false, "path escapes the file root"))
+            return
+        }
+        if (!transferPermits.tryAcquire()) {
+            sendQuietly(
+                send,
+                Frame.FilePutAck(frame.requestId, false, "too many concurrent transfers (max $MAX_TRANSFERS)")
+            )
+            return
+        }
+        val queue = LinkedBlockingQueue<Frame>(UPLOAD_QUEUE_CAP)
+        if (uploads.putIfAbsent(frame.requestId, queue) != null) {
+            transferPermits.release()
+            sendQuietly(send, Frame.FilePutAck(frame.requestId, false, "duplicate upload request id"))
+            return
+        }
+        sendQuietly(send, Frame.FilePutAck(frame.requestId, true, ""))
+        Thread({
+            // Write to a temp file in the same directory, verify size +
+            // SHA-256, then rename into place. A failed verification
+            // deletes the temp file; the target is never half-written.
+            val parent = target.parentFile ?: serve.fileRoot!!
+            parent.mkdirs()
+            val tmp = File(parent, ".ys-upload-${frame.requestId}-${System.nanoTime()}.tmp")
+            var ok = false
+            var message = ""
+            try {
+                val digest = MessageDigest.getInstance("SHA-256")
+                var received = 0L
+                FileOutputStream(tmp).use { fileOut ->
+                    val deadlineMs = System.currentTimeMillis() + UPLOAD_IDLE_TIMEOUT_MS
+                    while (true) {
+                        val remaining = deadlineMs - System.currentTimeMillis()
+                        if (remaining <= 0) throw IOException("upload idle timeout")
+                        val chunk = queue.poll(remaining, TimeUnit.MILLISECONDS)
+                            ?: throw IOException("upload idle timeout")
+                        when (chunk) {
+                            is Frame.FileData -> {
+                                received += chunk.data.size
+                                if (received > frame.size) throw IOException("received more than announced size")
+                                digest.update(chunk.data)
+                                fileOut.write(chunk.data)
+                            }
+                            is Frame.FileDataEnd -> break
+                            else -> { /* ignore */ }
+                        }
+                    }
+                }
+                when {
+                    received != frame.size ->
+                        message = "size mismatch: received $received bytes, expected ${frame.size}"
+                    !digest.digest().contentEquals(frame.sha256) ->
+                        message = "sha256 mismatch: upload corrupted"
+                    else -> {
+                        if (target.exists()) target.delete()
+                        if (tmp.renameTo(target)) {
+                            ok = true
+                        } else {
+                            message = "cannot move uploaded file into place"
+                        }
+                    }
+                }
+            } catch (e: Exception) {
+                message = e.message ?: "upload failed"
+            } finally {
+                uploads.remove(frame.requestId)
+                if (!ok) tmp.delete()
+                transferPermits.release()
+            }
+            sendQuietly(send, Frame.FileResult(frame.requestId, ok, message))
+        }, "ys-serve-put-${frame.requestId}").apply { isDaemon = true }.start()
+    }
+
+    // -- helpers ----------------------------------------------------------
+
+    private fun sendQuietly(send: (Frame) -> Unit, frame: Frame) {
+        try {
+            send(frame)
+        } catch (ignored: IOException) {
+            // control connection is going away anyway
         }
     }
 
@@ -252,6 +728,19 @@ class TunnelClient(
         }
     }
 
-    @Suppress("unused")
-    private fun nextStreamId(): Int = nextStreamId.getAndIncrement()
+    companion object {
+        private const val MAX_FORWARDS = 64
+        private const val MAX_STREAMS = 128
+        private const val MAX_SHELL_RUNS = 2
+        private const val MAX_TRANSFERS = 4
+        private const val MAX_LIST_ENTRIES = 512
+        private const val MAX_FILE_SIZE = 100L * 1024 * 1024
+        private const val SHELL_OUTPUT_CAP = 1024L * 1024
+        private const val DEFAULT_SHELL_TIMEOUT_SECS = 60L
+        private const val MAX_SHELL_TIMEOUT_SECS = 300L
+        private const val UPLOAD_QUEUE_CAP = 64
+        private const val UPLOAD_IDLE_TIMEOUT_MS = 600_000L
+        private const val FRAME_DEADLINE_MS = 45_000
+        private const val AUTH_REJECT_DELAY_MS = 60_000L
+    }
 }

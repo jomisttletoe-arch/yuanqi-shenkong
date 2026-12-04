@@ -1,7 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <ScrollView xmlns:android="http://schemas.android.com/apk/res/android"
     android:layout_width="match_parent"
-    android:layout_height="match_parent">
+    android:layout_height="match_parent"
+    android:fillViewport="true">
 
     <LinearLayout
         android:layout_width="match_parent"
@@ -10,10 +11,103 @@
         android:padding="16dp">
 
         <TextView
+            style="@style/YsTitle"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:text="远程桌面" />
+
+        <TextView
             android:id="@+id/text_target"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:text="target: none" />
+            android:layout_marginTop="10dp"
+            android:background="@drawable/bg_card"
+            android:padding="12dp"
+            android:text="目标设备：未选中"
+            android:textColor="@color/ys_text"
+            android:textSize="14sp"
+            android:textStyle="bold" />
+
+        <TextView
+            android:id="@+id/text_error"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="10dp"
+            android:background="@drawable/bg_error"
+            android:padding="12dp"
+            android:textColor="@color/ys_error"
+            android:textSize="14sp"
+            android:visibility="gone" />
+
+        <ImageView
+            android:id="@+id/image_screen"
+            android:layout_width="match_parent"
+            android:layout_height="260dp"
+            android:layout_marginTop="12dp"
+            android:background="@color/ys_bg_deep"
+            android:contentDescription="远程桌面画面"
+            android:scaleType="fitCenter" />
+
+        <TextView
+            style="@style/YsHint"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:text="点画面是左键点击，拖动是移动指针。下面输入文字可以发送按键。" />
+
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="12dp"
+            android:orientation="horizontal">
+
+            <Button
+                android:id="@+id/button_start"
+                style="@style/YsButtonPrimary"
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_weight="1"
+                android:text="开始观看" />
+
+            <Button
+                android:id="@+id/button_stop"
+                style="@style/YsButtonGhost"
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_marginLeft="8dp"
+                android:layout_weight="1"
+                android:enabled="false"
+                android:text="停止" />
+        </LinearLayout>
+
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="10dp"
+            android:orientation="horizontal">
+
+            <EditText
+                android:id="@+id/edit_type"
+                style="@style/YsInput"
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_weight="1"
+                android:hint="输入要发送的文字"
+                android:inputType="text" />
+
+            <Button
+                android:id="@+id/button_type"
+                style="@style/YsButtonGhost"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginLeft="8dp"
+                android:text="发送按键" />
+        </LinearLayout>
+
+        <TextView
+            style="@style/YsSection"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:text="画质设置" />
 
         <LinearLayout
             android:layout_width="match_parent"
@@ -22,88 +116,42 @@
 
             <EditText
                 android:id="@+id/edit_fps"
+                style="@style/YsInput"
                 android:layout_width="0dp"
                 android:layout_height="wrap_content"
                 android:layout_weight="1"
-                android:hint="fps (5)"
+                android:hint="帧率 fps（默认 5）"
                 android:inputType="number" />
 
             <EditText
                 android:id="@+id/edit_quality"
+                style="@style/YsInput"
                 android:layout_width="0dp"
                 android:layout_height="wrap_content"
+                android:layout_marginLeft="8dp"
                 android:layout_weight="1"
-                android:hint="quality (70)"
+                android:hint="质量（默认 70）"
                 android:inputType="number" />
         </LinearLayout>
 
         <Spinner
             android:id="@+id/spinner_format"
             android:layout_width="match_parent"
-            android:layout_height="wrap_content" />
+            android:layout_height="wrap_content"
+            android:layout_marginTop="10dp" />
 
         <Spinner
             android:id="@+id/spinner_keymap"
             android:layout_width="match_parent"
-            android:layout_height="wrap_content" />
-
-        <LinearLayout
-            android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:orientation="horizontal">
-
-            <Button
-                android:id="@+id/button_start"
-                android:layout_width="0dp"
-                android:layout_height="wrap_content"
-                android:layout_weight="1"
-                android:text="Start watching" />
-
-            <Button
-                android:id="@+id/button_stop"
-                android:layout_width="0dp"
-                android:layout_height="wrap_content"
-                android:layout_weight="1"
-                android:enabled="false"
-                android:text="Stop" />
-        </LinearLayout>
-
-        <ImageView
-            android:id="@+id/image_screen"
-            android:layout_width="match_parent"
-            android:layout_height="240dp"
-            android:background="#222222"
-            android:scaleType="fitXY" />
-
-        <TextView
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:text="Tap = left click, drag = move pointer. Type text to send keys." />
-
-        <LinearLayout
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:orientation="horizontal">
-
-            <EditText
-                android:id="@+id/edit_type"
-                android:layout_width="0dp"
-                android:layout_height="wrap_content"
-                android:layout_weight="1"
-                android:hint="type text to send"
-                android:inputType="text" />
-
-            <Button
-                android:id="@+id/button_type"
-                android:layout_width="wrap_content"
-                android:layout_height="wrap_content"
-                android:text="Send keys" />
-        </LinearLayout>
+            android:layout_marginTop="10dp" />
 
         <TextView
             android:id="@+id/text_status"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:text="" />
+            android:layout_marginTop="10dp"
+            android:textColor="@color/ys_text_muted"
+            android:textSize="13sp" />
     </LinearLayout>
 </ScrollView>

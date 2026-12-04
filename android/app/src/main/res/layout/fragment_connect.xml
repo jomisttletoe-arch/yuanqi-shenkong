@@ -1,7 +1,11 @@
 <?xml version="1.0" encoding="utf-8"?>
+<!-- Connect tab: status first, then server + the two split tokens,
+     forwards, the opt-in serving switches (default off), one big
+     connect button, one-tap shortcuts, and the log. -->
 <ScrollView xmlns:android="http://schemas.android.com/apk/res/android"
     android:layout_width="match_parent"
-    android:layout_height="match_parent">
+    android:layout_height="match_parent"
+    android:fillViewport="true">
 
     <LinearLayout
         android:layout_width="match_parent"
@@ -9,72 +13,354 @@
         android:orientation="vertical"
         android:padding="16dp">
 
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:background="@drawable/bg_card"
+            android:gravity="center_vertical"
+            android:orientation="horizontal"
+            android:padding="14dp">
+
+            <ImageView
+                android:layout_width="52dp"
+                android:layout_height="52dp"
+                android:contentDescription="@string/app_name"
+                android:src="@drawable/logo" />
+
+            <LinearLayout
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_marginLeft="12dp"
+                android:layout_weight="1"
+                android:orientation="vertical">
+
+                <TextView
+                    android:id="@+id/text_conn_state"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:text="未连接"
+                    android:textColor="@color/ys_text"
+                    android:textSize="18sp"
+                    android:textStyle="bold" />
+
+                <TextView
+                    android:id="@+id/text_conn_detail"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:text="填好服务器和令牌，点下面的连接"
+                    android:textColor="@color/ys_text_muted"
+                    android:textSize="13sp" />
+            </LinearLayout>
+        </LinearLayout>
+
         <TextView
+            android:id="@+id/text_error"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="10dp"
+            android:background="@drawable/bg_error"
+            android:padding="12dp"
+            android:textColor="@color/ys_error"
+            android:textSize="14sp"
+            android:visibility="gone" />
+
+        <TextView
+            style="@style/YsSection"
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
-            android:text="Server (host:port)" />
+            android:text="服务器" />
+
+        <TextView
+            style="@style/YsLabel"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:text="服务器地址（host:port）" />
 
         <EditText
             android:id="@+id/edit_server"
+            style="@style/YsInput"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:hint="example.com:7000"
+            android:importantForAutofill="no"
             android:inputType="textUri" />
 
         <TextView
+            style="@style/YsLabel"
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
-            android:text="Token" />
+            android:text="客户端令牌（client token）" />
 
         <EditText
-            android:id="@+id/edit_token"
+            android:id="@+id/edit_client_token"
+            style="@style/YsInput"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:hint="shared secret token"
+            android:hint="本机作为客户端接入时用"
+            android:importantForAutofill="no"
             android:inputType="textPassword" />
 
         <TextView
+            style="@style/YsHint"
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
-            android:text="Client name" />
+            android:text="至少 32 个字符，和服务器的客户端令牌一致。建议用随机生成串，不要用短密码。" />
+
+        <TextView
+            style="@style/YsLabel"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:text="操作端令牌（operator token）" />
+
+        <EditText
+            android:id="@+id/edit_operator_token"
+            style="@style/YsInput"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:hint="远程操作其它设备时用"
+            android:importantForAutofill="no"
+            android:inputType="textPassword" />
+
+        <TextView
+            style="@style/YsHint"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:text="至少 32 个字符，必须和客户端令牌不同。只想把本机接入、不操作别人时可以不填。" />
+
+        <TextView
+            style="@style/YsLabel"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:text="本机名称" />
 
         <EditText
             android:id="@+id/edit_name"
+            style="@style/YsInput"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:hint="android"
             android:inputType="text" />
 
         <TextView
+            style="@style/YsSection"
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
-            android:text="Forwards (one per line: remote-port:local-host:local-port)" />
+            android:text="端口转发" />
+
+        <TextView
+            style="@style/YsHint"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:text="一行一条：远程端口:本机地址:本机端口。服务器在远程端口收到连接后，转到本机对应服务。" />
 
         <EditText
             android:id="@+id/edit_forwards"
+            style="@style/YsInput"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
+            android:layout_marginTop="6dp"
+            android:gravity="top"
             android:hint="8080:127.0.0.1:80"
             android:inputType="textMultiLine"
             android:minLines="2" />
 
-        <Button
-            android:id="@+id/button_connect"
+        <TextView
+            style="@style/YsSection"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:text="允许别人操作本机（默认全部关闭）" />
+
+        <TextView
+            style="@style/YsHint"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:text="关闭时，操作端发来的请求会被明确拒绝，不会挂起。只在你确实需要时打开，改完要重新连接才生效。" />
+
+        <LinearLayout
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:text="Connect" />
+            android:layout_marginTop="10dp"
+            android:background="@drawable/bg_card"
+            android:gravity="center_vertical"
+            android:orientation="horizontal"
+            android:padding="14dp">
+
+            <LinearLayout
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_weight="1"
+                android:orientation="vertical">
+
+                <TextView
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:text="远程终端"
+                    android:textColor="@color/ys_text"
+                    android:textSize="15sp"
+                    android:textStyle="bold" />
+
+                <TextView
+                    android:id="@+id/text_opt_shell"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:text="已关闭"
+                    android:textColor="@color/ys_text_muted"
+                    android:textSize="12sp" />
+            </LinearLayout>
+
+            <androidx.appcompat.widget.SwitchCompat
+                android:id="@+id/switch_shell"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content" />
+        </LinearLayout>
+
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="8dp"
+            android:background="@drawable/bg_card"
+            android:gravity="center_vertical"
+            android:orientation="horizontal"
+            android:padding="14dp">
+
+            <LinearLayout
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_weight="1"
+                android:orientation="vertical">
+
+                <TextView
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:text="远程文件"
+                    android:textColor="@color/ys_text"
+                    android:textSize="15sp"
+                    android:textStyle="bold" />
+
+                <TextView
+                    android:id="@+id/text_opt_files"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:text="已关闭"
+                    android:textColor="@color/ys_text_muted"
+                    android:textSize="12sp" />
+            </LinearLayout>
+
+            <androidx.appcompat.widget.SwitchCompat
+                android:id="@+id/switch_files"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content" />
+        </LinearLayout>
+
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="8dp"
+            android:background="@drawable/bg_card"
+            android:gravity="center_vertical"
+            android:orientation="horizontal"
+            android:padding="14dp">
+
+            <LinearLayout
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_weight="1"
+                android:orientation="vertical">
+
+                <TextView
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:text="远程桌面（分享本机屏幕）"
+                    android:textColor="@color/ys_text"
+                    android:textSize="15sp"
+                    android:textStyle="bold" />
+
+                <TextView
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:text="Android 版暂不支持分享本机屏幕，始终关闭"
+                    android:textColor="@color/ys_text_muted"
+                    android:textSize="12sp" />
+            </LinearLayout>
+
+            <androidx.appcompat.widget.SwitchCompat
+                android:id="@+id/switch_desktop"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:checked="false"
+                android:enabled="false" />
+        </LinearLayout>
+
+        <Button
+            android:id="@+id/button_connect"
+            style="@style/YsButtonPrimary"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="18dp"
+            android:text="连接" />
+
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="10dp"
+            android:orientation="horizontal">
+
+            <Button
+                android:id="@+id/button_go_clients"
+                style="@style/YsButtonGhost"
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_weight="1"
+                android:text="设备" />
+
+            <Button
+                android:id="@+id/button_go_shell"
+                style="@style/YsButtonGhost"
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_marginLeft="8dp"
+                android:layout_weight="1"
+                android:text="终端" />
+
+            <Button
+                android:id="@+id/button_go_files"
+                style="@style/YsButtonGhost"
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_marginLeft="8dp"
+                android:layout_weight="1"
+                android:text="文件" />
+
+            <Button
+                android:id="@+id/button_go_desktop"
+                style="@style/YsButtonGhost"
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_marginLeft="8dp"
+                android:layout_weight="1"
+                android:text="桌面" />
+        </LinearLayout>
+
+        <TextView
+            style="@style/YsSection"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:text="日志" />
 
         <ScrollView
             android:id="@+id/scroll_status"
             android:layout_width="match_parent"
-            android:layout_height="200dp">
+            android:layout_height="180dp"
+            android:background="@drawable/bg_card"
+            android:padding="10dp">
 
             <TextView
                 android:id="@+id/text_status"
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
                 android:fontFamily="monospace"
-                android:textSize="13sp" />
+                android:textColor="@color/ys_text_muted"
+                android:textSize="12sp" />
         </ScrollView>
     </LinearLayout>
 </ScrollView>

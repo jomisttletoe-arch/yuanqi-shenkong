@@ -27,7 +27,9 @@ use tokio::sync::mpsc;
 use yuanqi_shenkong::client::{run_client_with_status, ClientEvent, ClientOptions};
 use yuanqi_shenkong::config::{validate_token, Forward};
 use yuanqi_shenkong::desktop::{DesktopConfig, DesktopFormat};
-use yuanqi_shenkong::session::{connect as session_connect, OperatorSession, SessionEvent};
+use yuanqi_shenkong::session::{connect_with_stats, OperatorSession, SessionEvent};
+use yuanqi_shenkong::stats::{TrafficCounters, TrafficSnapshot};
+use std::sync::Arc;
 
 /// Commands from the UI to the backend thread.
 pub enum BackendCmd {
@@ -206,6 +208,15 @@ pub enum BackendEvent {
         session_id: u32,
         message: String,
     },
+    /// Cumulative wire bytes up/down per role, sampled once a
+    /// second. Counters live in the backend across reconnects and
+    /// client restarts, so totals cover the whole GUI session and
+    /// the UI derives rates from successive snapshots. Droppable:
+    /// a missed sample only widens the next rate window.
+    Traffic {
+        operator: TrafficSnapshot,
+        client: TrafficSnapshot,
+    },
 }
 
 /// Manual Debug: variant-level only, no payloads (shell output,
@@ -232,6 +243,7 @@ impl std::fmt::Debug for BackendEvent {
             BackendEvent::DesktopFrameError { session_id, .. } => {
                 write!(f, "DesktopFrameError(session {})", session_id)
             }
+            BackendEvent::Traffic { .. } => write!(f, "Traffic"),
         }
     }
 }
@@ -329,6 +341,10 @@ struct Backend {
     decode_task: Option<tokio::task::JoinHandle<DecodeResult>>,
     /// Latest decoded frame that did not fit the event channel yet.
     pending_decoded: Option<BackendEvent>,
+    /// Traffic counters per role, kept across reconnects/restarts
+    /// so the UI graph and totals never reset mid-session.
+    operator_stats: Arc<TrafficCounters>,
+    client_stats: Arc<TrafficCounters>,
 }
 
 impl Backend {
@@ -382,7 +398,8 @@ impl Backend {
 }
 
 fn is_droppable(ev: &BackendEvent) -> bool {
-    matches!(
+    matches!(ev, BackendEvent::Traffic { .. })
+        || matches!(
         ev,
         BackendEvent::Session(
             SessionEvent::Clients(_)
@@ -390,7 +407,7 @@ fn is_droppable(ev: &BackendEvent) -> bool {
                 | SessionEvent::DownloadProgress { .. }
                 | SessionEvent::UploadProgress { .. }
         )
-    )
+        )
 }
 
 async fn backend_main(
@@ -409,8 +426,12 @@ async fn backend_main(
         pending_frame: None,
         decode_task: None,
         pending_decoded: None,
+        operator_stats: TrafficCounters::new(),
+        client_stats: TrafficCounters::new(),
     };
     let mut tick = tokio::time::interval(Duration::from_millis(100));
+    let mut traffic_tick = tokio::time::interval(Duration::from_secs(1));
+    traffic_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
     loop {
@@ -539,6 +560,16 @@ async fn backend_main(
                 }
                 be.kick_decoder();
             }
+            _ = traffic_tick.tick() => {
+                // 1 Hz traffic sample for the UI graph. try_send:
+                // a full event channel drops this sample instead
+                // of delaying commands (rates use real elapsed
+                // time, so a dropped sample stays accurate).
+                let _ = be.event_tx.try_send(BackendEvent::Traffic {
+                    operator: be.operator_stats.snapshot(),
+                    client: be.client_stats.snapshot(),
+                });
+            }
             _ = tick.tick() => {}
         }
     }
@@ -638,8 +669,9 @@ async fn handle_cmd(be: &mut Backend, cmd: BackendCmd) -> bool {
             // Spawned, never inline: a hanging connect must not
             // block Disconnect/StopClient/DesktopInput (M10), and
             // cancelling is just aborting this task.
+            let stats = be.operator_stats.clone();
             be.connect_task = Some(tokio::spawn(async move {
-                session_connect(&server, token.trim())
+                connect_with_stats(&server, token.trim(), stats)
                     .await
                     .map_err(|e| format!("cannot connect to {}: {}", server, e))
             }));
@@ -802,6 +834,7 @@ async fn handle_cmd(be: &mut Backend, cmd: BackendCmd) -> bool {
                 desktop,
                 enable_shell,
                 enable_files,
+                stats: Some(be.client_stats.clone()),
             };
             be.client_task = Some(tokio::spawn(async move {
                 run_client_with_status(opts, Some(status_tx))

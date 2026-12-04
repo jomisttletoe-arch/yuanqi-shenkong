@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=元启深空 Yuanqi Shenkong
+GenericName=Intranet Tunnel and Remote Control
+Comment=Self-contained intranet tunnel, remote shell, file access and remote desktop （出自微信公众号「元启深空」）
+Exec=yuanqi-gui
+Icon=yuanqi-shenkong
+Terminal=false
+Categories=Network;RemoteAccess;
+Keywords=tunnel;remote;desktop;shell;files;
+StartupWMClass=yuanqi-gui

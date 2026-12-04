@@ -514,3 +514,96 @@ changes, in the audit's priority order:
 - Control channel is still plain TCP (no TLS yet).
 - GUI keyboard/upload paths are implemented and unit-tested but not
   yet verified end-to-end on a real desktop.
+
+## UI phase (2026-12-05)
+
+Desktop GUI and Android source were redesigned around the Yuanqi Shenkong
+logo palette (deep blue, cyan, gold), with prominent connection status,
+one-click/one-tap Shell, Files, Desktop, devices, and forwards entry
+points, and a live two-minute upload/download traffic graph while
+connected. Traffic accounting uses relaxed atomic byte counters and
+bounded 120-sample histories; frames are counted after successful writes
+on desktop/core paths, preserving the bounded-channel/backpressure design.
+
+### Verification
+
+- `cargo build --release --workspace`: clean, zero warnings.
+- `cargo test --release --workspace`: 59 passed (45 lib + 14 GUI).
+- Windows cross-build (`x86_64-pc-windows-gnu`, CLI + GUI): clean;
+  GUI executable contains the embedded logo `.rsrc`; not run on Windows.
+- Xvfb end-to-end: local server + CLI client + GUI, real forwarded
+  traffic, live graph screenshot with non-zero curves/rates/totals;
+  GUI Shell command returned exit 0 and Files listed the test file.
+  Screenshots are kept locally under `shots-ui/` and are not published.
+- CLI regression: tunnel curl, client listing, shell, download/upload,
+  and clean refusal when shell is not enabled all passed.
+- Android source: 23 XML files well-formed; 115 resource references,
+  `R.*`, and view-binding fields resolve; exactly one `INTERNET`
+  permission; Kotlin core and full app/core compile against JVM/Android
+  API stubs; socket-free unit/codec checks pass. No APK was built and
+  no on-device/live-socket verification was performed, per standing
+  decision. Android Studio/device verification remains outstanding.
+
+### Packages (rebuilt 2026-12-05, include icons + LICENSE + USAGE.md)
+
+| Package | Size | SHA-256 |
+|---|---:|---|
+| `dist/yuanqi-shenkong-linux-x86_64.tar.gz` | 11,193,225 | `19c23450c49a59b6a5ae987ac5820140cd327e1c6482b7ef8677078ae84551ff` |
+| `dist/yuanqi-shenkong-windows-x86_64.zip` | 10,798,463 | `c1015f2457b4a22869c5439017bbc938b3efeb76092d1bf52b341cb71b4a81e0` |
+| `dist/yuanqi-shenkong_0.1.0_amd64.deb` | 8,228,874 | `d4e8c2891b8768c68735cda706eeda42f2e26a13527972da121eddbd17bbf912` |
+
+The Linux tarball includes PNG icons and a desktop entry; the Windows
+zip includes the multi-size `.ico`; the `.deb` includes the GUI, desktop
+entry, and hicolor icons when the GUI binary has been built.
+
+## Icon generation from base64 master (2026-12-05)
+
+The GitHub snapshot push accepts UTF-8 text only, and the UI phase
+had added 22 binary icon files. The master logo is now stored as
+base64 text (`assets/logo.png.b64`, 616x616 PNG) and every derived
+icon is generated at build/packaging time; the tracked tree is
+entirely UTF-8 and generated icon paths are gitignored:
+
+- Desktop GUI: `gui/build.rs` decodes the base64 into
+  `OUT_DIR/logo.png` (byte-identical to the master, sha256
+  `ad63e293...a2147`) for the window icon/branding, and on Windows
+  targets renders the multi-size `.ico` into `OUT_DIR` and embeds
+  it via `windres` (`.rsrc` present in the cross-built exe).
+- Packaging: `tools/generate_icons.py` (pure Python 3 stdlib)
+  generates the Linux PNG set / hicolor icons and the Windows
+  `.ico` (PNG entries 16-256) during `pack-*.sh`.
+- Android: the `generateLauncherIcons` Gradle task decodes the
+  base64 and renders launcher/round/adaptive-foreground/in-app
+  images into `src/main/res` before resource processing.
+
+### Verification (fresh-checkout simulation: all generated icons deleted first)
+
+- `cargo build --release --workspace`: clean, zero warnings.
+- `cargo test --release --workspace`: 59 passed (45 lib + 14 GUI).
+- Windows cross-build (`x86_64-pc-windows-gnu`, CLI + GUI): clean,
+  zero warnings; GUI exe contains the embedded icon resource.
+- Xvfb end-to-end: local server + GUI operator + GUI client with a
+  real forward; three 270,177-byte downloads through the tunnel,
+  live traffic graph with non-zero curves/rates/totals and logo
+  branding on the main screen
+  (`shots-ui/05-after-b64-main.png`, local only).
+- Android: generated set matches the shipped sizes/modes
+  (mipmap 48-192 square RGB + round RGBA, 256 in-app logo, 432
+  adaptive foreground); 23 XML files well-formed; all checked
+  `@type/name` and `R.*` references resolve; manifest still
+  declares exactly one `INTERNET` permission. The Gradle task
+  body was verified by compiling/running the identical Kotlin
+  generation code standalone; the Gradle/AGP wiring itself, an
+  APK build, and on-device behaviour remain unverified (no SDK
+  platform here; APK builds are out of scope by standing decision).
+- Generated desktop/Android icons are pixel-close to the UI-phase
+  originals (mean absolute channel difference ~1-2, resampling
+  only); sizes, modes, and composition are identical.
+
+### Packages (rebuilt 2026-12-05, generated icons + LICENSE + USAGE.md)
+
+| Package | Size | SHA-256 |
+|---|---:|---|
+| `dist/yuanqi-shenkong-linux-x86_64.tar.gz` | 11,204,766 | `98528ec6f1b13002dcdbfbc3ca567b691528495baa9643200102ee9a0ce73670` |
+| `dist/yuanqi-shenkong-windows-x86_64.zip` | 10,788,829 | `2700d4008453bc5b06321f3236d303147cf18107e33c6365ff2c6bfa54c75bb9` |
+| `dist/yuanqi-shenkong_0.1.0_amd64.deb` | 8,243,300 | `4f711b98247f2ab7a79d285d8015b127b700565d34f71f58e6ec2194438bad11` |
