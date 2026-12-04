@@ -3,17 +3,18 @@ name = "yuanqi-gui"
 version = "0.1.0"
 edition = "2021"
 description = "Desktop GUI for 元启深空 (Yuanqi Shenkong): connect as a tunnel client, list clients, run remote shell commands, browse files, and watch a remote desktop."
-license = "MIT OR Apache-2.0"
+license = "PolyForm-Noncommercial-1.0.0"
 
 [[bin]]
 name = "yuanqi-gui"
 path = "src/main.rs"
 
 [dependencies]
-yuanqi-shenkong = { path = ".." }
+# Library only: no clap / tracing-subscriber in the GUI binary.
+yuanqi-shenkong = { path = "..", default-features = false }
 eframe = "0.31"
 egui = "0.31"
-tokio = { version = "1", features = ["full"] }
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "macros"] }
 anyhow = "1"
 serde = { version = "1", features = ["derive"] }
 toml = "0.8"

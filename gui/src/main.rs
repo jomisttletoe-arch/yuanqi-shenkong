@@ -14,7 +14,23 @@ mod backend;
 mod config;
 
 fn main() -> eframe::Result<()> {
-    let cfg = config::GuiConfig::load();
+    // Desktop capture/input helper mode: the client code re-executes
+    // this binary as `desktop-helper` so an X11 failure cannot kill
+    // the tunnel client (audit H6). No window, no logging to stdout —
+    // stdio carries the helper protocol.
+    if std::env::args().nth(1).as_deref() == Some("desktop-helper") {
+        match yuanqi_shenkong::desktop::run_helper() {
+            Ok(()) => std::process::exit(0),
+            Err(e) => {
+                eprintln!("desktop helper failed: {}", e);
+                std::process::exit(1);
+            }
+        }
+    }
+    // Load (and, if broken, preserve) the settings file before the
+    // window opens; any warning is shown in the UI, not on stderr
+    // where a GUI user would never see it.
+    let loaded = config::GuiConfig::load();
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1120.0, 720.0])
@@ -24,6 +40,6 @@ fn main() -> eframe::Result<()> {
     eframe::run_native(
         "元启深空 Yuanqi Shenkong",
         options,
-        Box::new(move |cc| Ok(Box::new(app::GuiApp::new(cc, cfg)))),
+        Box::new(move |cc| Ok(Box::new(app::GuiApp::new(cc, loaded)))),
     )
 }

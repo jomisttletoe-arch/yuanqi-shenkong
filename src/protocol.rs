@@ -36,6 +36,41 @@ pub const MAX_FRAME_SIZE: usize = 16 * 1024 * 1024;
 /// How many bytes of stream data go into a single StreamData frame.
 pub const DATA_CHUNK_SIZE: usize = 32 * 1024;
 
+/// Per-type frame size caps (type byte + payload). A frame declaring
+/// more than its type's cap is rejected before its body is read, so a
+/// peer cannot force a huge allocation with a small message type.
+fn max_frame_size_for(ty: u8) -> usize {
+    match ty {
+        FRAME_AUTH_REQUEST | FRAME_CLIENT_HELLO | FRAME_OPERATOR_HELLO => 8 * 1024,
+        FRAME_STREAM_DATA | FRAME_FILE_DATA | FRAME_SHELL_OUTPUT => 256 * 1024,
+        FRAME_DESKTOP_FRAME => MAX_FRAME_SIZE,
+        FRAME_FILE_LIST_RESULT | FRAME_CLIENTS_LIST => 4 * 1024 * 1024,
+        FRAME_AUTH_RESPONSE
+        | FRAME_REGISTER_FORWARD
+        | FRAME_FORWARD_ACK
+        | FRAME_OPEN_STREAM
+        | FRAME_STREAM_CLOSE
+        | FRAME_STREAM_CLOSE_WRITE
+        | FRAME_PING
+        | FRAME_PONG
+        | FRAME_LIST_CLIENTS
+        | FRAME_SHELL_RUN
+        | FRAME_SHELL_EXIT
+        | FRAME_FILE_LIST
+        | FRAME_FILE_GET
+        | FRAME_FILE_GET_META
+        | FRAME_FILE_DATA_END
+        | FRAME_FILE_PUT
+        | FRAME_FILE_PUT_ACK
+        | FRAME_FILE_RESULT
+        | FRAME_DESKTOP_START
+        | FRAME_DESKTOP_START_ACK
+        | FRAME_DESKTOP_INPUT
+        | FRAME_DESKTOP_STOP => 64 * 1024,
+        _ => MAX_FRAME_SIZE, // Unknown: forward compatibility.
+    }
+}
+
 pub const FRAME_AUTH_REQUEST: u8 = 0x01;
 pub const FRAME_AUTH_RESPONSE: u8 = 0x02;
 pub const FRAME_REGISTER_FORWARD: u8 = 0x03;
@@ -49,6 +84,9 @@ pub const FRAME_CLIENT_HELLO: u8 = 0x0A;
 pub const FRAME_OPERATOR_HELLO: u8 = 0x0B;
 pub const FRAME_LIST_CLIENTS: u8 = 0x0C;
 pub const FRAME_CLIENTS_LIST: u8 = 0x0D;
+/// Half-close: sender will send no more StreamData for this stream,
+/// but may still receive. Old peers decode it as Unknown and ignore it.
+pub const FRAME_STREAM_CLOSE_WRITE: u8 = 0x0E;
 pub const FRAME_SHELL_RUN: u8 = 0x10;
 pub const FRAME_SHELL_OUTPUT: u8 = 0x11;
 pub const FRAME_SHELL_EXIT: u8 = 0x12;
@@ -86,7 +124,11 @@ pub struct FileEntry {
 }
 
 /// A single protocol frame.
-#[derive(Debug, Clone)]
+///
+/// `Debug` is implemented manually and redacted: it prints the frame
+/// type, ids and payload lengths only — never tokens, commands, file
+/// bytes or desktop pixels — so frames are safe to log.
+#[derive(Clone)]
 pub enum Frame {
     /// Client -> server. First frame on the control connection.
     AuthRequest { token: String },
@@ -112,6 +154,11 @@ pub enum Frame {
     StreamData { stream_id: u32, data: Vec<u8> },
     /// Either direction. `stream_id` is finished; stop sending data.
     StreamClose { stream_id: u32 },
+    /// Either direction. Half-close: the sender will send no more
+    /// StreamData for `stream_id` (its local socket hit EOF) but can
+    /// still receive data for it. The stream is fully closed once
+    /// both directions have half-closed, or on StreamClose.
+    StreamCloseWrite { stream_id: u32 },
     /// Either direction. Keepalive probe.
     Ping,
     /// Either direction. Answer to Ping.
@@ -303,6 +350,172 @@ pub enum Frame {
     Unknown { ty: u8, payload: Vec<u8> },
 }
 
+/// Redacted Debug: type name, ids and payload lengths only. Tokens,
+/// shell commands, file/desktop bytes and names never appear, so a
+/// frame can be logged safely with `{:?}`.
+impl std::fmt::Debug for Frame {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Frame::AuthRequest { token } => {
+                write!(f, "AuthRequest {{ token: <{} chars redacted> }}", token.chars().count())
+            }
+            Frame::AuthResponse { ok, message } => {
+                write!(f, "AuthResponse {{ ok: {}, message_len: {} }}", ok, message.len())
+            }
+            Frame::RegisterForward { remote_port, local_host, local_port } => write!(
+                f,
+                "RegisterForward {{ remote_port: {}, local_host_len: {}, local_port: {} }}",
+                remote_port,
+                local_host.len(),
+                local_port
+            ),
+            Frame::ForwardAck { remote_port, ok, message } => write!(
+                f,
+                "ForwardAck {{ remote_port: {}, ok: {}, message_len: {} }}",
+                remote_port,
+                ok,
+                message.len()
+            ),
+            Frame::OpenStream { stream_id, remote_port } => {
+                write!(f, "OpenStream {{ stream_id: {}, remote_port: {} }}", stream_id, remote_port)
+            }
+            Frame::StreamData { stream_id, data } => {
+                write!(f, "StreamData {{ stream_id: {}, data_len: {} }}", stream_id, data.len())
+            }
+            Frame::StreamClose { stream_id } => write!(f, "StreamClose {{ stream_id: {} }}", stream_id),
+            Frame::StreamCloseWrite { stream_id } => {
+                write!(f, "StreamCloseWrite {{ stream_id: {} }}", stream_id)
+            }
+            Frame::Ping => write!(f, "Ping"),
+            Frame::Pong => write!(f, "Pong"),
+            Frame::ClientHello { name } => {
+                write!(f, "ClientHello {{ name_len: {} }}", name.len())
+            }
+            Frame::OperatorHello => write!(f, "OperatorHello"),
+            Frame::ListClients => write!(f, "ListClients"),
+            Frame::ClientsList { clients } => {
+                write!(f, "ClientsList {{ clients: {} }}", clients.len())
+            }
+            Frame::ShellRun { session_id, client_id, shell, command, timeout_secs } => write!(
+                f,
+                "ShellRun {{ session_id: {}, client_id: {}, shell_len: {}, command_len: {}, timeout_secs: {} }}",
+                session_id,
+                client_id,
+                shell.len(),
+                command.len(),
+                timeout_secs
+            ),
+            Frame::ShellOutput { session_id, stream, data } => write!(
+                f,
+                "ShellOutput {{ session_id: {}, stream: {}, data_len: {} }}",
+                session_id,
+                stream,
+                data.len()
+            ),
+            Frame::ShellExit { session_id, code, message } => write!(
+                f,
+                "ShellExit {{ session_id: {}, code: {}, message_len: {} }}",
+                session_id,
+                code,
+                message.len()
+            ),
+            Frame::FileList { request_id, client_id, path } => write!(
+                f,
+                "FileList {{ request_id: {}, client_id: {}, path_len: {} }}",
+                request_id,
+                client_id,
+                path.len()
+            ),
+            Frame::FileListResult { request_id, ok, message, entries } => write!(
+                f,
+                "FileListResult {{ request_id: {}, ok: {}, message_len: {}, entries: {} }}",
+                request_id,
+                ok,
+                message.len(),
+                entries.len()
+            ),
+            Frame::FileGet { request_id, client_id, path } => write!(
+                f,
+                "FileGet {{ request_id: {}, client_id: {}, path_len: {} }}",
+                request_id,
+                client_id,
+                path.len()
+            ),
+            Frame::FileGetMeta { request_id, ok, message, size, .. } => write!(
+                f,
+                "FileGetMeta {{ request_id: {}, ok: {}, message_len: {}, size: {} }}",
+                request_id,
+                ok,
+                message.len(),
+                size
+            ),
+            Frame::FileData { request_id, data } => {
+                write!(f, "FileData {{ request_id: {}, data_len: {} }}", request_id, data.len())
+            }
+            Frame::FileDataEnd { request_id } => {
+                write!(f, "FileDataEnd {{ request_id: {} }}", request_id)
+            }
+            Frame::FilePut { request_id, client_id, path, size, .. } => write!(
+                f,
+                "FilePut {{ request_id: {}, client_id: {}, path_len: {}, size: {} }}",
+                request_id,
+                client_id,
+                path.len(),
+                size
+            ),
+            Frame::FilePutAck { request_id, ok, message } => write!(
+                f,
+                "FilePutAck {{ request_id: {}, ok: {}, message_len: {} }}",
+                request_id,
+                ok,
+                message.len()
+            ),
+            Frame::FileResult { request_id, ok, message } => write!(
+                f,
+                "FileResult {{ request_id: {}, ok: {}, message_len: {} }}",
+                request_id,
+                ok,
+                message.len()
+            ),
+            Frame::DesktopStart { session_id, client_id, fps, quality, format } => write!(
+                f,
+                "DesktopStart {{ session_id: {}, client_id: {}, fps: {}, quality: {}, format: {} }}",
+                session_id, client_id, fps, quality, format
+            ),
+            Frame::DesktopStartAck { session_id, ok, message, width, height } => write!(
+                f,
+                "DesktopStartAck {{ session_id: {}, ok: {}, message_len: {}, width: {}, height: {} }}",
+                session_id,
+                ok,
+                message.len(),
+                width,
+                height
+            ),
+            Frame::DesktopFrame { session_id, seq, width, height, format, data } => write!(
+                f,
+                "DesktopFrame {{ session_id: {}, seq: {}, width: {}, height: {}, format: {}, data_len: {} }}",
+                session_id,
+                seq,
+                width,
+                height,
+                format,
+                data.len()
+            ),
+            Frame::DesktopInput { session_id, kind, x, y, key, pressed } => write!(
+                f,
+                "DesktopInput {{ session_id: {}, kind: {}, x: {}, y: {}, key: {}, pressed: {} }}",
+                session_id, kind, x, y, key, pressed
+            ),
+            Frame::DesktopStop { session_id } => {
+                write!(f, "DesktopStop {{ session_id: {} }}", session_id)
+            }
+            Frame::Unknown { ty, payload } => {
+                write!(f, "Unknown {{ ty: {:#04x}, payload_len: {} }}", ty, payload.len())
+            }
+        }
+    }
+}
+
 fn put_u16(buf: &mut Vec<u8>, v: u16) {
     buf.extend_from_slice(&v.to_be_bytes());
 }
@@ -321,9 +534,16 @@ fn put_i32(buf: &mut Vec<u8>, v: i32) {
 
 /// Length-prefixed string (u16 length + UTF-8 bytes). Use for string
 /// fields that are not the last field of a frame.
-fn put_str(buf: &mut Vec<u8>, s: &str) {
-    put_u16(buf, s.len() as u16);
+fn put_str(buf: &mut Vec<u8>, s: &str) -> io::Result<()> {
+    let len = u16::try_from(s.len()).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "string field too long for u16 length prefix",
+        )
+    })?;
+    put_u16(buf, len);
     buf.extend_from_slice(s.as_bytes());
+    Ok(())
 }
 
 fn put_bytes(buf: &mut Vec<u8>, data: &[u8]) {
@@ -398,6 +618,27 @@ fn get_u8(src: &[u8], pos: &mut usize) -> io::Result<u8> {
     Ok(v)
 }
 
+/// Strict boolean: only 0 and 1 are valid wire values.
+fn get_bool(src: &[u8], pos: &mut usize) -> io::Result<bool> {
+    match get_u8(src, pos)? {
+        0 => Ok(false),
+        1 => Ok(true),
+        _ => Err(io::Error::new(io::ErrorKind::InvalidData, "invalid bool byte")),
+    }
+}
+
+/// Fixed-layout frames must consume the whole payload: trailing bytes
+/// are a protocol error, not something to silently ignore.
+fn ensure_end(src: &[u8], pos: usize) -> io::Result<()> {
+    if pos != src.len() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "trailing bytes in frame",
+        ));
+    }
+    Ok(())
+}
+
 fn get_string(src: &[u8], pos: &mut usize) -> io::Result<String> {
     let rest = &src[*pos..];
     let s = String::from_utf8(rest.to_vec())
@@ -407,8 +648,60 @@ fn get_string(src: &[u8], pos: &mut usize) -> io::Result<String> {
 }
 
 impl Frame {
+    /// True for control frames; false for bulk data frames
+    /// (StreamData, ShellOutput, FileData, DesktopFrame). The sink
+    /// writer drains control ahead of data so keepalives and stops
+    /// are not stuck behind bulk transfer.
+    pub fn is_control(&self) -> bool {
+        !matches!(
+            self,
+            Frame::StreamData { .. }
+                | Frame::ShellOutput { .. }
+                | Frame::FileData { .. }
+                | Frame::DesktopFrame { .. }
+        )
+    }
+
+    /// Wire type byte for this frame.
+    pub fn frame_type(&self) -> u8 {
+        match self {
+            Frame::AuthRequest { .. } => FRAME_AUTH_REQUEST,
+            Frame::AuthResponse { .. } => FRAME_AUTH_RESPONSE,
+            Frame::RegisterForward { .. } => FRAME_REGISTER_FORWARD,
+            Frame::ForwardAck { .. } => FRAME_FORWARD_ACK,
+            Frame::OpenStream { .. } => FRAME_OPEN_STREAM,
+            Frame::StreamData { .. } => FRAME_STREAM_DATA,
+            Frame::StreamClose { .. } => FRAME_STREAM_CLOSE,
+            Frame::StreamCloseWrite { .. } => FRAME_STREAM_CLOSE_WRITE,
+            Frame::Ping => FRAME_PING,
+            Frame::Pong => FRAME_PONG,
+            Frame::ClientHello { .. } => FRAME_CLIENT_HELLO,
+            Frame::OperatorHello => FRAME_OPERATOR_HELLO,
+            Frame::ListClients => FRAME_LIST_CLIENTS,
+            Frame::ClientsList { .. } => FRAME_CLIENTS_LIST,
+            Frame::ShellRun { .. } => FRAME_SHELL_RUN,
+            Frame::ShellOutput { .. } => FRAME_SHELL_OUTPUT,
+            Frame::ShellExit { .. } => FRAME_SHELL_EXIT,
+            Frame::FileList { .. } => FRAME_FILE_LIST,
+            Frame::FileListResult { .. } => FRAME_FILE_LIST_RESULT,
+            Frame::FileGet { .. } => FRAME_FILE_GET,
+            Frame::FileGetMeta { .. } => FRAME_FILE_GET_META,
+            Frame::FileData { .. } => FRAME_FILE_DATA,
+            Frame::FileDataEnd { .. } => FRAME_FILE_DATA_END,
+            Frame::FilePut { .. } => FRAME_FILE_PUT,
+            Frame::FilePutAck { .. } => FRAME_FILE_PUT_ACK,
+            Frame::FileResult { .. } => FRAME_FILE_RESULT,
+            Frame::DesktopStart { .. } => FRAME_DESKTOP_START,
+            Frame::DesktopStartAck { .. } => FRAME_DESKTOP_START_ACK,
+            Frame::DesktopFrame { .. } => FRAME_DESKTOP_FRAME,
+            Frame::DesktopInput { .. } => FRAME_DESKTOP_INPUT,
+            Frame::DesktopStop { .. } => FRAME_DESKTOP_STOP,
+            Frame::Unknown { ty, .. } => *ty,
+        }
+    }
+
     /// Serialize the frame (without the 4-byte length prefix).
-    fn encode_payload(&self) -> Vec<u8> {
+    fn encode_payload(&self) -> io::Result<Vec<u8>> {
         let mut buf = Vec::new();
         match self {
             Frame::AuthRequest { token } => {
@@ -457,21 +750,27 @@ impl Frame {
                 buf.push(FRAME_STREAM_CLOSE);
                 put_u32(&mut buf, *stream_id);
             }
+            Frame::StreamCloseWrite { stream_id } => {
+                buf.push(FRAME_STREAM_CLOSE_WRITE);
+                put_u32(&mut buf, *stream_id);
+            }
             Frame::Ping => buf.push(FRAME_PING),
             Frame::Pong => buf.push(FRAME_PONG),
             Frame::ClientHello { name } => {
                 buf.push(FRAME_CLIENT_HELLO);
-                put_str(&mut buf, name);
+                put_str(&mut buf, name)?;
             }
             Frame::OperatorHello => buf.push(FRAME_OPERATOR_HELLO),
             Frame::ListClients => buf.push(FRAME_LIST_CLIENTS),
             Frame::ClientsList { clients } => {
                 buf.push(FRAME_CLIENTS_LIST);
-                put_u32(&mut buf, clients.len() as u32);
+                put_u32(&mut buf, u32::try_from(clients.len()).map_err(|_| {
+                    io::Error::new(io::ErrorKind::InvalidInput, "too many clients")
+                })?);
                 for c in clients {
                     put_u32(&mut buf, c.id);
-                    put_str(&mut buf, &c.name);
-                    put_str(&mut buf, &c.peer);
+                    put_str(&mut buf, &c.name)?;
+                    put_str(&mut buf, &c.peer)?;
                 }
             }
             Frame::ShellRun {
@@ -484,8 +783,8 @@ impl Frame {
                 buf.push(FRAME_SHELL_RUN);
                 put_u32(&mut buf, *session_id);
                 put_u32(&mut buf, *client_id);
-                put_str(&mut buf, shell);
-                put_str(&mut buf, command);
+                put_str(&mut buf, shell)?;
+                put_str(&mut buf, command)?;
                 put_u32(&mut buf, *timeout_secs);
             }
             Frame::ShellOutput {
@@ -516,7 +815,7 @@ impl Frame {
                 buf.push(FRAME_FILE_LIST);
                 put_u32(&mut buf, *request_id);
                 put_u32(&mut buf, *client_id);
-                put_str(&mut buf, path);
+                put_str(&mut buf, path)?;
             }
             Frame::FileListResult {
                 request_id,
@@ -527,10 +826,12 @@ impl Frame {
                 buf.push(FRAME_FILE_LIST_RESULT);
                 put_u32(&mut buf, *request_id);
                 buf.push(if *ok { 1 } else { 0 });
-                put_str(&mut buf, message);
-                put_u32(&mut buf, entries.len() as u32);
+                put_str(&mut buf, message)?;
+                put_u32(&mut buf, u32::try_from(entries.len()).map_err(|_| {
+                    io::Error::new(io::ErrorKind::InvalidInput, "too many entries")
+                })?);
                 for e in entries {
-                    put_str(&mut buf, &e.name);
+                    put_str(&mut buf, &e.name)?;
                     buf.push(if e.is_dir { 1 } else { 0 });
                     put_u64(&mut buf, e.size);
                     put_u64(&mut buf, e.modified);
@@ -544,7 +845,7 @@ impl Frame {
                 buf.push(FRAME_FILE_GET);
                 put_u32(&mut buf, *request_id);
                 put_u32(&mut buf, *client_id);
-                put_str(&mut buf, path);
+                put_str(&mut buf, path)?;
             }
             Frame::FileGetMeta {
                 request_id,
@@ -556,7 +857,7 @@ impl Frame {
                 buf.push(FRAME_FILE_GET_META);
                 put_u32(&mut buf, *request_id);
                 buf.push(if *ok { 1 } else { 0 });
-                put_str(&mut buf, message);
+                put_str(&mut buf, message)?;
                 put_u64(&mut buf, *size);
                 put_bytes(&mut buf, sha256);
             }
@@ -579,7 +880,7 @@ impl Frame {
                 buf.push(FRAME_FILE_PUT);
                 put_u32(&mut buf, *request_id);
                 put_u32(&mut buf, *client_id);
-                put_str(&mut buf, path);
+                put_str(&mut buf, path)?;
                 put_u64(&mut buf, *size);
                 put_bytes(&mut buf, sha256);
             }
@@ -627,7 +928,7 @@ impl Frame {
                 buf.push(FRAME_DESKTOP_START_ACK);
                 put_u32(&mut buf, *session_id);
                 buf.push(if *ok { 1 } else { 0 });
-                put_str(&mut buf, message);
+                put_str(&mut buf, message)?;
                 put_u32(&mut buf, *width);
                 put_u32(&mut buf, *height);
             }
@@ -672,10 +973,13 @@ impl Frame {
                 put_bytes(&mut buf, payload);
             }
         }
-        buf
+        Ok(buf)
     }
 
     /// Parse a frame from its payload (type byte + fields).
+    ///
+    /// Strict: fixed-layout frames reject trailing bytes and boolean
+    /// fields must be exactly 0 or 1.
     fn decode_payload(payload: &[u8]) -> io::Result<Frame> {
         if payload.is_empty() {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "empty frame"));
@@ -683,62 +987,89 @@ impl Frame {
         let mut pos = 0usize;
         let ty = payload[0];
         pos += 1;
-        match ty {
-            FRAME_AUTH_REQUEST => Ok(Frame::AuthRequest {
+        let frame = match ty {
+            FRAME_AUTH_REQUEST => Frame::AuthRequest {
                 token: get_string(payload, &mut pos)?,
-            }),
+            },
             FRAME_AUTH_RESPONSE => {
-                let ok = get_u8(payload, &mut pos)? != 0;
+                let ok = get_bool(payload, &mut pos)?;
                 let message = get_string(payload, &mut pos)?;
-                Ok(Frame::AuthResponse { ok, message })
+                Frame::AuthResponse { ok, message }
             }
             FRAME_REGISTER_FORWARD => {
                 let remote_port = get_u16(payload, &mut pos)?;
                 let local_port = get_u16(payload, &mut pos)?;
                 let local_host = get_string(payload, &mut pos)?;
-                Ok(Frame::RegisterForward {
+                Frame::RegisterForward {
                     remote_port,
                     local_host,
                     local_port,
-                })
+                }
             }
             FRAME_FORWARD_ACK => {
                 let remote_port = get_u16(payload, &mut pos)?;
-                let ok = get_u8(payload, &mut pos)? != 0;
+                let ok = get_bool(payload, &mut pos)?;
                 let message = get_string(payload, &mut pos)?;
-                Ok(Frame::ForwardAck {
+                Frame::ForwardAck {
                     remote_port,
                     ok,
                     message,
-                })
+                }
             }
             FRAME_OPEN_STREAM => {
                 let stream_id = get_u32(payload, &mut pos)?;
                 let remote_port = get_u16(payload, &mut pos)?;
-                Ok(Frame::OpenStream {
+                ensure_end(payload, pos)?;
+                Frame::OpenStream {
                     stream_id,
                     remote_port,
-                })
+                }
             }
             FRAME_STREAM_DATA => {
                 let stream_id = get_u32(payload, &mut pos)?;
                 let data = payload[pos..].to_vec();
-                Ok(Frame::StreamData { stream_id, data })
+                Frame::StreamData { stream_id, data }
             }
             FRAME_STREAM_CLOSE => {
                 let stream_id = get_u32(payload, &mut pos)?;
-                Ok(Frame::StreamClose { stream_id })
+                ensure_end(payload, pos)?;
+                Frame::StreamClose { stream_id }
             }
-            FRAME_PING => Ok(Frame::Ping),
-            FRAME_PONG => Ok(Frame::Pong),
-            FRAME_CLIENT_HELLO => Ok(Frame::ClientHello {
-                name: get_str(payload, &mut pos)?,
-            }),
-            FRAME_OPERATOR_HELLO => Ok(Frame::OperatorHello),
-            FRAME_LIST_CLIENTS => Ok(Frame::ListClients),
+            FRAME_STREAM_CLOSE_WRITE => {
+                let stream_id = get_u32(payload, &mut pos)?;
+                ensure_end(payload, pos)?;
+                Frame::StreamCloseWrite { stream_id }
+            }
+            FRAME_PING => {
+                ensure_end(payload, pos)?;
+                Frame::Ping
+            }
+            FRAME_PONG => {
+                ensure_end(payload, pos)?;
+                Frame::Pong
+            }
+            FRAME_CLIENT_HELLO => {
+                let name = get_str(payload, &mut pos)?;
+                ensure_end(payload, pos)?;
+                Frame::ClientHello { name }
+            }
+            FRAME_OPERATOR_HELLO => {
+                ensure_end(payload, pos)?;
+                Frame::OperatorHello
+            }
+            FRAME_LIST_CLIENTS => {
+                ensure_end(payload, pos)?;
+                Frame::ListClients
+            }
             FRAME_CLIENTS_LIST => {
                 let count = get_u32(payload, &mut pos)? as usize;
-                let mut clients = Vec::with_capacity(count.min(1024));
+                if count > 1024 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "clients list too large",
+                    ));
+                }
+                let mut clients = Vec::with_capacity(count);
                 for _ in 0..count {
                     clients.push(ClientInfo {
                         id: get_u32(payload, &mut pos)?,
@@ -746,7 +1077,8 @@ impl Frame {
                         peer: get_str(payload, &mut pos)?,
                     });
                 }
-                Ok(Frame::ClientsList { clients })
+                ensure_end(payload, pos)?;
+                Frame::ClientsList { clients }
             }
             FRAME_SHELL_RUN => {
                 let session_id = get_u32(payload, &mut pos)?;
@@ -754,97 +1086,109 @@ impl Frame {
                 let shell = get_str(payload, &mut pos)?;
                 let command = get_str(payload, &mut pos)?;
                 let timeout_secs = get_u32(payload, &mut pos)?;
-                Ok(Frame::ShellRun {
+                ensure_end(payload, pos)?;
+                Frame::ShellRun {
                     session_id,
                     client_id,
                     shell,
                     command,
                     timeout_secs,
-                })
+                }
             }
             FRAME_SHELL_OUTPUT => {
                 let session_id = get_u32(payload, &mut pos)?;
                 let stream = get_u8(payload, &mut pos)?;
                 let data = payload[pos..].to_vec();
-                Ok(Frame::ShellOutput {
+                Frame::ShellOutput {
                     session_id,
                     stream,
                     data,
-                })
+                }
             }
             FRAME_SHELL_EXIT => {
                 let session_id = get_u32(payload, &mut pos)?;
                 let code = get_i32(payload, &mut pos)?;
                 let message = get_string(payload, &mut pos)?;
-                Ok(Frame::ShellExit {
+                Frame::ShellExit {
                     session_id,
                     code,
                     message,
-                })
+                }
             }
             FRAME_FILE_LIST => {
                 let request_id = get_u32(payload, &mut pos)?;
                 let client_id = get_u32(payload, &mut pos)?;
                 let path = get_str(payload, &mut pos)?;
-                Ok(Frame::FileList {
+                ensure_end(payload, pos)?;
+                Frame::FileList {
                     request_id,
                     client_id,
                     path,
-                })
+                }
             }
             FRAME_FILE_LIST_RESULT => {
                 let request_id = get_u32(payload, &mut pos)?;
-                let ok = get_u8(payload, &mut pos)? != 0;
+                let ok = get_bool(payload, &mut pos)?;
                 let message = get_str(payload, &mut pos)?;
                 let count = get_u32(payload, &mut pos)? as usize;
-                let mut entries = Vec::with_capacity(count.min(100_000));
+                if count > 100_000 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "file list too large",
+                    ));
+                }
+                let mut entries = Vec::with_capacity(count.min(4096));
                 for _ in 0..count {
                     entries.push(FileEntry {
                         name: get_str(payload, &mut pos)?,
-                        is_dir: get_u8(payload, &mut pos)? != 0,
+                        is_dir: get_bool(payload, &mut pos)?,
                         size: get_u64(payload, &mut pos)?,
                         modified: get_u64(payload, &mut pos)?,
                     });
                 }
-                Ok(Frame::FileListResult {
+                ensure_end(payload, pos)?;
+                Frame::FileListResult {
                     request_id,
                     ok,
                     message,
                     entries,
-                })
+                }
             }
             FRAME_FILE_GET => {
                 let request_id = get_u32(payload, &mut pos)?;
                 let client_id = get_u32(payload, &mut pos)?;
                 let path = get_str(payload, &mut pos)?;
-                Ok(Frame::FileGet {
+                ensure_end(payload, pos)?;
+                Frame::FileGet {
                     request_id,
                     client_id,
                     path,
-                })
+                }
             }
             FRAME_FILE_GET_META => {
                 let request_id = get_u32(payload, &mut pos)?;
-                let ok = get_u8(payload, &mut pos)? != 0;
+                let ok = get_bool(payload, &mut pos)?;
                 let message = get_str(payload, &mut pos)?;
                 let size = get_u64(payload, &mut pos)?;
                 let sha256 = get_hash(payload, &mut pos)?;
-                Ok(Frame::FileGetMeta {
+                ensure_end(payload, pos)?;
+                Frame::FileGetMeta {
                     request_id,
                     ok,
                     message,
                     size,
                     sha256,
-                })
+                }
             }
             FRAME_FILE_DATA => {
                 let request_id = get_u32(payload, &mut pos)?;
                 let data = payload[pos..].to_vec();
-                Ok(Frame::FileData { request_id, data })
+                Frame::FileData { request_id, data }
             }
             FRAME_FILE_DATA_END => {
                 let request_id = get_u32(payload, &mut pos)?;
-                Ok(Frame::FileDataEnd { request_id })
+                ensure_end(payload, pos)?;
+                Frame::FileDataEnd { request_id }
             }
             FRAME_FILE_PUT => {
                 let request_id = get_u32(payload, &mut pos)?;
@@ -852,33 +1196,34 @@ impl Frame {
                 let path = get_str(payload, &mut pos)?;
                 let size = get_u64(payload, &mut pos)?;
                 let sha256 = get_hash(payload, &mut pos)?;
-                Ok(Frame::FilePut {
+                ensure_end(payload, pos)?;
+                Frame::FilePut {
                     request_id,
                     client_id,
                     path,
                     size,
                     sha256,
-                })
+                }
             }
             FRAME_FILE_PUT_ACK => {
                 let request_id = get_u32(payload, &mut pos)?;
-                let ok = get_u8(payload, &mut pos)? != 0;
+                let ok = get_bool(payload, &mut pos)?;
                 let message = get_string(payload, &mut pos)?;
-                Ok(Frame::FilePutAck {
+                Frame::FilePutAck {
                     request_id,
                     ok,
                     message,
-                })
+                }
             }
             FRAME_FILE_RESULT => {
                 let request_id = get_u32(payload, &mut pos)?;
-                let ok = get_u8(payload, &mut pos)? != 0;
+                let ok = get_bool(payload, &mut pos)?;
                 let message = get_string(payload, &mut pos)?;
-                Ok(Frame::FileResult {
+                Frame::FileResult {
                     request_id,
                     ok,
                     message,
-                })
+                }
             }
             FRAME_DESKTOP_START => {
                 let session_id = get_u32(payload, &mut pos)?;
@@ -886,27 +1231,29 @@ impl Frame {
                 let fps = get_u8(payload, &mut pos)?;
                 let quality = get_u8(payload, &mut pos)?;
                 let format = get_u8(payload, &mut pos)?;
-                Ok(Frame::DesktopStart {
+                ensure_end(payload, pos)?;
+                Frame::DesktopStart {
                     session_id,
                     client_id,
                     fps,
                     quality,
                     format,
-                })
+                }
             }
             FRAME_DESKTOP_START_ACK => {
                 let session_id = get_u32(payload, &mut pos)?;
-                let ok = get_u8(payload, &mut pos)? != 0;
+                let ok = get_bool(payload, &mut pos)?;
                 let message = get_str(payload, &mut pos)?;
                 let width = get_u32(payload, &mut pos)?;
                 let height = get_u32(payload, &mut pos)?;
-                Ok(Frame::DesktopStartAck {
+                ensure_end(payload, pos)?;
+                Frame::DesktopStartAck {
                     session_id,
                     ok,
                     message,
                     width,
                     height,
-                })
+                }
             }
             FRAME_DESKTOP_FRAME => {
                 let session_id = get_u32(payload, &mut pos)?;
@@ -915,14 +1262,14 @@ impl Frame {
                 let height = get_u16(payload, &mut pos)?;
                 let format = get_u8(payload, &mut pos)?;
                 let data = payload[pos..].to_vec();
-                Ok(Frame::DesktopFrame {
+                Frame::DesktopFrame {
                     session_id,
                     seq,
                     width,
                     height,
                     format,
                     data,
-                })
+                }
             }
             FRAME_DESKTOP_INPUT => {
                 let session_id = get_u32(payload, &mut pos)?;
@@ -931,37 +1278,50 @@ impl Frame {
                 let y = get_u16(payload, &mut pos)?;
                 let key = get_u32(payload, &mut pos)?;
                 let pressed = get_u8(payload, &mut pos)?;
-                Ok(Frame::DesktopInput {
+                if pressed > 1 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "invalid pressed byte",
+                    ));
+                }
+                ensure_end(payload, pos)?;
+                Frame::DesktopInput {
                     session_id,
                     kind,
                     x,
                     y,
                     key,
                     pressed,
-                })
+                }
             }
             FRAME_DESKTOP_STOP => {
                 let session_id = get_u32(payload, &mut pos)?;
-                Ok(Frame::DesktopStop { session_id })
+                ensure_end(payload, pos)?;
+                Frame::DesktopStop { session_id }
             }
-            other => Ok(Frame::Unknown {
+            other => Frame::Unknown {
                 ty: other,
                 payload: payload[pos..].to_vec(),
-            }),
-        }
+            },
+        };
+        Ok(frame)
     }
 }
 
 /// Write one frame to `writer`.
+///
+/// Fails (without writing a partial frame) when a string field
+/// exceeds the u16 length prefix or the encoded frame exceeds its
+/// per-type size cap.
 pub async fn write_frame<W>(writer: &mut W, frame: &Frame) -> io::Result<()>
 where
     W: AsyncWrite + Unpin,
 {
-    let payload = frame.encode_payload();
-    if payload.len() > MAX_FRAME_SIZE {
+    let payload = frame.encode_payload()?;
+    if payload.len() > max_frame_size_for(frame.frame_type()) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            "frame too large",
+            "frame too large for its type",
         ));
     }
     let len = payload.len() as u32;
@@ -974,26 +1334,59 @@ where
 /// Read one frame from `reader`.
 ///
 /// Returns `Ok(None)` on a clean EOF before any byte of a frame.
-/// Any other failure (short read, oversize frame, bad payload) is an error.
+/// A partial length prefix followed by EOF is an error, not a clean
+/// close. The payload buffer grows incrementally as bytes arrive —
+/// the declared length is never allocated up front — and the
+/// per-type cap is enforced as soon as the type byte is known.
 pub async fn read_frame<R>(reader: &mut R) -> io::Result<Option<Frame>>
 where
     R: AsyncRead + Unpin,
 {
+    read_frame_limited(reader, MAX_FRAME_SIZE).await
+}
+
+/// Like [`read_frame`], but the whole frame (type byte + payload)
+/// must fit within `max_total` bytes. Used before authentication,
+/// where legitimate frames are tiny.
+pub async fn read_frame_limited<R>(reader: &mut R, max_total: usize) -> io::Result<Option<Frame>>
+where
+    R: AsyncRead + Unpin,
+{
+    // Length prefix: distinguish clean EOF (0 bytes) from a partial
+    // prefix (1-3 bytes then EOF), which is a truncated frame.
     let mut len_buf = [0u8; 4];
-    match reader.read_exact(&mut len_buf).await {
-        Ok(_) => {}
-        Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(None),
-        Err(e) => return Err(e),
+    let first = reader.read(&mut len_buf[..1]).await?;
+    if first == 0 {
+        return Ok(None);
     }
+    reader.read_exact(&mut len_buf[1..]).await?;
     let len = u32::from_be_bytes(len_buf) as usize;
-    if len == 0 || len > MAX_FRAME_SIZE {
+    if len == 0 || len > MAX_FRAME_SIZE || len > max_total {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             format!("invalid frame length {}", len),
         ));
     }
-    let mut payload = vec![0u8; len];
-    reader.read_exact(&mut payload).await?;
+    // Type byte first: enforce the per-type cap before reading the body.
+    let mut payload = Vec::new();
+    let mut ty = [0u8; 1];
+    reader.read_exact(&mut ty).await?;
+    if len > max_frame_size_for(ty[0]) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("frame length {} exceeds cap for type {:#04x}", len, ty[0]),
+        ));
+    }
+    payload.push(ty[0]);
+    // Grow incrementally in bounded chunks as bytes actually arrive.
+    let mut remaining = len - 1;
+    let mut chunk = [0u8; 8192];
+    while remaining > 0 {
+        let want = remaining.min(chunk.len());
+        reader.read_exact(&mut chunk[..want]).await?;
+        payload.extend_from_slice(&chunk[..want]);
+        remaining -= want;
+    }
     Ok(Some(Frame::decode_payload(&payload)?))
 }
 
@@ -1004,7 +1397,7 @@ mod tests {
     /// Encode a frame to wire bytes (length prefix + payload) and
     /// decode it back; the two must match field for field.
     fn round_trip(frame: &Frame) -> Frame {
-        let payload = frame.encode_payload();
+        let payload = frame.encode_payload().expect("encode");
         let mut wire = Vec::new();
         wire.extend_from_slice(&(payload.len() as u32).to_be_bytes());
         wire.extend_from_slice(&payload);
@@ -1130,6 +1523,136 @@ mod tests {
                 assert_eq!(ty, 0x35);
                 assert_eq!(payload, vec![1, 2, 3]);
             }
+            other => panic!("wrong frame: {:?}", other),
+        }
+    }
+
+    #[test]
+    fn stream_close_write_round_trip() {
+        match round_trip(&Frame::StreamCloseWrite { stream_id: 9 }) {
+            Frame::StreamCloseWrite { stream_id } => assert_eq!(stream_id, 9),
+            other => panic!("wrong frame: {:?}", other),
+        }
+        assert!(Frame::StreamCloseWrite { stream_id: 9 }.is_control());
+        assert!(!Frame::StreamData { stream_id: 9, data: vec![] }.is_control());
+        assert!(!Frame::DesktopFrame {
+            session_id: 1, seq: 0, width: 1, height: 1, format: 1, data: vec![]
+        }.is_control());
+        assert!(Frame::Ping.is_control());
+    }
+
+    #[test]
+    fn strict_decode_rejects_trailing_and_bad_bool() {
+        // Ping with a trailing byte.
+        assert!(Frame::decode_payload(&[FRAME_PING, 0]).is_err());
+        // OperatorHello with trailing bytes.
+        assert!(Frame::decode_payload(&[FRAME_OPERATOR_HELLO, 1, 2]).is_err());
+        // OpenStream with trailing byte.
+        let mut p = vec![FRAME_OPEN_STREAM];
+        p.extend_from_slice(&7u32.to_be_bytes());
+        p.extend_from_slice(&8080u16.to_be_bytes());
+        assert!(Frame::decode_payload(&p).is_ok());
+        p.push(0);
+        assert!(Frame::decode_payload(&p).is_err());
+        // AuthResponse bool must be 0 or 1.
+        assert!(Frame::decode_payload(&[FRAME_AUTH_RESPONSE, 2]).is_err());
+        assert!(Frame::decode_payload(&[FRAME_AUTH_RESPONSE, 1]).is_ok());
+        // DesktopInput pressed must be 0 or 1.
+        let mut p = vec![FRAME_DESKTOP_INPUT];
+        p.extend_from_slice(&1u32.to_be_bytes());
+        p.push(2);
+        p.extend_from_slice(&0u16.to_be_bytes());
+        p.extend_from_slice(&0u16.to_be_bytes());
+        p.extend_from_slice(&0x61u32.to_be_bytes());
+        p.push(7);
+        assert!(Frame::decode_payload(&p).is_err());
+        // ClientHello trailing bytes after the string.
+        let mut p = vec![FRAME_CLIENT_HELLO];
+        p.extend_from_slice(&3u16.to_be_bytes());
+        p.extend_from_slice(b"abcX");
+        assert!(Frame::decode_payload(&p).is_err());
+    }
+
+    #[test]
+    fn oversize_string_encode_fails_instead_of_truncating() {
+        let f = Frame::ShellRun {
+            session_id: 1,
+            client_id: 1,
+            shell: "sh".to_string(),
+            command: "x".repeat(65_536),
+            timeout_secs: 60,
+        };
+        assert!(f.encode_payload().is_err());
+        let f = Frame::ClientHello { name: "n".repeat(65_536) };
+        assert!(f.encode_payload().is_err());
+        // Exactly at the limit still encodes.
+        let f = Frame::ClientHello { name: "n".repeat(65_535) };
+        assert!(f.encode_payload().is_ok());
+    }
+
+    #[test]
+    fn debug_is_redacted() {
+        let f = Frame::AuthRequest { token: "YOUR-SECRET-TOKEN-VALUE".to_string() };
+        let d = format!("{:?}", f);
+        assert!(!d.contains("YOUR-SECRET"), "debug leaked token: {}", d);
+        let f = Frame::ShellRun {
+            session_id: 1,
+            client_id: 2,
+            shell: "sh".to_string(),
+            command: "echo hunter2".to_string(),
+            timeout_secs: 5,
+        };
+        let d = format!("{:?}", f);
+        assert!(!d.contains("hunter2"), "debug leaked command: {}", d);
+        let f = Frame::StreamData { stream_id: 3, data: b"secret-bytes".to_vec() };
+        let d = format!("{:?}", f);
+        assert!(!d.contains("secret"), "debug leaked data: {}", d);
+        assert!(d.contains("data_len: 12"));
+    }
+
+    #[tokio::test]
+    async fn read_frame_partial_header_is_error_not_clean_eof() {
+        let mut cur = std::io::Cursor::new(vec![0u8, 0]);
+        assert!(read_frame(&mut cur).await.is_err());
+        let mut cur = std::io::Cursor::new(Vec::<u8>::new());
+        assert!(matches!(read_frame(&mut cur).await, Ok(None)));
+    }
+
+    #[tokio::test]
+    async fn read_frame_enforces_per_type_and_total_caps() {
+        // Ping declaring 100 bytes: over the 64 KiB cap? No — but over
+        // a small max_total for pre-auth reads.
+        let mut wire = Vec::new();
+        wire.extend_from_slice(&100u32.to_be_bytes());
+        wire.push(FRAME_PING);
+        wire.extend_from_slice(&[0u8; 99]);
+        let mut cur = std::io::Cursor::new(wire);
+        // 100-byte Ping fits the limit but has trailing bytes.
+        assert!(read_frame_limited(&mut cur, 8 * 1024).await.is_err());
+        // A type with a small cap and a large declared length is
+        // rejected as soon as the type byte is read.
+        let mut wire = Vec::new();
+        wire.extend_from_slice(&(1024 * 1024u32).to_be_bytes());
+        wire.push(FRAME_AUTH_REQUEST);
+        let mut cur = std::io::Cursor::new(wire);
+        assert!(read_frame(&mut cur).await.is_err());
+        // Pre-auth limit: AuthRequest over 8 KiB rejected by limit
+        // even though the type cap is also 8 KiB.
+        let mut wire = Vec::new();
+        wire.extend_from_slice(&9000u32.to_be_bytes());
+        wire.push(FRAME_AUTH_REQUEST);
+        wire.extend_from_slice(&vec![b'x'; 8999]);
+        let mut cur = std::io::Cursor::new(wire);
+        assert!(read_frame_limited(&mut cur, 8 * 1024).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn write_read_round_trip_async() {
+        let mut buf: Vec<u8> = Vec::new();
+        write_frame(&mut buf, &Frame::StreamCloseWrite { stream_id: 42 }).await.unwrap();
+        let mut cur = std::io::Cursor::new(buf);
+        match read_frame(&mut cur).await.unwrap() {
+            Some(Frame::StreamCloseWrite { stream_id }) => assert_eq!(stream_id, 42),
             other => panic!("wrong frame: {:?}", other),
         }
     }

@@ -1,28 +1,41 @@
 //! Backend thread: owns the Tokio runtime and all network state.
 //!
 //! egui runs its own event loop on the main thread, so all async
-//! work lives on a background thread with a Tokio runtime. The UI
-//! sends [`BackendCmd`]s (fire-and-forget, via a Tokio unbounded
-//! channel — `send` is synchronous) and polls [`BackendEvent`]s from
-//! a std channel each frame. The operator session and the tunnel
-//! client both run here; nothing network-related touches the UI
-//! thread.
+//! work lives on a background thread with a Tokio runtime. Every
+//! channel here is bounded (C1): commands from the UI (256), events
+//! to the UI (512), the client status channel (256), and the
+//! operator session channel (bounded by the session layer).
+//! Desktop frames are coalesced latest-only end to end — a newer
+//! frame replaces any not-yet-decoded one, decoding happens on a
+//! blocking thread (never the UI thread), and a decoded frame that
+//! cannot be queued yet is held as the single latest pending frame
+//! rather than accumulating. Droppable events (progress, client
+//! list, shell output) are dropped when the UI falls behind instead
+//! of growing memory; state-changing events wait briefly for room.
+//!
+//! The operator connect runs as its own task so a hanging DNS/TCP/
+//! auth attempt never blocks the command loop and can be cancelled
+//! (M10). A dead operator session is cleared as soon as its event
+//! stream ends, so reconnecting after a server restart works
+//! without restarting the GUI (H9). A finished client task is
+//! reaped and reported instead of silently swallowing restarts
+//! (M11).
 
 use std::path::PathBuf;
-use std::sync::mpsc as std_mpsc;
-use tokio::sync::mpsc as tokio_mpsc;
-use yuanqi_shenkong::client::{run_client_with_status, ClientEvent};
-use yuanqi_shenkong::config::Forward;
+use std::time::Duration;
+use tokio::sync::mpsc;
+use yuanqi_shenkong::client::{run_client_with_status, ClientEvent, ClientOptions};
+use yuanqi_shenkong::config::{validate_token, Forward};
 use yuanqi_shenkong::desktop::{DesktopConfig, DesktopFormat};
 use yuanqi_shenkong::session::{connect as session_connect, OperatorSession, SessionEvent};
 
 /// Commands from the UI to the backend thread.
-#[derive(Debug)]
 pub enum BackendCmd {
     ConnectOperator {
         server: String,
         token: String,
     },
+    /// Disconnect, or cancel an in-flight connect attempt.
     DisconnectOperator,
     RefreshClients,
     RunShell {
@@ -30,6 +43,9 @@ pub enum BackendCmd {
         shell: String,
         command: String,
         timeout_secs: u32,
+    },
+    CancelShell {
+        session_id: u32,
     },
     ListDir {
         client_id: u32,
@@ -40,10 +56,16 @@ pub enum BackendCmd {
         remote: String,
         local: PathBuf,
     },
+    CancelDownload {
+        request_id: u32,
+    },
     Upload {
         client_id: u32,
         local: PathBuf,
         remote: String,
+    },
+    CancelUpload {
+        request_id: u32,
     },
     StartDesktop {
         client_id: u32,
@@ -69,31 +91,205 @@ pub enum BackendCmd {
         name: String,
         file_root: PathBuf,
         desktop: Option<DesktopConfig>,
+        enable_shell: bool,
+        enable_files: bool,
     },
     StopClient,
     Shutdown,
 }
 
+/// Manual Debug: tokens and shell command text must never be
+/// printable (L6 — commands routinely contain secrets too).
+impl std::fmt::Debug for BackendCmd {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            BackendCmd::ConnectOperator { server, .. } => f
+                .debug_struct("ConnectOperator")
+                .field("server", server)
+                .field("token", &"<redacted>")
+                .finish(),
+            BackendCmd::DisconnectOperator => write!(f, "DisconnectOperator"),
+            BackendCmd::RefreshClients => write!(f, "RefreshClients"),
+            BackendCmd::RunShell {
+                client_id,
+                shell,
+                command,
+                timeout_secs,
+            } => f
+                .debug_struct("RunShell")
+                .field("client_id", client_id)
+                .field("shell", shell)
+                .field("command_len", &command.len())
+                .field("timeout_secs", timeout_secs)
+                .finish(),
+            BackendCmd::CancelShell { session_id } => f
+                .debug_struct("CancelShell")
+                .field("session_id", session_id)
+                .finish(),
+            BackendCmd::ListDir { client_id, path } => f
+                .debug_struct("ListDir")
+                .field("client_id", client_id)
+                .field("path", path)
+                .finish(),
+            BackendCmd::Download {
+                client_id, remote, ..
+            } => f
+                .debug_struct("Download")
+                .field("client_id", client_id)
+                .field("remote", remote)
+                .finish(),
+            BackendCmd::CancelDownload { request_id } => f
+                .debug_struct("CancelDownload")
+                .field("request_id", request_id)
+                .finish(),
+            BackendCmd::Upload {
+                client_id, remote, ..
+            } => f
+                .debug_struct("Upload")
+                .field("client_id", client_id)
+                .field("remote", remote)
+                .finish(),
+            BackendCmd::CancelUpload { request_id } => f
+                .debug_struct("CancelUpload")
+                .field("request_id", request_id)
+                .finish(),
+            BackendCmd::StartDesktop { client_id, .. } => f
+                .debug_struct("StartDesktop")
+                .field("client_id", client_id)
+                .finish(),
+            BackendCmd::StopDesktop { session_id } => f
+                .debug_struct("StopDesktop")
+                .field("session_id", session_id)
+                .finish(),
+            BackendCmd::DesktopInput { session_id, .. } => f
+                .debug_struct("DesktopInput")
+                .field("session_id", session_id)
+                .finish(),
+            BackendCmd::StartClient { server, name, .. } => f
+                .debug_struct("StartClient")
+                .field("server", server)
+                .field("name", name)
+                .field("token", &"<redacted>")
+                .finish(),
+            BackendCmd::StopClient => write!(f, "StopClient"),
+            BackendCmd::Shutdown => write!(f, "Shutdown"),
+        }
+    }
+}
+
 /// Events from the backend thread to the UI.
-#[derive(Debug)]
 pub enum BackendEvent {
     Session(SessionEvent),
     Client(ClientEvent),
-    /// The operator connect attempt failed before a session existed.
+    /// The operator connect attempt failed (or was cancelled /
+    /// refused) before a session existed. Never silent (H9).
     OperatorConnectFailed(String),
+    /// The tunnel client task ended with an error (bad file root,
+    /// setup failure, panic) instead of running (M11).
+    ClientFailed(String),
+    /// The tunnel client task was stopped and has fully ended.
+    ClientStopped,
+    /// A client command was refused without changing client state
+    /// (e.g. Start while already running).
+    ClientNotice(String),
+    /// One decoded desktop frame (RGB8), decoded off the UI thread.
+    /// Geometry is the decoded frame's real size (M16).
+    DesktopFrameDecoded {
+        session_id: u32,
+        width: u32,
+        height: u32,
+        rgb: Vec<u8>,
+    },
+    /// A desktop frame could not be decoded (bad format byte,
+    /// oversize, corrupt data).
+    DesktopFrameError {
+        session_id: u32,
+        message: String,
+    },
 }
 
-/// Handles the UI keeps: send commands, poll events.
-pub struct BackendHandle {
-    pub cmd_tx: tokio_mpsc::UnboundedSender<BackendCmd>,
-    pub event_rx: std_mpsc::Receiver<BackendEvent>,
+/// Manual Debug: variant-level only, no payloads (shell output,
+/// file names and frame bytes stay out of any future log line).
+impl std::fmt::Debug for BackendEvent {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            BackendEvent::Session(ev) => write!(f, "Session({})", session_event_name(ev)),
+            BackendEvent::Client(ev) => write!(f, "Client({})", client_event_name(ev)),
+            BackendEvent::OperatorConnectFailed(_) => write!(f, "OperatorConnectFailed(..)"),
+            BackendEvent::ClientFailed(_) => write!(f, "ClientFailed(..)"),
+            BackendEvent::ClientStopped => write!(f, "ClientStopped"),
+            BackendEvent::ClientNotice(_) => write!(f, "ClientNotice(..)"),
+            BackendEvent::DesktopFrameDecoded {
+                session_id,
+                width,
+                height,
+                ..
+            } => write!(
+                f,
+                "DesktopFrameDecoded(session {}, {}x{})",
+                session_id, width, height
+            ),
+            BackendEvent::DesktopFrameError { session_id, .. } => {
+                write!(f, "DesktopFrameError(session {})", session_id)
+            }
+        }
+    }
 }
+
+fn session_event_name(ev: &SessionEvent) -> &'static str {
+    match ev {
+        SessionEvent::Connected => "Connected",
+        SessionEvent::Disconnected(_) => "Disconnected",
+        SessionEvent::Clients(_) => "Clients",
+        SessionEvent::ShellStarted { .. } => "ShellStarted",
+        SessionEvent::ShellOutput { .. } => "ShellOutput",
+        SessionEvent::ShellExit { .. } => "ShellExit",
+        SessionEvent::FileList { .. } => "FileList",
+        SessionEvent::DownloadStarted { .. } => "DownloadStarted",
+        SessionEvent::DownloadProgress { .. } => "DownloadProgress",
+        SessionEvent::DownloadDone { .. } => "DownloadDone",
+        SessionEvent::UploadStarted { .. } => "UploadStarted",
+        SessionEvent::UploadProgress { .. } => "UploadProgress",
+        SessionEvent::UploadDone { .. } => "UploadDone",
+        SessionEvent::DesktopStarted { .. } => "DesktopStarted",
+        SessionEvent::DesktopFailed { .. } => "DesktopFailed",
+        SessionEvent::DesktopFrame { .. } => "DesktopFrame",
+        SessionEvent::DesktopStopped { .. } => "DesktopStopped",
+        SessionEvent::Error(_) => "Error",
+    }
+}
+
+fn client_event_name(ev: &ClientEvent) -> &'static str {
+    match ev {
+        ClientEvent::Connecting { .. } => "Connecting",
+        ClientEvent::Connected { .. } => "Connected",
+        ClientEvent::Authenticated => "Authenticated",
+        ClientEvent::SessionError { .. } => "SessionError",
+        ClientEvent::Reconnecting { .. } => "Reconnecting",
+        ClientEvent::AuthRejected { .. } => "AuthRejected",
+        ClientEvent::ForwardFailed { .. } => "ForwardFailed",
+    }
+}
+
+/// Handles the UI keeps: send commands, poll events. Both channels
+/// are bounded; the UI uses `try_send`/`try_recv` and surfaces a
+/// full/closed channel instead of blocking or ignoring it.
+pub struct BackendHandle {
+    pub cmd_tx: mpsc::Sender<BackendCmd>,
+    pub event_rx: mpsc::Receiver<BackendEvent>,
+}
+
+const CMD_CHANNEL_CAP: usize = 256;
+const EVENT_CHANNEL_CAP: usize = 512;
+const CLIENT_STATUS_CAP: usize = 256;
 
 /// Start the backend thread (and its Tokio runtime) and return the
-/// handles the UI uses to talk to it.
+/// handles the UI uses to talk to it. If the runtime cannot start,
+/// the event channel closes after one failure event, which the UI
+/// reports as a dead backend (M20).
 pub fn spawn_backend() -> BackendHandle {
-    let (cmd_tx, cmd_rx) = tokio_mpsc::unbounded_channel::<BackendCmd>();
-    let (event_tx, event_rx) = std_mpsc::channel::<BackendEvent>();
+    let (cmd_tx, cmd_rx) = mpsc::channel::<BackendCmd>(CMD_CHANNEL_CAP);
+    let (event_tx, event_rx) = mpsc::channel::<BackendEvent>(EVENT_CHANNEL_CAP);
     std::thread::spawn(move || {
         let rt = match tokio::runtime::Builder::new_multi_thread()
             .enable_all()
@@ -101,7 +297,7 @@ pub fn spawn_backend() -> BackendHandle {
         {
             Ok(rt) => rt,
             Err(e) => {
-                let _ = event_tx.send(BackendEvent::OperatorConnectFailed(format!(
+                let _ = event_tx.try_send(BackendEvent::OperatorConnectFailed(format!(
                     "cannot start async runtime: {}",
                     e
                 )));
@@ -113,188 +309,599 @@ pub fn spawn_backend() -> BackendHandle {
     BackendHandle { cmd_tx, event_rx }
 }
 
+type ConnectResult = Result<(OperatorSession, mpsc::Receiver<SessionEvent>), String>;
+type DecodeResult = (u32, Result<(u32, u32, Vec<u8>), String>);
+
+struct Backend {
+    event_tx: mpsc::Sender<BackendEvent>,
+    session: Option<OperatorSession>,
+    session_ev_rx: Option<mpsc::Receiver<SessionEvent>>,
+    connect_task: Option<tokio::task::JoinHandle<ConnectResult>>,
+    client_task: Option<tokio::task::JoinHandle<Result<(), String>>>,
+    client_stopping: bool,
+    client_ev_rx: Option<mpsc::Receiver<ClientEvent>>,
+    /// Desktop session the UI most recently started (learned from
+    /// DesktopStarted); frames for any other id are dropped here
+    /// so stale sessions never reach the decoder.
+    desktop_session: Option<u32>,
+    /// Latest frame waiting for the decoder (replaced by newer).
+    pending_frame: Option<(u32, u8, Vec<u8>)>,
+    decode_task: Option<tokio::task::JoinHandle<DecodeResult>>,
+    /// Latest decoded frame that did not fit the event channel yet.
+    pending_decoded: Option<BackendEvent>,
+}
+
+impl Backend {
+    /// Send an event to the UI. Droppable events (progress, lists,
+    /// shell output) are dropped when the UI is behind; the rest
+    /// wait up to 2s for room so state changes are not lost, then
+    /// give up rather than wedging the backend behind a dead UI.
+    async fn emit(&self, ev: BackendEvent) {
+        if is_droppable(&ev) {
+            let _ = self.event_tx.try_send(ev);
+        } else {
+            let _ = tokio::time::timeout(Duration::from_secs(2), self.event_tx.send(ev)).await;
+        }
+    }
+
+    async fn emit_error(&self, message: String) {
+        self.emit(BackendEvent::Session(SessionEvent::Error(message)))
+            .await;
+    }
+
+    /// Start decoding the pending frame if the decoder is idle.
+    fn kick_decoder(&mut self) {
+        if self.decode_task.is_some() {
+            return;
+        }
+        if let Some((session_id, format, data)) = self.pending_frame.take() {
+            self.decode_task = Some(tokio::task::spawn_blocking(move || {
+                (session_id, decode_frame(format, &data))
+            }));
+        }
+    }
+
+    fn clear_desktop(&mut self, session_id: Option<u32>) {
+        if session_id.is_none() || self.desktop_session == session_id {
+            self.desktop_session = None;
+            self.pending_frame = None;
+            // A decode already running finishes into the void: its
+            // result is checked against desktop_session on arrival.
+        }
+    }
+
+    /// The operator session is gone (server dropped it, or its
+    /// event stream ended): clear every trace so the next Connect
+    /// starts clean (H9).
+    fn clear_session(&mut self) {
+        self.session = None;
+        self.session_ev_rx = None;
+        self.clear_desktop(None);
+        self.pending_decoded = None;
+    }
+}
+
+fn is_droppable(ev: &BackendEvent) -> bool {
+    matches!(
+        ev,
+        BackendEvent::Session(
+            SessionEvent::Clients(_)
+                | SessionEvent::ShellOutput { .. }
+                | SessionEvent::DownloadProgress { .. }
+                | SessionEvent::UploadProgress { .. }
+        )
+    )
+}
+
 async fn backend_main(
-    mut cmd_rx: tokio_mpsc::UnboundedReceiver<BackendCmd>,
-    event_tx: std_mpsc::Sender<BackendEvent>,
+    mut cmd_rx: mpsc::Receiver<BackendCmd>,
+    event_tx: mpsc::Sender<BackendEvent>,
 ) {
-    let mut session: Option<OperatorSession> = None;
-    let mut client_task: Option<tokio::task::JoinHandle<()>> = None;
-    let (client_ev_tx, mut client_ev_rx) = tokio_mpsc::unbounded_channel::<ClientEvent>();
-    // Client status events: forward them to the UI as they arrive.
-    let forward_ev_tx = event_tx.clone();
-    tokio::spawn(async move {
-        while let Some(ev) = client_ev_rx.recv().await {
-            if forward_ev_tx.send(BackendEvent::Client(ev)).is_err() {
-                break;
+    let mut be = Backend {
+        event_tx,
+        session: None,
+        session_ev_rx: None,
+        connect_task: None,
+        client_task: None,
+        client_stopping: false,
+        client_ev_rx: None,
+        desktop_session: None,
+        pending_frame: None,
+        decode_task: None,
+        pending_decoded: None,
+    };
+    let mut tick = tokio::time::interval(Duration::from_millis(100));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+    loop {
+        // Retry a decoded frame that did not fit last time; if a
+        // newer frame has since been decoded it already replaced
+        // this one (latest-only).
+        if let Some(ev) = be.pending_decoded.take() {
+            match be.event_tx.try_send(ev) {
+                Ok(()) => {}
+                Err(mpsc::error::TrySendError::Full(ev)) => be.pending_decoded = Some(ev),
+                Err(mpsc::error::TrySendError::Closed(_)) => break,
             }
         }
-    });
 
-    while let Some(cmd) = cmd_rx.recv().await {
-        match cmd {
-            BackendCmd::ConnectOperator { server, token } => {
-                if session.is_some() {
-                    continue; // already connected; UI guards this too
+        tokio::select! {
+            biased;
+            cmd = cmd_rx.recv() => {
+                match cmd {
+                    Some(BackendCmd::Shutdown) | None => break,
+                    Some(cmd) => {
+                        if !handle_cmd(&mut be, cmd).await {
+                            break;
+                        }
+                    }
                 }
-                match session_connect(&server, &token).await {
-                    Ok((sess, mut ev_rx)) => {
-                        session = Some(sess);
-                        // Forward session events to the UI.
-                        let fwd_tx = event_tx.clone();
-                        tokio::spawn(async move {
-                            while let Some(ev) = ev_rx.recv().await {
-                                let done = matches!(ev, SessionEvent::Disconnected(_));
-                                if fwd_tx.send(BackendEvent::Session(ev)).is_err() {
-                                    break;
-                                }
-                                if done {
-                                    break;
-                                }
-                            }
-                        });
+            }
+            ev = recv_opt(&mut be.session_ev_rx) => {
+                match ev {
+                    Some(ev) => handle_session_event(&mut be, ev).await,
+                    None => {
+                        // Event stream ended without a Disconnected:
+                        // the session died silently. Clear it and
+                        // tell the UI, exactly like a disconnect.
+                        if be.session.is_some() {
+                            be.clear_session();
+                            be.emit(BackendEvent::Session(SessionEvent::Disconnected(
+                                "operator session ended".to_string(),
+                            ))).await;
+                        } else {
+                            be.session_ev_rx = None;
+                        }
+                    }
+                }
+            }
+            ev = recv_opt(&mut be.client_ev_rx) => {
+                match ev {
+                    Some(ev) => be.emit(BackendEvent::Client(ev)).await,
+                    None => be.client_ev_rx = None,
+                }
+            }
+            done = join_opt(&mut be.connect_task) => {
+                be.connect_task = None;
+                match done {
+                    Ok(Ok((sess, ev_rx))) => {
+                        be.session = Some(sess);
+                        be.session_ev_rx = Some(ev_rx);
+                    }
+                    Ok(Err(message)) => {
+                        be.emit(BackendEvent::OperatorConnectFailed(message)).await;
                     }
                     Err(e) => {
-                        let _ = event_tx.send(BackendEvent::OperatorConnectFailed(format!(
-                            "cannot connect to {}: {}",
-                            server, e
-                        )));
+                        be.emit(BackendEvent::OperatorConnectFailed(format!(
+                            "connect task failed: {}", e
+                        ))).await;
                     }
                 }
             }
-            BackendCmd::DisconnectOperator => {
-                if let Some(sess) = session.take() {
+            done = join_opt(&mut be.client_task) => {
+                be.client_task = None;
+                let was_stopping = be.client_stopping;
+                be.client_stopping = false;
+                be.client_ev_rx = None;
+                match done {
+                    Ok(Ok(())) => {
+                        if was_stopping {
+                            be.emit(BackendEvent::ClientStopped).await;
+                        } else {
+                            be.emit(BackendEvent::ClientFailed(
+                                "client stopped unexpectedly".to_string(),
+                            )).await;
+                        }
+                    }
+                    Ok(Err(message)) => {
+                        if was_stopping {
+                            be.emit(BackendEvent::ClientStopped).await;
+                        } else {
+                            be.emit(BackendEvent::ClientFailed(message)).await;
+                        }
+                    }
+                    Err(e) if e.is_cancelled() => {
+                        be.emit(BackendEvent::ClientStopped).await;
+                    }
+                    Err(e) => {
+                        be.emit(BackendEvent::ClientFailed(format!(
+                            "client task failed: {}", e
+                        ))).await;
+                    }
+                }
+            }
+            done = join_opt(&mut be.decode_task) => {
+                be.decode_task = None;
+                if let Ok((session_id, result)) = done {
+                    if be.desktop_session == Some(session_id) {
+                        let ev = match result {
+                            Ok((width, height, rgb)) => BackendEvent::DesktopFrameDecoded {
+                                session_id,
+                                width,
+                                height,
+                                rgb,
+                            },
+                            Err(message) => BackendEvent::DesktopFrameError {
+                                session_id,
+                                message,
+                            },
+                        };
+                        // Latest-only: replace any unsent decoded
+                        // frame instead of queueing behind it.
+                        match be.event_tx.try_send(ev) {
+                            Ok(()) => {}
+                            Err(mpsc::error::TrySendError::Full(ev)) => {
+                                be.pending_decoded = Some(ev);
+                            }
+                            Err(mpsc::error::TrySendError::Closed(_)) => break,
+                        }
+                    }
+                }
+                be.kick_decoder();
+            }
+            _ = tick.tick() => {}
+        }
+    }
+
+    // Shutdown: cancel everything we own.
+    if let Some(task) = be.connect_task.take() {
+        task.abort();
+    }
+    if let Some(task) = be.client_task.take() {
+        task.abort();
+    }
+    if let Some(task) = be.decode_task.take() {
+        task.abort();
+    }
+    if let Some(sess) = be.session.take() {
+        sess.disconnect();
+    }
+}
+
+/// `recv()` on an optional receiver; pending forever when absent.
+async fn recv_opt<T>(rx: &mut Option<mpsc::Receiver<T>>) -> Option<T> {
+    match rx {
+        Some(rx) => rx.recv().await,
+        None => std::future::pending().await,
+    }
+}
+
+/// Await an optional join handle; pending forever when absent.
+async fn join_opt<T>(
+    task: &mut Option<tokio::task::JoinHandle<T>>,
+) -> Result<T, tokio::task::JoinError> {
+    match task {
+        Some(task) => task.await,
+        None => std::future::pending().await,
+    }
+}
+
+async fn handle_session_event(be: &mut Backend, ev: SessionEvent) {
+    match ev {
+        SessionEvent::DesktopFrame {
+            session_id,
+            format,
+            data,
+            ..
+        } => {
+            // Coalesce: only the newest frame is ever decoded.
+            if be.desktop_session == Some(session_id) {
+                be.pending_frame = Some((session_id, format, data));
+                be.kick_decoder();
+            }
+        }
+        SessionEvent::DesktopStarted { session_id, .. } => {
+            be.desktop_session = Some(session_id);
+            be.emit(BackendEvent::Session(ev)).await;
+        }
+        SessionEvent::DesktopStopped { session_id } => {
+            be.clear_desktop(Some(session_id));
+            be.emit(BackendEvent::Session(ev)).await;
+        }
+        SessionEvent::DesktopFailed { session_id, .. } => {
+            be.clear_desktop(Some(session_id));
+            be.emit(BackendEvent::Session(ev)).await;
+        }
+        SessionEvent::Disconnected(_) => {
+            // Forward first, then clear: the UI resets on this
+            // event, and the next Connect must find no session.
+            be.emit(BackendEvent::Session(ev)).await;
+            be.clear_session();
+        }
+        ev => be.emit(BackendEvent::Session(ev)).await,
+    }
+}
+
+/// Returns false when the backend should exit.
+async fn handle_cmd(be: &mut Backend, cmd: BackendCmd) -> bool {
+    match cmd {
+        BackendCmd::ConnectOperator { server, token } => {
+            if be.session.is_some() {
+                be.emit(BackendEvent::OperatorConnectFailed(
+                    "already connected as operator; disconnect first".to_string(),
+                ))
+                .await;
+                return true;
+            }
+            if be.connect_task.is_some() {
+                be.emit(BackendEvent::OperatorConnectFailed(
+                    "an operator connect attempt is already in progress".to_string(),
+                ))
+                .await;
+                return true;
+            }
+            if let Err(e) = validate_token(token.trim(), "operator token") {
+                be.emit(BackendEvent::OperatorConnectFailed(e.to_string()))
+                    .await;
+                return true;
+            }
+            // Spawned, never inline: a hanging connect must not
+            // block Disconnect/StopClient/DesktopInput (M10), and
+            // cancelling is just aborting this task.
+            be.connect_task = Some(tokio::spawn(async move {
+                session_connect(&server, token.trim())
+                    .await
+                    .map_err(|e| format!("cannot connect to {}: {}", server, e))
+            }));
+        }
+        BackendCmd::DisconnectOperator => {
+            if let Some(task) = be.connect_task.take() {
+                task.abort();
+                be.emit(BackendEvent::OperatorConnectFailed(
+                    "connect cancelled".to_string(),
+                ))
+                .await;
+            }
+            if be.session.is_some() {
+                if let Some(sess) = be.session.take() {
                     sess.disconnect();
                 }
+                be.session_ev_rx = None;
+                be.clear_desktop(None);
+                be.pending_decoded = None;
+                be.emit(BackendEvent::Session(SessionEvent::Disconnected(
+                    "disconnected by user".to_string(),
+                )))
+                .await;
             }
-            BackendCmd::RefreshClients => {
-                if let Some(sess) = &session {
-                    let _ = sess.list_clients();
-                }
+        }
+        BackendCmd::RefreshClients => {
+            session_call(be, "refresh clients", |s| s.list_clients()).await;
+        }
+        BackendCmd::RunShell {
+            client_id,
+            shell,
+            command,
+            timeout_secs,
+        } => {
+            session_call(be, "shell request", |s| {
+                s.run_shell(client_id, &shell, &command, timeout_secs)
+            })
+            .await;
+        }
+        BackendCmd::CancelShell { session_id } => {
+            session_call(be, "cancel shell", |s| s.cancel_shell(session_id)).await;
+        }
+        BackendCmd::ListDir { client_id, path } => {
+            session_call(be, "list request", |s| s.list_dir(client_id, &path)).await;
+        }
+        BackendCmd::Download {
+            client_id,
+            remote,
+            local,
+        } => {
+            session_call(be, "download request", |s| {
+                s.download(client_id, &remote, local)
+            })
+            .await;
+        }
+        BackendCmd::CancelDownload { request_id } => {
+            session_call(be, "cancel download", |s| s.cancel_download(request_id)).await;
+        }
+        BackendCmd::Upload {
+            client_id,
+            local,
+            remote,
+        } => {
+            session_call(be, "upload request", |s| {
+                s.upload(client_id, local, &remote)
+            })
+            .await;
+        }
+        BackendCmd::CancelUpload { request_id } => {
+            session_call(be, "cancel upload", |s| s.cancel_upload(request_id)).await;
+        }
+        BackendCmd::StartDesktop {
+            client_id,
+            fps,
+            quality,
+            format,
+        } => {
+            session_call(be, "desktop request", |s| {
+                s.start_desktop(client_id, fps, quality, format)
+            })
+            .await;
+        }
+        BackendCmd::StopDesktop { session_id } => {
+            // Silent when there is no session: stop is also sent
+            // while tearing state down after a disconnect.
+            if let Some(sess) = &be.session {
+                let _ = sess.stop_desktop(session_id);
             }
-            BackendCmd::RunShell {
-                client_id,
-                shell,
-                command,
-                timeout_secs,
-            } => {
-                if let Some(sess) = &session {
-                    if let Err(e) = sess.run_shell(client_id, &shell, &command, timeout_secs) {
-                        let _ = event_tx.send(BackendEvent::Session(SessionEvent::Error(
-                            format!("shell request failed: {}", e),
-                        )));
+            be.clear_desktop(Some(session_id));
+        }
+        BackendCmd::DesktopInput {
+            session_id,
+            kind,
+            x,
+            y,
+            key,
+            pressed,
+        } => {
+            // Input is high-rate; a dead session drops it silently
+            // (the disconnect itself is reported separately).
+            if let Some(sess) = &be.session {
+                let _ = sess.send_desktop_input(session_id, kind, x, y, key, pressed);
+            }
+        }
+        BackendCmd::StartClient {
+            server,
+            token,
+            forwards,
+            name,
+            file_root,
+            desktop,
+            enable_shell,
+            enable_files,
+        } => {
+            // Reap a finished task before the already-running
+            // check, so a client that died on setup can be
+            // restarted without restarting the GUI (M11). The
+            // select loop normally reaps it first; this covers a
+            // finish that raced this command.
+            if let Some(task) = &be.client_task {
+                if task.is_finished() {
+                    let task = be.client_task.take().unwrap();
+                    be.client_stopping = false;
+                    be.client_ev_rx = None;
+                    match task.await {
+                        Ok(Err(message)) => {
+                            be.emit(BackendEvent::ClientFailed(message)).await;
+                        }
+                        Err(e) if !e.is_cancelled() => {
+                            be.emit(BackendEvent::ClientFailed(format!(
+                                "client task failed: {}",
+                                e
+                            )))
+                            .await;
+                        }
+                        _ => {}
                     }
                 }
             }
-            BackendCmd::ListDir { client_id, path } => {
-                if let Some(sess) = &session {
-                    if let Err(e) = sess.list_dir(client_id, &path) {
-                        let _ = event_tx.send(BackendEvent::Session(SessionEvent::Error(
-                            format!("list request failed: {}", e),
-                        )));
-                    }
-                }
+            if be.client_task.is_some() {
+                be.emit(BackendEvent::ClientNotice(
+                    "client is already running; stop it first".to_string(),
+                ))
+                .await;
+                return true;
             }
-            BackendCmd::Download {
-                client_id,
-                remote,
-                local,
-            } => {
-                if let Some(sess) = &session {
-                    if let Err(e) = sess.download(client_id, &remote, local) {
-                        let _ = event_tx.send(BackendEvent::Session(SessionEvent::Error(
-                            format!("download request failed: {}", e),
-                        )));
-                    }
-                }
+            if let Err(e) = validate_token(token.trim(), "client token") {
+                be.emit(BackendEvent::ClientFailed(e.to_string())).await;
+                return true;
             }
-            BackendCmd::Upload {
-                client_id,
-                local,
-                remote,
-            } => {
-                if let Some(sess) = &session {
-                    if let Err(e) = sess.upload(client_id, local, &remote) {
-                        let _ = event_tx.send(BackendEvent::Session(SessionEvent::Error(
-                            format!("upload request failed: {}", e),
-                        )));
-                    }
-                }
-            }
-            BackendCmd::StartDesktop {
-                client_id,
-                fps,
-                quality,
-                format,
-            } => {
-                if let Some(sess) = &session {
-                    if let Err(e) = sess.start_desktop(client_id, fps, quality, format) {
-                        let _ = event_tx.send(BackendEvent::Session(SessionEvent::Error(
-                            format!("desktop request failed: {}", e),
-                        )));
-                    }
-                }
-            }
-            BackendCmd::StopDesktop { session_id } => {
-                if let Some(sess) = &session {
-                    let _ = sess.stop_desktop(session_id);
-                }
-            }
-            BackendCmd::DesktopInput {
-                session_id,
-                kind,
-                x,
-                y,
-                key,
-                pressed,
-            } => {
-                if let Some(sess) = &session {
-                    let _ = sess.send_desktop_input(session_id, kind, x, y, key, pressed);
-                }
-            }
-            BackendCmd::StartClient {
+            let (status_tx, status_rx) = mpsc::channel::<ClientEvent>(CLIENT_STATUS_CAP);
+            be.client_ev_rx = Some(status_rx);
+            be.client_stopping = false;
+            let opts = ClientOptions {
                 server,
-                token,
+                token: token.trim().to_string(),
                 forwards,
                 name,
                 file_root,
                 desktop,
-            } => {
-                if client_task.is_some() {
-                    continue; // already running; UI guards this too
-                }
-                let ev_tx = client_ev_tx.clone();
-                let handle = tokio::spawn(async move {
-                    // run_client_with_status loops forever (reconnecting);
-                    // it only returns if its own setup fails, which is
-                    // reported through the status channel first.
-                    let _ = run_client_with_status(
-                        server,
-                        token,
-                        forwards,
-                        name,
-                        file_root,
-                        desktop,
-                        Some(ev_tx),
-                    )
-                    .await;
-                });
-                client_task = Some(handle);
-            }
-            BackendCmd::StopClient => {
-                if let Some(handle) = client_task.take() {
-                    handle.abort();
-                }
-            }
-            BackendCmd::Shutdown => {
-                break;
+                enable_shell,
+                enable_files,
+            };
+            be.client_task = Some(tokio::spawn(async move {
+                run_client_with_status(opts, Some(status_tx))
+                    .await
+                    .map_err(|e| e.to_string())
+            }));
+        }
+        BackendCmd::StopClient => {
+            // The client core exposes no graceful-stop handle, so
+            // stopping is abort + await confirmation: the UI only
+            // flips to "stopped" once the task has really ended
+            // (ClientStopped), and a restart before that is
+            // refused above instead of racing the old task.
+            if let Some(task) = &be.client_task {
+                be.client_stopping = true;
+                task.abort();
+            } else {
+                be.emit(BackendEvent::ClientStopped).await;
             }
         }
+        BackendCmd::Shutdown => return false,
+    }
+    true
+}
+
+/// Run one operator-session call, reporting "not connected" and
+/// queue failures as visible error events instead of silence.
+async fn session_call<F>(be: &mut Backend, what: &str, call: F)
+where
+    F: FnOnce(&OperatorSession) -> anyhow::Result<()>,
+{
+    match &be.session {
+        Some(sess) => {
+            if let Err(e) = call(sess) {
+                be.emit_error(format!("{} failed: {}", what, e)).await;
+            }
+        }
+        None => {
+            be.emit_error(format!("{} failed: operator is not connected", what))
+                .await;
+        }
+    }
+}
+
+/// Decode one desktop frame (format byte: 0 = PNG, 1 = JPEG) to
+/// RGB8 with explicit limits (M16): the format byte is validated
+/// instead of sniffed, dimensions are capped at 8192, and decoder
+/// allocation at 64 MiB, so a hostile or broken client cannot make
+/// the GUI allocate gigabytes for a tiny compressed frame.
+fn decode_frame(format: u8, data: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
+    let image_format = match format {
+        0 => image::ImageFormat::Png,
+        1 => image::ImageFormat::Jpeg,
+        other => return Err(format!("unknown desktop frame format {}", other)),
+    };
+    if data.is_empty() {
+        return Err("empty desktop frame".to_string());
+    }
+    let mut reader = image::ImageReader::with_format(std::io::Cursor::new(data), image_format);
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(8192);
+    limits.max_image_height = Some(8192);
+    limits.max_alloc = Some(64 * 1024 * 1024);
+    reader.limits(limits);
+    let img = reader.decode().map_err(|e| e.to_string())?;
+    let rgb = match img {
+        image::DynamicImage::ImageRgb8(buf) => buf,
+        other => other.to_rgb8(),
+    };
+    let (w, h) = rgb.dimensions();
+    if w == 0 || h == 0 {
+        return Err("desktop frame has zero size".to_string());
+    }
+    Ok((w, h, rgb.into_raw()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decode_rejects_bad_format_byte_and_garbage() {
+        assert!(decode_frame(7, b"whatever").is_err());
+        assert!(decode_frame(1, b"not a jpeg").is_err());
+        assert!(decode_frame(0, b"").is_err());
     }
 
-    if let Some(handle) = client_task.take() {
-        handle.abort();
-    }
-    if let Some(sess) = session.take() {
-        sess.disconnect();
+    #[test]
+    fn cmd_debug_never_shows_token_or_command() {
+        let cmd = BackendCmd::ConnectOperator {
+            server: "example.invalid:7000".to_string(),
+            token: "super-secret-token-value".to_string(),
+        };
+        assert!(!format!("{:?}", cmd).contains("super-secret"));
+        let cmd = BackendCmd::RunShell {
+            client_id: 1,
+            shell: "sh".to_string(),
+            command: "echo hunter2-secret".to_string(),
+            timeout_secs: 60,
+        };
+        assert!(!format!("{:?}", cmd).contains("hunter2"));
     }
 }

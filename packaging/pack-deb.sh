@@ -71,6 +71,12 @@ cp "$CLI_BIN" "$STAGING/usr/bin/yuanqi-shenkong"
 chmod 755 "$STAGING/usr/bin/yuanqi-shenkong"
 cp "$README" "$STAGING/usr/share/doc/yuanqi-shenkong/README.md"
 chmod 644 "$STAGING/usr/share/doc/yuanqi-shenkong/README.md"
+cp "$ROOT/LICENSE" "$STAGING/usr/share/doc/yuanqi-shenkong/copyright"
+chmod 644 "$STAGING/usr/share/doc/yuanqi-shenkong/copyright"
+if [ -f "$ROOT/USAGE.md" ]; then
+    cp "$ROOT/USAGE.md" "$STAGING/usr/share/doc/yuanqi-shenkong/USAGE.md"
+    chmod 644 "$STAGING/usr/share/doc/yuanqi-shenkong/USAGE.md"
+fi
 
 # --- pack -------------------------------------------------------------------
 OUT="$OUT_DIR/yuanqi-shenkong_${VERSION}_amd64.deb"

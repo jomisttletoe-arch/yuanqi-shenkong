@@ -1,16 +1,29 @@
-# GUI settings — example
+# GUI settings — example / GUI 设置示例
 #
 # Copy to the OS config directory and fill in your own values:
 #   Linux:   ~/.config/yuanqi-shenkong/gui.toml
 #   Windows: %APPDATA%\yuanqi-shenkong\gui.toml
-# The GUI also writes this file itself when you change settings.
-# Never commit the real file — it contains your token.
+# The GUI also writes this file itself when you change settings
+# (atomically, owner-only on Unix). Never commit the real file —
+# it contains your tokens.
+#
+# Tokens must be at least 32 characters; generate long random ones
+# and use different values for the client and operator tokens.
 
 server = "127.0.0.1:7000"
-token = "change-me"
+# Client token: this machine's credential when it runs as a client.
+token = "YOUR-CLIENT-TOKEN-AT-LEAST-32-CHARACTERS"
+# Operator token: credential for operating other clients.
+# Leave empty to reuse the client token (only works if the server
+# accepts that value as its operator token).
+operator_token = "YOUR-OPERATOR-TOKEN-AT-LEAST-32-CHARACTERS"
 client_name = "gui-client"
 file_root = "."
 forwards = ["8080:127.0.0.1:80"]
+# What operators may do on this machine while it runs as a client.
+# All default off; enable only what you need.
+shell_enabled = false
+files_enabled = false
 desktop_enabled = false
 desktop_fps = 5
 desktop_quality = 70

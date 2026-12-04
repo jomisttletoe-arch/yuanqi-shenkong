@@ -15,18 +15,40 @@
 //! or session id the dispatcher assigned) arrives on the receiver.
 //! The dispatcher runs on the caller's Tokio runtime; the GUI drains
 //! the receiver from its own thread and forwards events to the UI.
+//!
+//! Backpressure (audit C1): the command, incoming-frame and event
+//! channels are all bounded. Desktop frames are coalesced
+//! latest-only in the reader task, so a slow GUI never accumulates
+//! stale screen data; upload producers await sink capacity;
+//! downloads abort past their announced size and land via a temp
+//! file + rename (audit H10). Every pending request has a deadline
+//! and expires with a failure event instead of hanging forever.
 
+use crate::client::{check_download_chunk, connect_any, random_u32, IdGen, MAX_FILE_SIZE};
+use crate::config::{sanitize_for_log, validate_token};
 use crate::desktop::DesktopFormat;
-use crate::protocol::{read_frame, write_frame, ClientInfo, FileEntry, Frame, DATA_CHUNK_SIZE};
+use crate::operator::{create_temp_file, rename_replace};
+use crate::protocol::{
+    read_frame, read_frame_limited, ClientInfo, FileEntry, Frame, DATA_CHUNK_SIZE,
+};
+use crate::sink::{spawn_writer, FrameSink};
 use anyhow::Result;
 use sha2::{Digest, Sha256};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::path::PathBuf;
-use std::time::Duration;
-use tokio::io::AsyncWriteExt;
-use tokio::net::{lookup_host, TcpStream};
-use tokio::sync::{mpsc, oneshot};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
+use tokio::sync::{mpsc, oneshot, Notify};
 use tokio::time::timeout;
+
+/// Event channel bound (GUI drains it; desktop frames coalesce
+/// before ever reaching it).
+const EVENT_CHANNEL_CAP: usize = 256;
+const CMD_CHANNEL_CAP: usize = 256;
+const INCOMING_CHANNEL_CAP: usize = 64;
+/// Total deadline for one file transfer (audit H10).
+const TRANSFER_DEADLINE: Duration = Duration::from_secs(600);
 
 /// Everything the session can report back to the GUI.
 #[derive(Debug)]
@@ -72,7 +94,7 @@ pub enum SessionEvent {
         total: u64,
     },
     /// A download finished (or failed); `ok` false means the partial
-    /// file was deleted.
+    /// temp file was deleted and the original file is untouched.
     DownloadDone {
         request_id: u32,
         ok: bool,
@@ -100,10 +122,7 @@ pub enum SessionEvent {
         height: u32,
     },
     /// The client refused to share its screen.
-    DesktopFailed {
-        session_id: u32,
-        message: String,
-    },
+    DesktopFailed { session_id: u32, message: String },
     /// One encoded screen frame (JPEG or PNG bytes, see `format`).
     DesktopFrame {
         session_id: u32,
@@ -160,37 +179,80 @@ enum SessionCmd {
     DesktopStop {
         session_id: u32,
     },
+    CancelShell {
+        session_id: u32,
+    },
+    CancelDownload {
+        request_id: u32,
+    },
+    CancelUpload {
+        request_id: u32,
+    },
     Shutdown,
 }
 
-/// One download in progress, owned by the dispatcher.
+/// What the reader task hands the dispatcher. Desktop frames take a
+/// separate latest-only slot instead (see `connect`).
+enum Incoming {
+    Frame(Frame),
+    Eof,
+    Error(String),
+}
+
+/// One download in progress, owned by the dispatcher. Bytes land in
+/// `temp_path`; `final_path` is replaced only after verification.
 struct DownloadState {
     file: tokio::fs::File,
+    temp_path: PathBuf,
+    final_path: PathBuf,
     hasher: Sha256,
     received: u64,
     total: u64,
     expected_hash: [u8; 32],
-    path: PathBuf,
+    deadline: Instant,
+}
+
+struct PendingDownload {
+    local: PathBuf,
+    deadline: Instant,
 }
 
 /// Where an in-flight upload waits for its two answers.
 struct UploadWait {
     ack_tx: Option<oneshot::Sender<std::result::Result<(), String>>>,
     result_tx: Option<oneshot::Sender<std::result::Result<(), String>>>,
+    cancel_tx: Option<oneshot::Sender<()>>,
+    abort: Option<tokio::task::AbortHandle>,
+}
+
+struct DesktopState {
+    acked: bool,
+    ack_deadline: Instant,
 }
 
 /// Handle to a live operator session. Cheap to clone; every method
-/// queues a request on the dispatcher and returns at once.
+/// queues a request on the dispatcher and returns at once. The
+/// command channel is bounded: if the dispatcher is wedged, methods
+/// return an error instead of queueing without limit (mouse-move
+/// input is dropped silently instead, it is superseded at once).
 #[derive(Clone)]
 pub struct OperatorSession {
-    cmd_tx: mpsc::UnboundedSender<SessionCmd>,
+    cmd_tx: mpsc::Sender<SessionCmd>,
 }
 
 impl OperatorSession {
     fn send(&self, cmd: SessionCmd) -> Result<()> {
-        self.cmd_tx
-            .send(cmd)
-            .map_err(|_| anyhow::anyhow!("operator session is closed"))
+        let is_move = matches!(cmd, SessionCmd::DesktopInput { kind: 0, .. });
+        match self.cmd_tx.try_send(cmd) {
+            Ok(()) => Ok(()),
+            Err(mpsc::error::TrySendError::Full(_)) if is_move => Ok(()),
+            Err(mpsc::error::TrySendError::Full(_)) => {
+                anyhow::bail!("operator session command queue is full")
+            }
+            Err(mpsc::error::TrySendError::Closed(_)) => {
+                anyhow::bail!("operator session is closed")
+            }
+        }
     }
 
     /// Ask the server for its connected clients.
@@ -262,9 +324,10 @@ impl OperatorSession {
     }
 
     /// Send one mouse/keyboard event to a running desktop session.
-    /// `kind`: 0 = mouse move, 1 = mouse button (key = button 1/2/3),
-    /// 2 = key (key = X11 keysym). Coordinates are absolute screen
-    /// pixels in the frame's coordinate space.
+    /// `kind`: 0 = mouse move, 1 = mouse button (key = button
+    /// 1/2/3, 4/5 = wheel up/down), 2 = key (key = X11 keysym).
+    /// Coordinates are absolute screen pixels in the frame's
+    /// coordinate space.
     pub fn send_desktop_input(
         &self,
         session_id: u32,
@@ -289,6 +352,29 @@ impl OperatorSession {
         self.send(SessionCmd::DesktopStop { session_id })
     }
 
+    /// Stop tracking a shell run locally: further output is dropped
+    /// and a synthetic `ShellExit { code: -1, message: "cancelled" }`
+    /// is emitted. The wire protocol has no shell-cancel frame, so
+    /// the remote command itself runs to its timeout; this only
+    /// frees the operator side.
+    pub fn cancel_shell(&self, session_id: u32) -> Result<()> {
+        self.send(SessionCmd::CancelShell { session_id })
+    }
+
+    /// Cancel a download: the temp file is deleted, the original
+    /// file is untouched, and `DownloadDone { ok: false }` is
+    /// emitted. Late chunks for the request are ignored.
+    pub fn cancel_download(&self, request_id: u32) -> Result<()> {
+        self.send(SessionCmd::CancelDownload { request_id })
+    }
+
+    /// Cancel an upload: streaming stops, the client is told the
+    /// transfer ended (its size/hash check then discards the partial
+    /// temp file), and `UploadDone { ok: false }` is emitted.
+    pub fn cancel_upload(&self, request_id: u32) -> Result<()> {
+        self.send(SessionCmd::CancelUpload { request_id })
+    }
+
     /// Close the session. The event receiver ends with a
     /// `Disconnected` event.
     pub fn disconnect(&self) {
@@ -297,460 +383,976 @@ impl OperatorSession {
 }
 
 /// Open an operator connection to `server` and authenticate with
-/// `token`. Returns the session handle and the event receiver.
+/// `token` (the operator token). DNS lookup has a 10 s timeout and
+/// every resolved address is tried (audit M9/M10). Returns the
+/// session handle and the bounded event receiver.
 pub async fn connect(
     server: &str,
     token: &str,
-) -> Result<(OperatorSession, mpsc::UnboundedReceiver<SessionEvent>)> {
-    let addr = lookup_host(server)
-        .await?
-        .next()
-        .ok_or_else(|| anyhow::anyhow!("cannot resolve server address {:?}", server))?;
-    let stream = timeout(Duration::from_secs(10), TcpStream::connect(addr)).await??;
+) -> Result<(OperatorSession, mpsc::Receiver<SessionEvent>)> {
+    validate_token(token, "operator token")?;
+    let stream = connect_any(server).await?;
     let (mut reader, writer) = stream.into_split();
-    let (frame_tx, mut frame_rx) = mpsc::unbounded_channel::<Frame>();
-    tokio::spawn(async move {
-        let mut writer = writer;
-        while let Some(frame) = frame_rx.recv().await {
-            if write_frame(&mut writer, &frame).await.is_err() {
-                break;
-            }
-        }
-        let _ = writer.shutdown().await;
-    });
-    frame_tx
-        .send(Frame::AuthRequest {
-            token: token.to_string(),
-        })
-        .map_err(|_| anyhow::anyhow!("control writer gone"))?;
-    let auth = timeout(Duration::from_secs(10), read_frame(&mut reader)).await??;
+    let (sink, _writer_task) = spawn_writer(writer);
+    sink.send_control(Frame::AuthRequest {
+        token: token.to_string(),
+    })
+    .await
+    .map_err(|_| anyhow::anyhow!("control writer gone"))?;
+    let auth = timeout(
+        Duration::from_secs(10),
+        read_frame_limited(&mut reader, 64 * 1024),
+    )
+    .await
+    .map_err(|_| anyhow::anyhow!("timed out waiting for auth response"))??;
     match auth {
-        Some(Frame::AuthResponse { ok, .. }) if ok => {}
-        Some(Frame::AuthResponse {
-            ok: false,
-            message,
-        }) => {
-            anyhow::bail!("server rejected auth: {}", message);
+        Some(Frame::AuthResponse { ok: true, .. }) => {}
+        Some(Frame::AuthResponse { ok: false, message }) => {
+            anyhow::bail!("server rejected auth: {}", sanitize_for_log(&message));
         }
         _ => anyhow::bail!("server sent an unexpected frame during auth"),
     }
-    frame_tx
-        .send(Frame::OperatorHello)
+    sink.send_control(Frame::OperatorHello)
+        .await
         .map_err(|_| anyhow::anyhow!("control writer gone"))?;
 
-    let (cmd_tx, cmd_rx) = mpsc::unbounded_channel::<SessionCmd>();
-    let (event_tx, event_rx) = mpsc::unbounded_channel::<SessionEvent>();
-    let (incoming_tx, incoming_rx) = mpsc::unbounded_channel::<Frame>();
-    // Reader task: frames off the socket, into the dispatcher.
-    tokio::spawn(async move {
-        loop {
-            match read_frame(&mut reader).await {
-                Ok(Some(frame)) => {
-                    if incoming_tx.send(frame).is_err() {
+    let (cmd_tx, cmd_rx) = mpsc::channel::<SessionCmd>(CMD_CHANNEL_CAP);
+    let (event_tx, event_rx) = mpsc::channel::<SessionEvent>(EVENT_CHANNEL_CAP);
+    let (incoming_tx, incoming_rx) = mpsc::channel::<Incoming>(INCOMING_CHANNEL_CAP);
+    // Latest-only desktop frame slot: the reader overwrites any
+    // unsent frame, so the dispatcher (and GUI) only ever sees the
+    // newest screen state (audit C1).
+    let desktop_slot: Arc<Mutex<Option<Frame>>> = Arc::new(Mutex::new(None));
+    let desktop_notify = Arc::new(Notify::new());
+    {
+        let slot = desktop_slot.clone();
+        let notify = desktop_notify.clone();
+        tokio::spawn(async move {
+            loop {
+                match read_frame(&mut reader).await {
+                    Ok(Some(frame @ Frame::DesktopFrame { .. })) => {
+                        *slot.lock().unwrap() = Some(frame);
+                        notify.notify_one();
+                    }
+                    Ok(Some(frame)) => {
+                        if incoming_tx.send(Incoming::Frame(frame)).await.is_err() {
+                            break;
+                        }
+                    }
+                    Ok(None) => {
+                        let _ = incoming_tx.send(Incoming::Eof).await;
+                        break;
+                    }
+                    Err(e) => {
+                        let _ = incoming_tx
+                            .send(Incoming::Error(format!("read error: {}", e)))
+                            .await;
                         break;
                     }
                 }
-                Ok(None) => break, // clean EOF
-                Err(e) => {
-                    let _ = incoming_tx.send(Frame::Unknown {
-                        ty: 0xFE,
-                        payload: format!("read error: {}", e).into_bytes(),
-                    });
-                    break;
-                }
             }
-        }
-    });
-    tokio::spawn(dispatcher(cmd_rx, incoming_rx, frame_tx, event_tx));
+        });
+    }
+    tokio::spawn(dispatcher(
+        cmd_rx,
+        incoming_rx,
+        desktop_slot,
+        desktop_notify,
+        sink,
+        event_tx,
+    ));
     Ok((OperatorSession { cmd_tx }, event_rx))
+}
+
+/// Send a critical event, awaiting channel capacity (bounded
+/// backpressure towards the GUI). A dropped receiver ends the wait.
+async fn send_event(tx: &mpsc::Sender<SessionEvent>, ev: SessionEvent) {
+    let _ = tx.send(ev).await;
+}
+
+/// Send a disposable event (progress); dropped if the GUI is behind.
+fn try_event(tx: &mpsc::Sender<SessionEvent>, ev: SessionEvent) {
+    let _ = tx.try_send(ev);
+}
+
+/// Send a control frame with a bounded wait. False = sink wedged or
+/// gone; the caller reports an Error event.
+async fn send_frame(sink: &FrameSink, frame: Frame) -> bool {
+    matches!(
+        timeout(Duration::from_secs(5), sink.send_control(frame)).await,
+        Ok(Ok(()))
+    )
 }
 
 /// The dispatcher: one task owns all in-flight request state, sends
 /// frames, and turns answers into `SessionEvent`s.
 async fn dispatcher(
-    mut cmd_rx: mpsc::UnboundedReceiver<SessionCmd>,
-    mut incoming_rx: mpsc::UnboundedReceiver<Frame>,
-    frame_tx: mpsc::UnboundedSender<Frame>,
-    event_tx: mpsc::UnboundedSender<SessionEvent>,
+    mut cmd_rx: mpsc::Receiver<SessionCmd>,
+    mut incoming_rx: mpsc::Receiver<Incoming>,
+    desktop_slot: Arc<Mutex<Option<Frame>>>,
+    desktop_notify: Arc<Notify>,
+    sink: FrameSink,
+    event_tx: mpsc::Sender<SessionEvent>,
 ) {
-    let mut next_id: u32 = 1;
-    let mut shell_sessions: HashSet<u32> = HashSet::new();
+    let mut ids = IdGen::new();
+    // session_id -> total deadline for the run's exit.
+    let mut shell_sessions: HashMap<u32, Instant> = HashMap::new();
+    let mut list_pending: HashMap<u32, Instant> = HashMap::new();
     let mut downloads: HashMap<u32, DownloadState> = HashMap::new();
-    // Downloads announced but not yet answered: request id -> local path.
-    let mut pending_downloads: HashMap<u32, PathBuf> = HashMap::new();
+    let mut pending_downloads: HashMap<u32, PendingDownload> = HashMap::new();
     let mut uploads: HashMap<u32, UploadWait> = HashMap::new();
-    let mut desktop_sessions: HashSet<u32> = HashSet::new();
-    let mut closed = false;
+    let mut desktop_sessions: HashMap<u32, DesktopState> = HashMap::new();
+    // Latest desktop frame not yet accepted by the event channel.
+    let mut pending_desktop: Option<SessionEvent> = None;
+    let mut disconnected_sent = false;
+    let mut tick = tokio::time::interval(Duration::from_millis(250));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
-    let send_event = |ev: SessionEvent| {
-        let _ = event_tx.send(ev);
-    };
-    send_event(SessionEvent::Connected);
+    send_event(&event_tx, SessionEvent::Connected).await;
 
-    loop {
+    'main: loop {
+        // Flush a coalesced desktop frame if the GUI has room.
+        if let Some(ev) = pending_desktop.take() {
+            match event_tx.try_send(ev) {
+                Ok(()) => {}
+                Err(mpsc::error::TrySendError::Full(ev)) => pending_desktop = Some(ev),
+                Err(mpsc::error::TrySendError::Closed(_)) => break 'main,
+            }
+        }
         tokio::select! {
-            cmd = cmd_rx.recv() => {
-                let Some(cmd) = cmd else { break };
-                match cmd {
-                    SessionCmd::ListClients => {
-                        send_frame(&frame_tx, Frame::ListClients);
-                    }
-                    SessionCmd::ShellRun { client_id, shell, command, timeout_secs } => {
-                        let session_id = next_id;
-                        next_id = next_id.wrapping_add(1).max(1);
-                        shell_sessions.insert(session_id);
-                        send_frame(&frame_tx, Frame::ShellRun {
-                            session_id,
-                            client_id,
-                            shell,
-                            command,
-                            timeout_secs,
+            _ = tick.tick() => {
+                sweep_deadlines(
+                    &event_tx,
+                    &sink,
+                    &mut shell_sessions,
+                    &mut list_pending,
+                    &mut pending_downloads,
+                    &mut downloads,
+                    &mut desktop_sessions,
+                ).await;
+            }
+            _ = desktop_notify.notified() => {
+                let frame = desktop_slot.lock().unwrap().take();
+                if let Some(Frame::DesktopFrame { session_id, seq, width, height, format, data }) = frame {
+                    if desktop_sessions.contains_key(&session_id) {
+                        // Replace any unsent older frame: latest only.
+                        pending_desktop = Some(SessionEvent::DesktopFrame {
+                            session_id, seq, width, height, format, data,
                         });
-                        send_event(SessionEvent::ShellStarted { session_id });
-                    }
-                    SessionCmd::ListDir { client_id, path } => {
-                        let request_id = next_id;
-                        next_id = next_id.wrapping_add(1).max(1);
-                        send_frame(&frame_tx, Frame::FileList { request_id, client_id, path });
-                    }
-                    SessionCmd::Download { client_id, remote, local } => {
-                        let request_id = next_id;
-                        next_id = next_id.wrapping_add(1).max(1);
-                        pending_downloads.insert(request_id, local);
-                        send_frame(&frame_tx, Frame::FileGet { request_id, client_id, path: remote });
-                    }
-                    SessionCmd::Upload { client_id, local, remote } => {
-                        let request_id = next_id;
-                        next_id = next_id.wrapping_add(1).max(1);
-                        let (ack_tx, ack_rx) = oneshot::channel();
-                        let (result_tx, result_rx) = oneshot::channel();
-                        uploads.insert(request_id, UploadWait {
-                            ack_tx: Some(ack_tx),
-                            result_tx: Some(result_tx),
-                        });
-                        let ft = frame_tx.clone();
-                        let et = event_tx.clone();
-                        tokio::spawn(upload_task(
-                            request_id, client_id, local, remote, ft, et, ack_rx, result_rx,
-                        ));
-                    }
-                    SessionCmd::DesktopStart { client_id, fps, quality, format } => {
-                        let session_id = next_id;
-                        next_id = next_id.wrapping_add(1).max(1);
-                        desktop_sessions.insert(session_id);
-                        send_frame(&frame_tx, Frame::DesktopStart {
-                            session_id,
-                            client_id,
-                            fps,
-                            quality,
-                            format: format as u8,
-                        });
-                    }
-                    SessionCmd::DesktopInput { session_id, kind, x, y, key, pressed } => {
-                        send_frame(&frame_tx, Frame::DesktopInput {
-                            session_id, kind, x, y, key, pressed,
-                        });
-                    }
-                    SessionCmd::DesktopStop { session_id } => {
-                        send_frame(&frame_tx, Frame::DesktopStop { session_id });
-                        desktop_sessions.remove(&session_id);
-                        send_event(SessionEvent::DesktopStopped { session_id });
-                    }
-                    SessionCmd::Shutdown => {
-                        closed = true;
-                        break;
                     }
                 }
             }
-            frame = incoming_rx.recv() => {
-                let Some(frame) = frame else { break };
-                match frame {
-                    Frame::Ping => send_frame(&frame_tx, Frame::Pong),
-                    Frame::ClientsList { clients } => {
-                        send_event(SessionEvent::Clients(clients));
-                    }
-                    Frame::ShellOutput { session_id, stream, data } => {
-                        if shell_sessions.contains(&session_id) {
-                            send_event(SessionEvent::ShellOutput {
-                                session_id,
-                                stderr: stream == 2,
-                                text: String::from_utf8_lossy(&data).into_owned(),
-                            });
+            cmd = cmd_rx.recv() => {
+                let Some(cmd) = cmd else { break 'main };
+                match cmd {
+                    SessionCmd::ListClients => {
+                        if !send_frame(&sink, Frame::ListClients).await {
+                            send_event(&event_tx, SessionEvent::Error(
+                                "control writer gone".to_string())).await;
                         }
                     }
-                    Frame::ShellExit { session_id, code, message } => {
-                        if shell_sessions.remove(&session_id) {
-                            send_event(SessionEvent::ShellExit { session_id, code, message });
+                    SessionCmd::ShellRun { client_id, shell, command, timeout_secs } => {
+                        let session_id = alloc_id(&mut ids, |id| shell_sessions.contains_key(&id));
+                        let effective = if timeout_secs == 0 { 60 } else { timeout_secs.min(3600) };
+                        shell_sessions.insert(
+                            session_id,
+                            Instant::now() + Duration::from_secs(effective as u64 + 30),
+                        );
+                        if send_frame(&sink, Frame::ShellRun {
+                            session_id, client_id, shell, command, timeout_secs,
+                        }).await {
+                            send_event(&event_tx, SessionEvent::ShellStarted { session_id }).await;
+                        } else {
+                            shell_sessions.remove(&session_id);
+                            send_event(&event_tx, SessionEvent::Error(
+                                "control writer gone".to_string())).await;
                         }
                     }
-                    Frame::FileListResult { request_id, ok, message, entries } => {
-                        send_event(SessionEvent::FileList { request_id, ok, message, entries });
-                    }
-                    Frame::FileGetMeta { request_id, ok, message, size, sha256 } => {
-                        let Some(local) = pending_downloads.remove(&request_id) else {
-                            continue;
-                        };
-                        if !ok {
-                            send_event(SessionEvent::DownloadDone {
+                    SessionCmd::ListDir { client_id, path } => {
+                        let request_id = alloc_id(&mut ids, |id| list_pending.contains_key(&id));
+                        list_pending.insert(request_id, Instant::now() + Duration::from_secs(30));
+                        if !send_frame(&sink, Frame::FileList { request_id, client_id, path }).await {
+                            list_pending.remove(&request_id);
+                            send_event(&event_tx, SessionEvent::FileList {
                                 request_id,
                                 ok: false,
-                                message,
+                                message: "control writer gone".to_string(),
+                                entries: Vec::new(),
+                            }).await;
+                        }
+                    }
+                    SessionCmd::Download { client_id, remote, local } => {
+                        let request_id = alloc_id(&mut ids, |id| {
+                            pending_downloads.contains_key(&id) || downloads.contains_key(&id)
+                        });
+                        pending_downloads.insert(request_id, PendingDownload {
+                            local: local.clone(),
+                            deadline: Instant::now() + TRANSFER_DEADLINE,
+                        });
+                        if !send_frame(&sink, Frame::FileGet {
+                            request_id, client_id, path: remote,
+                        }).await {
+                            pending_downloads.remove(&request_id);
+                            send_event(&event_tx, SessionEvent::DownloadDone {
+                                request_id,
+                                ok: false,
+                                message: "control writer gone".to_string(),
                                 path: local,
-                            });
-                            continue;
-                        }
-                        match tokio::fs::File::create(&local).await {
-                            Ok(file) => {
-                                send_event(SessionEvent::DownloadStarted {
-                                    request_id,
-                                    total: size,
-                                    path: local.clone(),
-                                });
-                                downloads.insert(request_id, DownloadState {
-                                    file,
-                                    hasher: Sha256::new(),
-                                    received: 0,
-                                    total: size,
-                                    expected_hash: sha256,
-                                    path: local,
-                                });
-                            }
-                            Err(e) => {
-                                send_event(SessionEvent::DownloadDone {
-                                    request_id,
-                                    ok: false,
-                                    message: format!("cannot create local file {:?}: {}", local, e),
-                                    path: local,
-                                });
-                            }
+                            }).await;
                         }
                     }
-                    Frame::FileData { request_id, data } => {
-                        if let Some(dl) = downloads.get_mut(&request_id) {
-                            dl.received += data.len() as u64;
-                            dl.hasher.update(&data);
-                            if dl.file.write_all(&data).await.is_err() {
-                                let path = dl.path.clone();
-                                downloads.remove(&request_id);
-                                let _ = tokio::fs::remove_file(&path).await;
-                                send_event(SessionEvent::DownloadDone {
-                                    request_id,
-                                    ok: false,
-                                    message: "cannot write local file".to_string(),
-                                    path,
-                                });
-                                continue;
-                            }
-                            send_event(SessionEvent::DownloadProgress {
+                    SessionCmd::Upload { client_id, local, remote } => {
+                        let request_id = alloc_id(&mut ids, |id| uploads.contains_key(&id));
+                        let (ack_tx, ack_rx) = oneshot::channel();
+                        let (result_tx, result_rx) = oneshot::channel();
+                        let (cancel_tx, cancel_rx) = oneshot::channel();
+                        let task = tokio::spawn(upload_task(
+                            request_id, client_id, local, remote,
+                            sink.clone(), event_tx.clone(), ack_rx, result_rx, cancel_rx,
+                        ));
+                        uploads.insert(request_id, UploadWait {
+                            ack_tx: Some(ack_tx),
+                            result_tx: Some(result_tx),
+                            cancel_tx: Some(cancel_tx),
+                            abort: Some(task.abort_handle()),
+                        });
+                    }
+                    SessionCmd::DesktopStart { client_id, fps, quality, format } => {
+                        // Unique random session id per start (audit M4).
+                        let mut session_id = random_u32();
+                        while session_id == 0 || desktop_sessions.contains_key(&session_id) {
+                            session_id = random_u32();
+                        }
+                        desktop_sessions.insert(session_id, DesktopState {
+                            acked: false,
+                            ack_deadline: Instant::now() + Duration::from_secs(30),
+                        });
+                        if !send_frame(&sink, Frame::DesktopStart {
+                            session_id, client_id, fps, quality, format: format as u8,
+                        }).await {
+                            desktop_sessions.remove(&session_id);
+                            send_event(&event_tx, SessionEvent::DesktopFailed {
+                                session_id,
+                                message: "control writer gone".to_string(),
+                            }).await;
+                        }
+                    }
+                    SessionCmd::DesktopInput { session_id, kind, x, y, key, pressed } => {
+                        let frame = Frame::DesktopInput { session_id, kind, x, y, key, pressed };
+                        let wait = if kind == 0 {
+                            Duration::from_millis(500)
+                        } else {
+                            Duration::from_secs(5)
+                        };
+                        let _ = timeout(wait, sink.send_control(frame)).await;
+                    }
+                    SessionCmd::DesktopStop { session_id } => {
+                        send_frame(&sink, Frame::DesktopStop { session_id }).await;
+                        desktop_sessions.remove(&session_id);
+                        if matches!(&pending_desktop,
+                            Some(SessionEvent::DesktopFrame { session_id: id, .. }) if *id == session_id)
+                        {
+                            pending_desktop = None;
+                        }
+                        send_event(&event_tx, SessionEvent::DesktopStopped { session_id }).await;
+                    }
+                    SessionCmd::CancelShell { session_id } => {
+                        if shell_sessions.remove(&session_id).is_some() {
+                            send_event(&event_tx, SessionEvent::ShellExit {
+                                session_id,
+                                code: -1,
+                                message: "cancelled".to_string(),
+                            }).await;
+                        }
+                    }
+                    SessionCmd::CancelDownload { request_id } => {
+                        if let Some(pending) = pending_downloads.remove(&request_id) {
+                            send_event(&event_tx, SessionEvent::DownloadDone {
                                 request_id,
-                                received: dl.received,
-                                total: dl.total,
-                            });
-                        }
-                    }
-                    Frame::FileDataEnd { request_id } => {
-                        if let Some(mut dl) = downloads.remove(&request_id) {
-                            let _ = dl.file.flush().await;
+                                ok: false,
+                                message: "download cancelled".to_string(),
+                                path: pending.local,
+                            }).await;
+                        } else if let Some(dl) = downloads.remove(&request_id) {
+                            let path = dl.final_path.clone();
                             drop(dl.file);
-                            let ok = dl.received == dl.total
-                                && dl.hasher.finalize().as_slice() == dl.expected_hash;
-                            let path = dl.path.clone();
-                            if !ok {
-                                let _ = tokio::fs::remove_file(&path).await;
-                            }
-                            send_event(SessionEvent::DownloadDone {
+                            let _ = tokio::fs::remove_file(&dl.temp_path).await;
+                            send_event(&event_tx, SessionEvent::DownloadDone {
                                 request_id,
-                                ok,
-                                message: if ok {
-                                    format!("downloaded {} bytes (sha256 OK)", dl.received)
-                                } else {
-                                    format!(
-                                        "download failed verification: received {} of {} bytes",
-                                        dl.received, dl.total
-                                    )
-                                },
+                                ok: false,
+                                message: "download cancelled".to_string(),
                                 path,
-                            });
+                            }).await;
                         }
                     }
-                    Frame::FilePutAck { request_id, ok, message } => {
-                        if let Some(w) = uploads.get_mut(&request_id) {
-                            if let Some(tx) = w.ack_tx.take() {
-                                let _ = tx.send(if ok {
-                                    Ok(())
-                                } else {
-                                    Err(format!("upload refused: {}", message))
-                                });
+                    SessionCmd::CancelUpload { request_id } => {
+                        if let Some(mut wait) = uploads.remove(&request_id) {
+                            if let Some(cancel) = wait.cancel_tx.take() {
+                                let _ = cancel.send(());
                             }
+                            // The upload task emits UploadDone; late
+                            // ack/result frames find no entry and are
+                            // ignored.
                         }
                     }
-                    Frame::FileResult { request_id, ok, message } => {
-                        if let Some(w) = uploads.get_mut(&request_id) {
-                            if let Some(tx) = w.result_tx.take() {
-                                let _ = tx.send(if ok {
-                                    Ok(())
-                                } else {
-                                    Err(format!("upload failed: {}", message))
-                                });
-                            }
-                        }
-                        uploads.remove(&request_id);
+                    SessionCmd::Shutdown => break 'main,
+                }
+            }
+            incoming = incoming_rx.recv() => {
+                let Some(incoming) = incoming else { break 'main };
+                match incoming {
+                    Incoming::Eof => {
+                        send_event(&event_tx, SessionEvent::Disconnected(
+                            "server closed the connection".to_string())).await;
+                        disconnected_sent = true;
+                        break 'main;
                     }
-                    Frame::DesktopStartAck { session_id, ok, message, width, height } => {
-                        if desktop_sessions.contains(&session_id) {
-                            if ok {
-                                send_event(SessionEvent::DesktopStarted { session_id, width, height });
-                            } else {
-                                desktop_sessions.remove(&session_id);
-                                send_event(SessionEvent::DesktopFailed { session_id, message });
-                            }
-                        }
+                    Incoming::Error(reason) => {
+                        send_event(&event_tx, SessionEvent::Disconnected(reason)).await;
+                        disconnected_sent = true;
+                        break 'main;
                     }
-                    Frame::DesktopFrame { session_id, seq, width, height, format, data } => {
-                        if desktop_sessions.contains(&session_id) {
-                            send_event(SessionEvent::DesktopFrame {
-                                session_id, seq, width, height, format, data,
-                            });
-                        }
+                    Incoming::Frame(frame) => {
+                        handle_incoming(
+                            frame,
+                            &event_tx,
+                            &sink,
+                            &mut shell_sessions,
+                            &mut list_pending,
+                            &mut pending_downloads,
+                            &mut downloads,
+                            &mut uploads,
+                            &mut desktop_sessions,
+                            &mut pending_desktop,
+                        ).await;
                     }
-                    Frame::DesktopStop { session_id } => {
-                        if desktop_sessions.remove(&session_id) {
-                            send_event(SessionEvent::DesktopStopped { session_id });
-                        }
-                    }
-                    Frame::Unknown { ty: 0xFE, payload } => {
-                        // Reader-task error marker (see connect()).
-                        let reason = String::from_utf8_lossy(&payload).into_owned();
-                        send_event(SessionEvent::Disconnected(reason));
-                        closed = true;
-                        break;
-                    }
-                    _ => {}
                 }
             }
         }
     }
 
-    // Clean up: abort in-flight downloads (delete partial files).
-    for (_, dl) in downloads {
-        let _ = tokio::fs::remove_file(&dl.path).await;
+    // Teardown: close the sink, abort uploads, delete download
+    // temps (originals untouched), one final Disconnected.
+    sink.close();
+    for (_, wait) in uploads.drain() {
+        if let Some(abort) = wait.abort {
+            abort.abort();
+        }
     }
-    let _ = event_tx.send(SessionEvent::Disconnected(if closed {
-        "session closed".to_string()
-    } else {
-        "server closed the connection".to_string()
-    }));
+    for (_, dl) in downloads.drain() {
+        drop(dl.file);
+        let _ = tokio::fs::remove_file(&dl.temp_path).await;
+    }
+    if !disconnected_sent {
+        let _ = timeout(
+            Duration::from_secs(1),
+            event_tx.send(SessionEvent::Disconnected("session closed".to_string())),
+        )
+        .await;
+    }
 }
 
-fn send_frame(tx: &mpsc::UnboundedSender<Frame>, frame: Frame) {
-    let _ = tx.send(frame);
+fn alloc_id<F>(ids: &mut IdGen, taken: F) -> u32
+where
+    F: Fn(u32) -> bool,
+{
+    loop {
+        let id = ids.next_id();
+        if !taken(id) {
+            return id;
+        }
+    }
+}
+
+/// Expire pending requests whose total deadline passed, each with a
+/// failure event (audit H10/M2).
+#[allow(clippy::too_many_arguments)]
+async fn sweep_deadlines(
+    event_tx: &mpsc::Sender<SessionEvent>,
+    sink: &FrameSink,
+    shell_sessions: &mut HashMap<u32, Instant>,
+    list_pending: &mut HashMap<u32, Instant>,
+    pending_downloads: &mut HashMap<u32, PendingDownload>,
+    downloads: &mut HashMap<u32, DownloadState>,
+    desktop_sessions: &mut HashMap<u32, DesktopState>,
+) {
+    let now = Instant::now();
+    let expired: Vec<u32> = shell_sessions
+        .iter()
+        .filter(|(_, d)| **d <= now)
+        .map(|(id, _)| *id)
+        .collect();
+    for session_id in expired {
+        shell_sessions.remove(&session_id);
+        send_event(
+            event_tx,
+            SessionEvent::ShellExit {
+                session_id,
+                code: -1,
+                message: "timed out waiting for shell result".to_string(),
+            },
+        )
+        .await;
+    }
+    let expired: Vec<u32> = list_pending
+        .iter()
+        .filter(|(_, d)| **d <= now)
+        .map(|(id, _)| *id)
+        .collect();
+    for request_id in expired {
+        list_pending.remove(&request_id);
+        send_event(
+            event_tx,
+            SessionEvent::FileList {
+                request_id,
+                ok: false,
+                message: "timed out waiting for directory listing".to_string(),
+                entries: Vec::new(),
+            },
+        )
+        .await;
+    }
+    let expired: Vec<u32> = pending_downloads
+        .iter()
+        .filter(|(_, p)| p.deadline <= now)
+        .map(|(id, _)| *id)
+        .collect();
+    for request_id in expired {
+        if let Some(pending) = pending_downloads.remove(&request_id) {
+            send_event(
+                event_tx,
+                SessionEvent::DownloadDone {
+                    request_id,
+                    ok: false,
+                    message: "download timed out".to_string(),
+                    path: pending.local,
+                },
+            )
+            .await;
+        }
+    }
+    let expired: Vec<u32> = downloads
+        .iter()
+        .filter(|(_, d)| d.deadline <= now)
+        .map(|(id, _)| *id)
+        .collect();
+    for request_id in expired {
+        if let Some(dl) = downloads.remove(&request_id) {
+            let path = dl.final_path.clone();
+            drop(dl.file);
+            let _ = tokio::fs::remove_file(&dl.temp_path).await;
+            send_event(
+                event_tx,
+                SessionEvent::DownloadDone {
+                    request_id,
+                    ok: false,
+                    message: "download timed out".to_string(),
+                    path,
+                },
+            )
+            .await;
+        }
+    }
+    let expired: Vec<u32> = desktop_sessions
+        .iter()
+        .filter(|(_, s)| !s.acked && s.ack_deadline <= now)
+        .map(|(id, _)| *id)
+        .collect();
+    for session_id in expired {
+        desktop_sessions.remove(&session_id);
+        send_frame(sink, Frame::DesktopStop { session_id }).await;
+        send_event(
+            event_tx,
+            SessionEvent::DesktopFailed {
+                session_id,
+                message: "timed out waiting for desktop start acknowledgement".to_string(),
+            },
+        )
+        .await;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_incoming(
+    frame: Frame,
+    event_tx: &mpsc::Sender<SessionEvent>,
+    sink: &FrameSink,
+    shell_sessions: &mut HashMap<u32, Instant>,
+    list_pending: &mut HashMap<u32, Instant>,
+    pending_downloads: &mut HashMap<u32, PendingDownload>,
+    downloads: &mut HashMap<u32, DownloadState>,
+    uploads: &mut HashMap<u32, UploadWait>,
+    desktop_sessions: &mut HashMap<u32, DesktopState>,
+    pending_desktop: &mut Option<SessionEvent>,
+) {
+    match frame {
+        Frame::Ping => {
+            send_frame(sink, Frame::Pong).await;
+        }
+        Frame::ClientsList { clients } => {
+            let clients = clients
+                .into_iter()
+                .map(|c| ClientInfo {
+                    id: c.id,
+                    name: sanitize_for_log(&c.name),
+                    peer: sanitize_for_log(&c.peer),
+                })
+                .collect();
+            send_event(event_tx, SessionEvent::Clients(clients)).await;
+        }
+        Frame::ShellOutput {
+            session_id,
+            stream,
+            data,
+        } => {
+            if shell_sessions.contains_key(&session_id) {
+                send_event(
+                    event_tx,
+                    SessionEvent::ShellOutput {
+                        session_id,
+                        stderr: stream == 2,
+                        text: String::from_utf8_lossy(&data).into_owned(),
+                    },
+                )
+                .await;
+            }
+        }
+        Frame::ShellExit {
+            session_id,
+            code,
+            message,
+        } => {
+            if shell_sessions.remove(&session_id).is_some() {
+                send_event(
+                    event_tx,
+                    SessionEvent::ShellExit {
+                        session_id,
+                        code,
+                        message: sanitize_for_log(&message),
+                    },
+                )
+                .await;
+            }
+        }
+        Frame::FileListResult {
+            request_id,
+            ok,
+            message,
+            entries,
+        } => {
+            if list_pending.remove(&request_id).is_some() {
+                let entries = entries
+                    .into_iter()
+                    .map(|e| FileEntry {
+                        name: sanitize_for_log(&e.name),
+                        is_dir: e.is_dir,
+                        size: e.size,
+                        modified: e.modified,
+                    })
+                    .collect();
+                send_event(
+                    event_tx,
+                    SessionEvent::FileList {
+                        request_id,
+                        ok,
+                        message: sanitize_for_log(&message),
+                        entries,
+                    },
+                )
+                .await;
+            }
+        }
+        Frame::FileGetMeta {
+            request_id,
+            ok,
+            message,
+            size,
+            sha256,
+        } => {
+            let Some(pending) = pending_downloads.remove(&request_id) else {
+                return;
+            };
+            if !ok {
+                send_event(
+                    event_tx,
+                    SessionEvent::DownloadDone {
+                        request_id,
+                        ok: false,
+                        message: sanitize_for_log(&message),
+                        path: pending.local,
+                    },
+                )
+                .await;
+                return;
+            }
+            if size > MAX_FILE_SIZE {
+                send_event(
+                    event_tx,
+                    SessionEvent::DownloadDone {
+                        request_id,
+                        ok: false,
+                        message: format!(
+                            "download refused: announced size {} exceeds max {}",
+                            size, MAX_FILE_SIZE
+                        ),
+                        path: pending.local,
+                    },
+                )
+                .await;
+                return;
+            }
+            match create_temp_file(&pending.local).await {
+                Ok((temp_path, file)) => {
+                    send_event(
+                        event_tx,
+                        SessionEvent::DownloadStarted {
+                            request_id,
+                            total: size,
+                            path: pending.local.clone(),
+                        },
+                    )
+                    .await;
+                    downloads.insert(
+                        request_id,
+                        DownloadState {
+                            file,
+                            temp_path,
+                            final_path: pending.local,
+                            hasher: Sha256::new(),
+                            received: 0,
+                            total: size,
+                            expected_hash: sha256,
+                            deadline: pending.deadline,
+                        },
+                    );
+                }
+                Err(e) => {
+                    send_event(
+                        event_tx,
+                        SessionEvent::DownloadDone {
+                            request_id,
+                            ok: false,
+                            message: format!("cannot create local temp file: {}", e),
+                            path: pending.local,
+                        },
+                    )
+                    .await;
+                }
+            }
+        }
+        Frame::FileData { request_id, data } => {
+            let mut failure: Option<String> = None;
+            if let Some(dl) = downloads.get_mut(&request_id) {
+                dl.received += data.len() as u64;
+                if let Err(e) = check_download_chunk(dl.received, dl.total) {
+                    failure = Some(e);
+                } else {
+                    dl.hasher.update(&data);
+                    if dl.file.write_all(&data).await.is_err() {
+                        failure = Some("cannot write local file".to_string());
+                    } else {
+                        try_event(
+                            event_tx,
+                            SessionEvent::DownloadProgress {
+                                request_id,
+                                received: dl.received,
+                                total: dl.total,
+                            },
+                        );
+                    }
+                }
+            }
+            if let Some(message) = failure {
+                if let Some(dl) = downloads.remove(&request_id) {
+                    let path = dl.final_path.clone();
+                    drop(dl.file);
+                    let _ = tokio::fs::remove_file(&dl.temp_path).await;
+                    send_event(
+                        event_tx,
+                        SessionEvent::DownloadDone {
+                            request_id,
+                            ok: false,
+                            message,
+                            path,
+                        },
+                    )
+                    .await;
+                }
+            }
+        }
+        Frame::FileDataEnd { request_id } => {
+            if let Some(mut dl) = downloads.remove(&request_id) {
+                let path = dl.final_path.clone();
+                let flushed = dl.file.flush().await.is_ok() && dl.file.sync_all().await.is_ok();
+                drop(dl.file);
+                let verified = flushed
+                    && dl.received == dl.total
+                    && dl.hasher.finalize().as_slice() == dl.expected_hash;
+                let (ok, message) = if verified {
+                    match rename_replace(&dl.temp_path, &dl.final_path).await {
+                        Ok(()) => (
+                            true,
+                            format!("downloaded {} bytes (sha256 OK)", dl.received),
+                        ),
+                        Err(e) => (false, format!("cannot move download into place: {}", e)),
+                    }
+                } else {
+                    (
+                        false,
+                        format!(
+                            "download failed verification: received {} of {} bytes",
+                            dl.received, dl.total
+                        ),
+                    )
+                };
+                if !ok {
+                    let _ = tokio::fs::remove_file(&dl.temp_path).await;
+                }
+                send_event(
+                    event_tx,
+                    SessionEvent::DownloadDone {
+                        request_id,
+                        ok,
+                        message,
+                        path,
+                    },
+                )
+                .await;
+            }
+        }
+        Frame::FilePutAck {
+            request_id,
+            ok,
+            message,
+        } => {
+            if let Some(w) = uploads.get_mut(&request_id) {
+                if let Some(tx) = w.ack_tx.take() {
+                    let _ = tx.send(if ok {
+                        Ok(())
+                    } else {
+                        Err(format!("upload refused: {}", sanitize_for_log(&message)))
+                    });
+                }
+            }
+        }
+        Frame::FileResult {
+            request_id,
+            ok,
+            message,
+        } => {
+            if let Some(mut w) = uploads.remove(&request_id) {
+                if let Some(tx) = w.result_tx.take() {
+                    let _ = tx.send(if ok {
+                        Ok(())
+                    } else {
+                        Err(format!("upload failed: {}", sanitize_for_log(&message)))
+                    });
+                }
+            }
+        }
+        Frame::DesktopStartAck {
+            session_id,
+            ok,
+            message,
+            width,
+            height,
+        } => {
+            if let Some(state) = desktop_sessions.get_mut(&session_id) {
+                if ok {
+                    state.acked = true;
+                    send_event(
+                        event_tx,
+                        SessionEvent::DesktopStarted {
+                            session_id,
+                            width,
+                            height,
+                        },
+                    )
+                    .await;
+                } else {
+                    desktop_sessions.remove(&session_id);
+                    send_event(
+                        event_tx,
+                        SessionEvent::DesktopFailed {
+                            session_id,
+                            message: sanitize_for_log(&message),
+                        },
+                    )
+                    .await;
+                }
+            }
+        }
+        Frame::DesktopStop { session_id } => {
+            if desktop_sessions.remove(&session_id).is_some() {
+                if matches!(pending_desktop,
+                    Some(SessionEvent::DesktopFrame { session_id: id, .. }) if *id == session_id)
+                {
+                    *pending_desktop = None;
+                }
+                send_event(event_tx, SessionEvent::DesktopStopped { session_id }).await;
+            }
+        }
+        _ => {}
+    }
 }
 
 /// One upload, run as its own task so a big file never stalls the
-/// dispatcher: hash, announce, wait for the ack, stream chunks with
-/// progress events, wait for the final result.
+/// dispatcher: open once, hash, announce, wait for the ack, stream
+/// chunks awaiting sink capacity (backpressure), wait for the final
+/// result. Cancellation is honoured at every wait.
 #[allow(clippy::too_many_arguments)]
 async fn upload_task(
     request_id: u32,
     client_id: u32,
     local: PathBuf,
     remote: String,
-    frame_tx: mpsc::UnboundedSender<Frame>,
-    event_tx: mpsc::UnboundedSender<SessionEvent>,
+    sink: FrameSink,
+    event_tx: mpsc::Sender<SessionEvent>,
     ack_rx: oneshot::Receiver<std::result::Result<(), String>>,
     result_rx: oneshot::Receiver<std::result::Result<(), String>>,
+    mut cancel_rx: oneshot::Receiver<()>,
 ) {
-    let fail = |msg: String| {
-        let _ = event_tx.send(SessionEvent::UploadDone {
-            request_id,
-            ok: false,
-            message: msg,
-        });
-    };
-    let md = match tokio::fs::metadata(&local).await {
-        Ok(m) => m,
-        Err(e) => return fail(format!("cannot stat {:?}: {}", local, e)),
-    };
-    let size = md.len();
-    let mut hasher = Sha256::new();
-    let mut f = match tokio::fs::File::open(&local).await {
-        Ok(f) => f,
-        Err(e) => return fail(format!("cannot open {:?}: {}", local, e)),
-    };
-    use tokio::io::AsyncReadExt;
-    let mut buf = vec![0u8; DATA_CHUNK_SIZE];
-    loop {
-        match f.read(&mut buf).await {
-            Ok(0) => break,
-            Ok(n) => hasher.update(&buf[..n]),
-            Err(e) => return fail(format!("cannot read {:?}: {}", local, e)),
+    let deadline = Instant::now() + TRANSFER_DEADLINE;
+    let mut announced = false;
+    let outcome: std::result::Result<(), String> = async {
+        let mut file = tokio::fs::File::open(&local)
+            .await
+            .map_err(|e| format!("cannot open {:?}: {}", local, e))?;
+        let size = file
+            .metadata()
+            .await
+            .map_err(|e| format!("cannot stat {:?}: {}", local, e))?
+            .len();
+        if size > MAX_FILE_SIZE {
+            return Err(format!(
+                "file too large: {} bytes (max {})",
+                size, MAX_FILE_SIZE
+            ));
         }
-    }
-    let mut sha256 = [0u8; 32];
-    sha256.copy_from_slice(hasher.finalize().as_slice());
-    drop(f);
+        let mut hasher = Sha256::new();
+        let mut buf = vec![0u8; DATA_CHUNK_SIZE];
+        let mut remaining = size;
+        while remaining > 0 {
+            if cancel_rx.try_recv().is_ok() {
+                return Err("upload cancelled".to_string());
+            }
+            let want = remaining.min(buf.len() as u64) as usize;
+            let n = file
+                .read(&mut buf[..want])
+                .await
+                .map_err(|e| format!("cannot read {:?}: {}", local, e))?;
+            if n == 0 {
+                return Err("local file shrank during upload".to_string());
+            }
+            hasher.update(&buf[..n]);
+            remaining -= n as u64;
+        }
+        let mut sha256 = [0u8; 32];
+        sha256.copy_from_slice(hasher.finalize().as_slice());
 
-    if frame_tx
-        .send(Frame::FilePut {
+        sink.send_control(Frame::FilePut {
             request_id,
             client_id,
             path: remote,
             size,
             sha256,
         })
-        .is_err()
-    {
-        return fail("control writer gone".to_string());
-    }
-    match timeout(Duration::from_secs(30), ack_rx).await {
-        Ok(Ok(Ok(()))) => {}
-        Ok(Ok(Err(msg))) => return fail(msg),
-        Ok(Err(_)) => return fail("upload cancelled".to_string()),
-        Err(_) => return fail("timed out waiting for upload acknowledgement".to_string()),
-    }
-    let _ = event_tx.send(SessionEvent::UploadStarted {
-        request_id,
-        total: size,
-    });
-    let mut f = match tokio::fs::File::open(&local).await {
-        Ok(f) => f,
-        Err(e) => return fail(format!("cannot re-open {:?}: {}", local, e)),
-    };
-    let mut sent: u64 = 0;
-    loop {
-        match f.read(&mut buf).await {
-            Ok(0) => break,
-            Ok(n) => {
-                if frame_tx
-                    .send(Frame::FileData {
-                        request_id,
-                        data: buf[..n].to_vec(),
-                    })
-                    .is_err()
-                {
-                    return fail("control writer gone".to_string());
+        .await
+        .map_err(|_| "control writer gone".to_string())?;
+        announced = true;
+        tokio::select! {
+            _ = &mut cancel_rx => return Err("upload cancelled".to_string()),
+            ack = timeout(Duration::from_secs(30), ack_rx) => match ack {
+                Ok(Ok(Ok(()))) => {}
+                Ok(Ok(Err(msg))) => return Err(msg),
+                Ok(Err(_)) => return Err("upload cancelled".to_string()),
+                Err(_) => return Err("timed out waiting for upload acknowledgement".to_string()),
+            }
+        }
+        send_event(
+            &event_tx,
+            SessionEvent::UploadStarted {
+                request_id,
+                total: size,
+            },
+        )
+        .await;
+        file.seek(std::io::SeekFrom::Start(0))
+            .await
+            .map_err(|e| format!("cannot rewind {:?}: {}", local, e))?;
+        let mut sent: u64 = 0;
+        let mut remaining = size;
+        while remaining > 0 {
+            let want = remaining.min(buf.len() as u64) as usize;
+            let n = file
+                .read(&mut buf[..want])
+                .await
+                .map_err(|e| format!("cannot read {:?}: {}", local, e))?;
+            if n == 0 {
+                return Err("local file shrank during upload".to_string());
+            }
+            // Await capacity: a slow link pauses reading the file
+            // instead of queueing it in memory (audit C1).
+            tokio::select! {
+                _ = &mut cancel_rx => return Err("upload cancelled".to_string()),
+                res = sink.send_data(Frame::FileData {
+                    request_id,
+                    data: buf[..n].to_vec(),
+                }) => {
+                    res.map_err(|_| "control writer gone".to_string())?;
                 }
-                sent += n as u64;
-                let _ = event_tx.send(SessionEvent::UploadProgress {
+            }
+            sent += n as u64;
+            remaining -= n as u64;
+            try_event(
+                &event_tx,
+                SessionEvent::UploadProgress {
                     request_id,
                     sent,
                     total: size,
-                });
+                },
+            );
+        }
+        // Via the data channel so the end marker cannot overtake
+        // the chunks queued there (writer drains control first).
+        sink.send_data(Frame::FileDataEnd { request_id })
+            .await
+            .map_err(|_| "control writer gone".to_string())?;
+        announced = false; // transfer properly ended; no cleanup End needed
+        let remaining_time = deadline.saturating_duration_since(Instant::now());
+        tokio::select! {
+            _ = &mut cancel_rx => Err("upload cancelled".to_string()),
+            res = timeout(remaining_time, result_rx) => match res {
+                Ok(Ok(Ok(()))) => Ok(()),
+                Ok(Ok(Err(msg))) => Err(msg),
+                Ok(Err(_)) => Err("upload cancelled".to_string()),
+                Err(_) => Err("timed out waiting for upload result".to_string()),
             }
-            Err(e) => return fail(format!("cannot read {:?}: {}", local, e)),
         }
     }
-    let _ = frame_tx.send(Frame::FileDataEnd { request_id });
-    match timeout(Duration::from_secs(600), result_rx).await {
-        Ok(Ok(Ok(()))) => {
-            let _ = event_tx.send(SessionEvent::UploadDone {
-                request_id,
-                ok: true,
-                message: format!("uploaded {} bytes", size),
-            });
-        }
-        Ok(Ok(Err(msg))) => fail(msg),
-        Ok(Err(_)) => fail("upload cancelled".to_string()),
-        Err(_) => fail("timed out waiting for upload result".to_string()),
+    .await;
+
+    if outcome.is_err() && announced {
+        // Tell the client the transfer ended so it discards the
+        // partial temp file on its size/hash check instead of
+        // holding it until the idle sweep.
+        let _ = timeout(
+            Duration::from_secs(2),
+            sink.send_data(Frame::FileDataEnd { request_id }),
+        )
+        .await;
     }
+    let (ok, message) = match outcome {
+        Ok(()) => (true, "upload complete".to_string()),
+        Err(msg) => (false, msg),
+    };
+    send_event(
+        &event_tx,
+        SessionEvent::UploadDone {
+            request_id,
+            ok,
+            message,
+        },
+    )
+    .await;
 }

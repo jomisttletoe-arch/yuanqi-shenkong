@@ -10,6 +10,29 @@
 //! display libraries (X11 + XTest on Linux, GDI + SendInput on
 //! Windows).
 //!
+//! # Process isolation (audit H6)
+//!
+//! Xlib's default error handler calls `exit()`, and an X *IO* error
+//! (X server restart, display connection lost) cannot be recovered
+//! from in-process at all: the IO error handler must not return. To
+//! keep a dying X server from taking the whole tunnel client with it,
+//! capture and input injection run in a child process: the same
+//! binary re-executed with the hidden `desktop-helper` subcommand
+//! (wired in `main.rs`, entry point [`run_helper`] here). The parent
+//! ([`DesktopService`]) talks to the helper over its stdin/stdout
+//! using the ordinary wire frames (`DesktopStart` / `DesktopStop` /
+//! `DesktopInput` in, `DesktopStartAck` / `DesktopFrame` /
+//! `DesktopStop` out). If the helper dies for any reason the parent
+//! ends the desktop sessions, tells the operator, and respawns the
+//! helper on the next start; the tunnel, shell and file service are
+//! unaffected. Inside the helper, an `XSetErrorHandler` that records
+//! and returns is also installed, so ordinary X protocol errors
+//! (e.g. BadMatch after a resolution change) fail one frame instead
+//! of exiting even the helper.
+//!
+//! NOTE for whoever wires the subcommand: the helper's stdout is the
+//! protocol pipe, so logging in helper mode must go to stderr.
+//!
 //! Design notes for a future Android client (or any new platform):
 //!
 //! * The wire format is fixed in `protocol.rs` (frame range 0x30-0x3F)
@@ -25,15 +48,23 @@
 //!   every event against the screen size it last captured and drops
 //!   out-of-range input instead of clamping it (clamping would move
 //!   the pointer somewhere the operator did not ask for).
+//! * Mouse buttons: 1 left, 2 middle, 3 right, 4 wheel up, 5 wheel
+//!   down. A wheel notch is one event with `pressed = 1`; a
+//!   `pressed = 0` wheel event is ignored (there is no such thing as
+//!   holding a wheel notch down).
 //! * The `key` field of a key event is platform-flavoured on purpose:
 //!   an X11 keysym on Linux, a Windows virtual-key code on Windows.
 //!   The operator's `--input key:...` parser (see `parse_keyspec`)
 //!   produces keysyms; the Windows side maps the common ones to
 //!   virtual-key codes, and drops the rest with a log line.
 
-use crate::protocol::Frame;
-use std::time::Duration;
-use tokio::sync::mpsc;
+use crate::protocol::{read_frame, write_frame, Frame};
+use crate::sink::FrameSink;
+use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use tokio::sync::{mpsc, Notify};
 
 /// Image format of a DesktopFrame, as carried in the frame's `format`
 /// byte: 0 = PNG, 1 = JPEG.
@@ -79,7 +110,9 @@ impl DesktopFormat {
 
 /// Settings for one desktop session. `fps` and `quality` are clamped
 /// into their sane ranges; the client never trusts the operator's
-/// numbers blindly.
+/// numbers blindly. The effective session settings are
+/// `min(owner, operator)` for fps and quality (see `client.rs`), so
+/// the machine owner's bandwidth cap cannot be overridden remotely.
 #[derive(Debug, Clone, Copy)]
 pub struct DesktopConfig {
     /// Frames per second to capture (1-30, default 5).
@@ -105,7 +138,9 @@ impl DesktopConfig {
 }
 
 /// Encode one RGB24 frame (row-major, top row first, 3 bytes per
-/// pixel) in the requested format.
+/// pixel) in the requested format. Rejects a pixel buffer whose
+/// length does not match the geometry instead of panicking on a
+/// slice (audit L4).
 pub fn encode_frame(
     format: DesktopFormat,
     quality: u8,
@@ -113,6 +148,16 @@ pub fn encode_frame(
     height: u16,
     rgb: &[u8],
 ) -> Result<Vec<u8>, String> {
+    let expected = width as usize * height as usize * 3;
+    if rgb.len() != expected {
+        return Err(format!(
+            "pixel buffer is {} bytes, expected {} for {}x{}",
+            rgb.len(),
+            expected,
+            width,
+            height
+        ));
+    }
     match format {
         DesktopFormat::Png => Ok(encode_png(width, height, rgb)),
         DesktopFormat::Jpeg => encode_jpeg(quality, width, height, rgb),
@@ -133,9 +178,14 @@ fn encode_jpeg(quality: u8, width: u16, height: u16, rgb: &[u8]) -> Result<Vec<u
 // PNG needs zlib, and zlib needs DEFLATE. Rather than pull in a
 // compression library for one frame format, this encoder writes zlib
 // streams made of *stored* (uncompressed) DEFLATE blocks: the bytes
-// are bigger than a compressed PNG, but the code is ~80 lines, has no
+// are bigger than a compressed PNG, but the code is short, has no
 // failure modes, and is fast. At the default JPEG format this path is
 // only used when the operator explicitly asks for PNG.
+//
+// The scanlines are streamed straight into the output buffer (the
+// IDAT length is computed up front and the CRC/Adler checksums are
+// updated incrementally), so a 4K frame costs one output allocation
+// instead of ~4 full-frame copies (audit L4).
 // ---------------------------------------------------------------------------
 
 const fn make_crc_table() -> [u32; 256] {
@@ -160,78 +210,133 @@ const fn make_crc_table() -> [u32; 256] {
 
 static CRC_TABLE: [u32; 256] = make_crc_table();
 
-fn crc32(data: &[u8]) -> u32 {
-    let mut c: u32 = 0xffff_ffff;
+/// Running CRC-32 state (pre-final-xor), updated over slices.
+fn crc32_update(mut c: u32, data: &[u8]) -> u32 {
     for &b in data {
         c = CRC_TABLE[((c ^ b as u32) & 0xff) as usize] ^ (c >> 8);
     }
-    c ^ 0xffff_ffff
+    c
 }
 
-fn adler32(data: &[u8]) -> u32 {
-    let mut a: u32 = 1;
-    let mut b: u32 = 0;
-    for &x in data {
-        a = (a + x as u32) % 65521;
-        b = (b + a) % 65521;
+fn crc32(data: &[u8]) -> u32 {
+    crc32_update(0xffff_ffff, data) ^ 0xffff_ffff
+}
+
+/// Running Adler-32 state.
+#[derive(Clone, Copy)]
+struct Adler {
+    a: u32,
+    b: u32,
+}
+
+impl Adler {
+    fn new() -> Adler {
+        Adler { a: 1, b: 0 }
     }
-    (b << 16) | a
+    fn update(&mut self, data: &[u8]) {
+        // Modulo in blocks: a,b stay well inside u32 for 5552-byte
+        // runs (the classic zlib bound), so this is exact.
+        for chunk in data.chunks(5552) {
+            for &x in chunk {
+                self.a += x as u32;
+                self.b += self.a;
+            }
+            self.a %= 65521;
+            self.b %= 65521;
+        }
+    }
+    fn finish(self) -> u32 {
+        (self.b << 16) | self.a
+    }
+}
+
+#[cfg(test)]
+fn adler32(data: &[u8]) -> u32 {
+    let mut ad = Adler::new();
+    ad.update(data);
+    ad.finish()
 }
 
 fn png_chunk(out: &mut Vec<u8>, name: &[u8; 4], data: &[u8]) {
     out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+    let crc_start = out.len();
     out.extend_from_slice(name);
     out.extend_from_slice(data);
-    let mut crc_data = Vec::with_capacity(4 + data.len());
-    crc_data.extend_from_slice(name);
-    crc_data.extend_from_slice(data);
-    out.extend_from_slice(&crc32(&crc_data).to_be_bytes());
+    let crc = crc32(&out[crc_start..]);
+    out.extend_from_slice(&crc.to_be_bytes());
 }
 
 /// Encode RGB24 pixels as a PNG (8-bit, colour type 2, no interlace).
-/// `rgb` must hold exactly `width * height * 3` bytes.
+/// `rgb` must hold exactly `width * height * 3` bytes; callers go
+/// through [`encode_frame`], which checks that.
 pub fn encode_png(width: u16, height: u16, rgb: &[u8]) -> Vec<u8> {
     let w = width as usize;
     let h = height as usize;
-    debug_assert_eq!(rgb.len(), w * h * 3);
+    let stride = w * 3;
+    // Raw scanline data: one filter byte (0 = none) + RGB per row.
+    let raw_len = h * (stride + 1);
+    // zlib stream: 2 header + stored blocks (5 header bytes each)
+    // + raw + 4 Adler. A zero-length raw still gets one empty block.
+    let blocks = if raw_len == 0 {
+        1
+    } else {
+        raw_len.div_ceil(65535)
+    };
+    let idat_len = 2 + raw_len + blocks * 5 + 4;
 
-    let mut out = Vec::new();
-    // Signature.
+    let mut out = Vec::with_capacity(8 + 25 + 12 + idat_len + 12);
     out.extend_from_slice(&[137, 80, 78, 71, 13, 10, 26, 10]);
-    // IHDR: width, height, bit depth 8, colour type 2 (RGB),
-    // compression 0, filter 0, interlace 0.
-    let mut ihdr = Vec::with_capacity(13);
-    ihdr.extend_from_slice(&(w as u32).to_be_bytes());
-    ihdr.extend_from_slice(&(h as u32).to_be_bytes());
-    ihdr.extend_from_slice(&[8, 2, 0, 0, 0]);
+    let mut ihdr = [0u8; 13];
+    ihdr[0..4].copy_from_slice(&(w as u32).to_be_bytes());
+    ihdr[4..8].copy_from_slice(&(h as u32).to_be_bytes());
+    ihdr[8..13].copy_from_slice(&[8, 2, 0, 0, 0]);
     png_chunk(&mut out, b"IHDR", &ihdr);
 
-    // IDAT: a zlib stream of stored DEFLATE blocks. Each scanline is
-    // one filter byte (0 = none) followed by the raw RGB bytes.
-    let stride = w * 3;
-    let mut raw = Vec::with_capacity(h * (stride + 1));
-    for y in 0..h {
-        raw.push(0u8);
-        raw.extend_from_slice(&rgb[y * stride..(y + 1) * stride]);
+    // IDAT, streamed: length, name, then the zlib stream written
+    // block by block directly from the scanlines, then CRC over
+    // name+data (computed over the bytes already in `out`).
+    out.extend_from_slice(&(idat_len as u32).to_be_bytes());
+    let crc_start = out.len();
+    out.extend_from_slice(b"IDAT");
+    out.extend_from_slice(&[0x78, 0x01]); // zlib header, no compression
+    let mut adler = Adler::new();
+    if raw_len == 0 {
+        out.extend_from_slice(&[1, 0, 0, 0xff, 0xff]);
+    } else {
+        // Walk the virtual raw stream (filter byte, row, filter
+        // byte, row, ...) emitting stored blocks of <= 65535 bytes.
+        // `pos` is the offset in that virtual stream.
+        let mut pos = 0usize;
+        while pos < raw_len {
+            let n = (raw_len - pos).min(65535);
+            let last = pos + n >= raw_len;
+            out.push(if last { 1 } else { 0 }); // BFINAL, BTYPE=00
+            out.extend_from_slice(&(n as u16).to_le_bytes());
+            out.extend_from_slice(&(!(n as u16)).to_le_bytes());
+            let mut written = 0usize;
+            while written < n {
+                let p = pos + written;
+                let row = p / (stride + 1);
+                let col = p % (stride + 1);
+                if col == 0 {
+                    out.push(0u8);
+                    adler.update(&[0u8]);
+                    written += 1;
+                } else {
+                    let take = (stride + 1 - col).min(n - written);
+                    let src = row * stride + (col - 1);
+                    let slice = &rgb[src..src + take];
+                    out.extend_from_slice(slice);
+                    adler.update(slice);
+                    written += take;
+                }
+            }
+            pos += n;
+        }
     }
-    let mut z = Vec::with_capacity(raw.len() + raw.len() / 65535 * 5 + 6);
-    z.extend_from_slice(&[0x78, 0x01]); // zlib header, no compression
-    let mut off = 0;
-    while off < raw.len() {
-        let n = (raw.len() - off).min(65535);
-        let last = off + n >= raw.len();
-        z.push(if last { 1 } else { 0 }); // BFINAL, BTYPE=00 (stored)
-        z.extend_from_slice(&(n as u16).to_le_bytes());
-        z.extend_from_slice(&(!(n as u16)).to_le_bytes());
-        z.extend_from_slice(&raw[off..off + n]);
-        off += n;
-    }
-    if raw.is_empty() {
-        // Degenerate 0-height image: one empty final stored block.
-        z.extend_from_slice(&[1, 0, 0, 0xff, 0xff]);
-    }
-    z.extend_from_slice(&adler32(&raw).to_be_bytes());
-    png_chunk(&mut out, b"IDAT", &z);
+    out.extend_from_slice(&adler.finish().to_be_bytes());
+    let crc = crc32(&out[crc_start..]);
+    out.extend_from_slice(&crc.to_be_bytes());
 
     png_chunk(&mut out, b"IEND", &[]);
     out
@@ -337,6 +442,59 @@ pub fn keysym_to_vk(keysym: u32) -> Option<u16> {
     }
 }
 
+/// Validate one input event against the captured screen size without
+/// injecting it. Buttons 1-3 are left/middle/right, 4/5 are wheel
+/// up/down (audit M4/M13).
+pub fn validate_input(
+    screen_size: Option<(u16, u16)>,
+    kind: u8,
+    x: u16,
+    y: u16,
+    key: u32,
+    pressed: u8,
+) -> Result<(), String> {
+    let (width, height) = match screen_size {
+        Some(s) => s,
+        None => return Err("desktop session has not reported its screen size yet".to_string()),
+    };
+    match kind {
+        0 | 1 => {
+            if x >= width || y >= height {
+                return Err(format!(
+                    "input at {},{} is outside the {}x{} screen; ignored",
+                    x, y, width, height
+                ));
+            }
+        }
+        2 => {}
+        _ => return Err(format!("unknown input kind {}", kind)),
+    }
+    if kind == 1 && !(1..=5).contains(&key) {
+        return Err(format!("unknown mouse button {}", key));
+    }
+    if pressed > 1 {
+        return Err(format!("bad pressed flag {}", pressed));
+    }
+    Ok(())
+}
+
+/// Validate one input event against the screen size the client last
+/// captured, then inject it (in-process; the client normally routes
+/// input through the helper process instead — see [`DesktopService`]).
+/// Out-of-range coordinates, unknown kinds, and unknown buttons/keys
+/// are dropped with an error — never clamped, never executed.
+pub fn handle_input(
+    screen_size: Option<(u16, u16)>,
+    kind: u8,
+    x: u16,
+    y: u16,
+    key: u32,
+    pressed: u8,
+) -> Result<(), String> {
+    validate_input(screen_size, kind, x, y, key, pressed)?;
+    platform::inject_input(kind, x, y, key, pressed)
+}
+
 // ---------------------------------------------------------------------------
 // Linux screen capture + input injection via X11 (raw FFI to libX11)
 // and XTest (raw FFI to libXtst).
@@ -349,6 +507,11 @@ pub fn keysym_to_vk(keysym: u32) -> Option<u16> {
 // verified live on this machine) silently ignore the button ones.
 // Runtime dependency on Linux: libXtst.so.6 (present on virtually
 // every X11 desktop; `apt install libxtst6`).
+//
+// This code runs inside the `desktop-helper` child process (see the
+// module docs), so even an unrecoverable X IO error only ends the
+// helper. On top of that, a recording XSetErrorHandler is installed
+// so ordinary protocol errors fail one call instead of exiting.
 // ---------------------------------------------------------------------------
 
 #[cfg(target_os = "linux")]
@@ -357,8 +520,8 @@ mod platform {
     use crate::protocol::Frame;
     use std::os::raw::{c_char, c_int, c_uchar, c_uint, c_ulong, c_void};
     use std::ptr;
-    use std::sync::mpsc::Receiver;
-    use tokio::sync::mpsc::UnboundedSender;
+    use std::sync::atomic::{AtomicU8, Ordering};
+    use std::sync::mpsc::{Receiver, SyncSender};
 
     type Display = c_void;
     type Window = c_ulong;
@@ -389,9 +552,24 @@ mod platform {
         blue_mask: c_ulong,
     }
 
+    /// XErrorEvent (Xlib.h), only the fields the handler reads.
+    #[repr(C)]
+    struct XErrorEvent {
+        type_: c_int,
+        display: *mut Display,
+        resource_id: c_ulong,
+        serial: c_ulong,
+        error_code: c_uchar,
+        request_code: c_uchar,
+        minor_code: c_uchar,
+    }
+
+    type XErrorHandler = extern "C" fn(*mut Display, *mut XErrorEvent) -> c_int;
+
     #[link(name = "X11")]
     extern "C" {
         fn XInitThreads() -> c_int;
+        fn XSetErrorHandler(handler: Option<XErrorHandler>) -> Option<XErrorHandler>;
         fn XOpenDisplay(display_name: *const c_char) -> *mut Display;
         fn XCloseDisplay(display: *mut Display) -> c_int;
         fn XDefaultScreen(display: *mut Display) -> c_int;
@@ -410,6 +588,7 @@ mod platform {
         ) -> *mut XImage;
         fn XDestroyImage(image: *mut XImage) -> c_int;
         fn XFlush(display: *mut Display) -> c_int;
+        fn XSync(display: *mut Display, discard: c_int) -> c_int;
         fn XKeysymToKeycode(display: *mut Display, keysym: KeySym) -> c_uchar;
     }
 
@@ -438,10 +617,36 @@ mod platform {
         ) -> c_int;
     }
 
+    /// Last X protocol error code seen by the error handler (0 =
+    /// none since it was last cleared). Xlib's default handler
+    /// prints and calls exit(); ours records and returns, so a
+    /// BadMatch from a resolution change fails one frame instead of
+    /// killing the process (audit H6). The X *IO* error handler is
+    /// deliberately left at the default: it must not return, and
+    /// this code runs in the helper child process precisely so that
+    /// exit is survivable.
+    static LAST_X_ERROR: AtomicU8 = AtomicU8::new(0);
+
+    extern "C" fn record_x_error(_display: *mut Display, event: *mut XErrorEvent) -> c_int {
+        if !event.is_null() {
+            let code = unsafe { (*event).error_code };
+            LAST_X_ERROR.store(code, Ordering::SeqCst);
+        }
+        0
+    }
+
+    fn take_x_error() -> u8 {
+        LAST_X_ERROR.swap(0, Ordering::SeqCst)
+    }
+
     /// Xlib is not thread-safe unless XInitThreads was called first,
     /// and this process opens displays from several threads at once
     /// (one capture loop per desktop session, plus input injection).
-    /// Call once, before any other Xlib call.
+    /// Call once, before any other Xlib call. The return value is
+    /// checked (audit L4): if it reports failure, `X_LOCK` below
+    /// still serialises every call, which is what actually keeps us
+    /// safe; the warning just records that per-display locking is
+    /// unavailable.
     ///
     /// XInitThreads alone does NOT save this process. It only
     /// serializes access per Display; XOpenDisplay / XCloseDisplay
@@ -462,15 +667,19 @@ mod platform {
     /// process is inside Xlib at any moment, and input injection
     /// reuses one shared display (`INPUT_DISPLAY`) instead of
     /// opening + closing one per event. Every Xlib call in this
-    /// module runs with the lock held; the lock is never held
-    /// across a frame encode or a network send, only across the
-    /// individual X call batches, so capture (a few ms per frame)
-    /// and input (sub-ms per event) never starve each other.
+    /// module runs with the lock held; the lock is never held across
+    /// a frame encode, a network send, or the pixel conversion
+    /// (only across the X calls and the raw pixel copy), so capture
+    /// (a few ms per frame) and input (sub-ms per event) never
+    /// starve each other.
     static INIT_THREADS: std::sync::Once = std::sync::Once::new();
 
     fn ensure_threads_init() {
         INIT_THREADS.call_once(|| unsafe {
-            XInitThreads();
+            if XInitThreads() == 0 {
+                tracing::warn!("XInitThreads failed; relying on the process-wide X lock alone");
+            }
+            XSetErrorHandler(Some(record_x_error));
         });
     }
 
@@ -488,15 +697,14 @@ mod platform {
     }
 
     /// One display connection shared by every input injection,
-    /// opened lazily under `X_LOCK` and never closed: opening +
-    /// closing a display per input event is the churn that crashed
-    /// the process. The connection is stored as a plain address
-    /// (`usize`, not a raw pointer) so the static stays `Sync`; the
-    /// address is only ever turned back into a pointer and used
-    /// while `X_LOCK` is held, so injection can never run
-    /// concurrently with a capture thread's X calls either. The
-    /// process exit reclaims the connection; there is nothing to
-    /// close it for.
+    /// opened lazily under `X_LOCK`. Opening + closing a display
+    /// per input event is the churn that crashed the process. The
+    /// connection is stored as a plain address (`usize`, not a raw
+    /// pointer) so the static stays `Sync`; the address is only
+    /// ever turned back into a pointer and used while `X_LOCK` is
+    /// held. If an injection reports an X error, the display is
+    /// closed and forgotten so the next event reopens a fresh
+    /// connection instead of reusing a dead one forever (audit H6).
     static INPUT_DISPLAY: std::sync::Mutex<Option<usize>> = std::sync::Mutex::new(None);
 
     /// Open the display named by $DISPLAY. Caller must hold
@@ -511,13 +719,6 @@ mod platform {
         } else {
             Ok(d)
         }
-    }
-
-    /// Open the display named by $DISPLAY, taking `X_LOCK` for the
-    /// open itself. Err(String) when there is no display.
-    fn open_display() -> Result<*mut Display, String> {
-        let _guard = x_lock();
-        open_display_locked()
     }
 
     /// The shared input display, opening it on first use. Caller
@@ -535,6 +736,18 @@ mod platform {
         Ok(d)
     }
 
+    /// Forget (and close) the shared input display after an error.
+    /// Caller must hold `X_LOCK`.
+    fn drop_input_display() {
+        let mut slot = INPUT_DISPLAY.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(addr) = slot.take() {
+            let d = addr as *mut Display;
+            if !d.is_null() {
+                unsafe { XCloseDisplay(d) };
+            }
+        }
+    }
+
     fn mask_shift(mask: c_ulong) -> u32 {
         if mask == 0 {
             return 0;
@@ -542,83 +755,157 @@ mod platform {
         mask.trailing_zeros()
     }
 
-    /// Convert one XGetImage pixel buffer to RGB24. Handles 32-bit
-    /// (BGRX/BGRA) and 24-bit (BGR) ZPixmap images, reading the colour
-    /// masks instead of assuming a byte order.
-    fn image_to_rgb(img: &XImage) -> Vec<u8> {
-        let w = img.width as usize;
-        let h = img.height as usize;
-        let mut rgb = vec![0u8; w * h * 3];
-        if w == 0 || h == 0 || img.data.is_null() {
-            return rgb;
-        }
-        let r_shift = mask_shift(img.red_mask);
-        let g_shift = mask_shift(img.green_mask);
-        let b_shift = mask_shift(img.blue_mask);
-        let bytes_per_line = img.bytes_per_line as usize;
-        unsafe {
-            if img.bits_per_pixel == 32 {
-                let data = img.data as *const u8;
-                for y in 0..h {
-                    for x in 0..w {
-                        let px = ptr::read_unaligned(data.add(y * bytes_per_line + x * 4) as *const u32);
-                        let o = (y * w + x) * 3;
-                        rgb[o] = ((px & img.red_mask as u32) >> r_shift) as u8;
-                        rgb[o + 1] = ((px & img.green_mask as u32) >> g_shift) as u8;
-                        rgb[o + 2] = ((px & img.blue_mask as u32) >> b_shift) as u8;
-                    }
-                }
-            } else if img.bits_per_pixel == 24 {
-                let data = img.data as *const u8;
-                for y in 0..h {
-                    for x in 0..w {
-                        let p = data.add(y * bytes_per_line + x * 3);
-                        // 24-bit X images store B, G, R on little-endian.
-                        let b = ptr::read(p);
-                        let g = ptr::read(p.add(1));
-                        let r = ptr::read(p.add(2));
-                        let o = (y * w + x) * 3;
-                        rgb[o] = r;
-                        rgb[o + 1] = g;
-                        rgb[o + 2] = b;
-                    }
-                }
-            }
-            // Any other depth: leave the frame black; the loop logs it.
-        }
-        rgb
+    /// One grabbed frame's raw pixels, copied out of Xlib memory
+    /// while `X_LOCK` was held. Conversion to RGB24 happens after
+    /// the lock is dropped (audit L4).
+    struct RawImage {
+        width: u32,
+        height: u32,
+        bits_per_pixel: i32,
+        bytes_per_line: usize,
+        red_mask: u64,
+        green_mask: u64,
+        blue_mask: u64,
+        data: Vec<u8>,
     }
 
-    /// The capture loop. Runs on a blocking thread: opens the display,
-    /// reports the screen size (ack first, so the operator knows the
-    /// size before the first frame), then grabs + encodes + sends
-    /// frames at the configured rate until the stop channel fires or
-    /// the display goes away. Always ends by sending DesktopStop so
-    /// the operator exits cleanly instead of hanging.
+    /// Convert raw X pixels to RGB24, checking every dimension and
+    /// stride before touching the buffer (audit L4: the old version
+    /// trusted Xlib's geometry blindly). Handles 32-bit (BGRX/BGRA)
+    /// and 24-bit (BGR) ZPixmap images, reading the colour masks
+    /// instead of assuming a byte order.
+    fn image_to_rgb(img: &RawImage) -> Result<Vec<u8>, String> {
+        let w = img.width as usize;
+        let h = img.height as usize;
+        if w == 0 || h == 0 || w > u16::MAX as usize || h > u16::MAX as usize {
+            return Err(format!("implausible screen geometry {}x{}", w, h));
+        }
+        let bytes_per_pixel = match img.bits_per_pixel {
+            32 => 4usize,
+            24 => 3usize,
+            other => return Err(format!("unsupported pixel depth {}bpp", other)),
+        };
+        if img.bytes_per_line < w * bytes_per_pixel {
+            return Err(format!(
+                "bytes_per_line {} too small for width {} at {}bpp",
+                img.bytes_per_line, w, img.bits_per_pixel
+            ));
+        }
+        let needed = img
+            .bytes_per_line
+            .checked_mul(h)
+            .ok_or_else(|| "frame size overflow".to_string())?;
+        if img.data.len() < needed {
+            return Err(format!(
+                "pixel buffer {} bytes, need {}",
+                img.data.len(),
+                needed
+            ));
+        }
+        let rgb_len = w
+            .checked_mul(h)
+            .and_then(|n| n.checked_mul(3))
+            .ok_or_else(|| "frame size overflow".to_string())?;
+        let mut rgb = vec![0u8; rgb_len];
+        let r_shift = mask_shift(img.red_mask as c_ulong);
+        let g_shift = mask_shift(img.green_mask as c_ulong);
+        let b_shift = mask_shift(img.blue_mask as c_ulong);
+        if img.bits_per_pixel == 32 {
+            for y in 0..h {
+                let row = &img.data[y * img.bytes_per_line..];
+                for x in 0..w {
+                    let px = u32::from_ne_bytes([
+                        row[x * 4],
+                        row[x * 4 + 1],
+                        row[x * 4 + 2],
+                        row[x * 4 + 3],
+                    ]);
+                    let o = (y * w + x) * 3;
+                    rgb[o] = ((px & img.red_mask as u32) >> r_shift) as u8;
+                    rgb[o + 1] = ((px & img.green_mask as u32) >> g_shift) as u8;
+                    rgb[o + 2] = ((px & img.blue_mask as u32) >> b_shift) as u8;
+                }
+            }
+        } else {
+            for y in 0..h {
+                let row = &img.data[y * img.bytes_per_line..];
+                for x in 0..w {
+                    // 24-bit X images store B, G, R on little-endian.
+                    let o = (y * w + x) * 3;
+                    rgb[o] = row[x * 3 + 2];
+                    rgb[o + 1] = row[x * 3 + 1];
+                    rgb[o + 2] = row[x * 3];
+                }
+            }
+        }
+        Ok(rgb)
+    }
+
+    /// The capture loop. Runs on a blocking thread inside the
+    /// helper process: opens the display, reports the screen size
+    /// (ack first, so the operator knows the size before the first
+    /// frame), then grabs + encodes + sends frames at the
+    /// configured rate until the stop channel fires or the display
+    /// goes away. Always ends by sending DesktopStop so the
+    /// operator exits cleanly instead of hanging.
+    ///
+    /// `tx` is a bounded sync channel: frames are `try_send` (a
+    /// full queue drops the frame — the newest frame is the one
+    /// that matters), ack/stop use a blocking send so they are
+    /// never dropped. A panic anywhere in the loop is caught and
+    /// turned into the same DesktopStop cleanup (audit L4).
     pub fn capture_loop(
-        tx: UnboundedSender<Frame>,
+        tx: SyncSender<Frame>,
         session_id: u32,
         cfg: DesktopConfig,
         screen_size: std::sync::Arc<std::sync::Mutex<Option<(u16, u16)>>>,
         stop: Receiver<()>,
     ) {
-        let display = match open_display() {
-            Ok(d) => d,
-            Err(e) => {
-                let _ = tx.send(Frame::DesktopStartAck {
-                    session_id,
-                    ok: false,
-                    message: e,
-                    width: 0,
-                    height: 0,
-                });
-                let _ = tx.send(Frame::DesktopStop { session_id });
-                return;
+        let tx2 = tx.clone();
+        let size2 = screen_size.clone();
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            capture_loop_inner(tx, session_id, cfg, screen_size, stop)
+        }));
+        if result.is_err() {
+            tracing::error!(
+                "desktop session {}: capture loop panicked; stopping",
+                session_id
+            );
+            if let Ok(mut size) = size2.lock() {
+                *size = None;
+            }
+            let _ = tx2.send(Frame::DesktopStop { session_id });
+        }
+    }
+
+    fn capture_loop_inner(
+        tx: SyncSender<Frame>,
+        session_id: u32,
+        cfg: DesktopConfig,
+        screen_size: std::sync::Arc<std::sync::Mutex<Option<(u16, u16)>>>,
+        stop: Receiver<()>,
+    ) {
+        let display = {
+            let _guard = x_lock();
+            match open_display_locked() {
+                Ok(d) => d,
+                Err(e) => {
+                    drop(_guard);
+                    let _ = tx.send(Frame::DesktopStartAck {
+                        session_id,
+                        ok: false,
+                        message: e,
+                        width: 0,
+                        height: 0,
+                    });
+                    let _ = tx.send(Frame::DesktopStop { session_id });
+                    return;
+                }
             }
         };
         // The screen-size queries are X calls too: run them under
-        // the lock, in the same batch as the open.
-        let (_screen, root, width, height) = {
+        // the lock.
+        let (screen, root, width, height) = {
             let _guard = x_lock();
             let screen = unsafe { XDefaultScreen(display) };
             let root = unsafe { XDefaultRootWindow(display) };
@@ -626,11 +913,14 @@ mod platform {
             let height = unsafe { XDisplayHeight(display, screen) };
             (screen, root, width, height)
         };
-        if width <= 0 || height <= 0 {
+        if width <= 0 || height <= 0 || width > u16::MAX as c_int || height > u16::MAX as c_int {
             let _ = tx.send(Frame::DesktopStartAck {
                 session_id,
                 ok: false,
-                message: "display reports a zero-size screen".to_string(),
+                message: format!(
+                    "display reports an implausible screen size {}x{}",
+                    width, height
+                ),
                 width: 0,
                 height: 0,
             });
@@ -664,55 +954,140 @@ mod platform {
 
         let interval = cfg.frame_interval();
         let mut seq: u32 = 0;
+        let mut cur_w = width;
+        let mut cur_h = height;
         loop {
             // Wait for the next tick, or stop early.
             match stop.recv_timeout(interval) {
                 Ok(()) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
             }
-            let img = {
+            // Re-query the geometry every frame (audit H6): a
+            // resolution change must not leave us grabbing with
+            // stale dimensions (BadMatch) or validating input
+            // against a size that no longer exists.
+            let (w_now, h_now) = {
                 let _guard = x_lock();
-                unsafe {
+                (unsafe { XDisplayWidth(display, screen) }, unsafe {
+                    XDisplayHeight(display, screen)
+                })
+            };
+            if w_now <= 0 || h_now <= 0 || w_now > u16::MAX as c_int || h_now > u16::MAX as c_int {
+                tracing::info!(
+                    "desktop session {}: screen size became {}x{}; stopping",
+                    session_id,
+                    w_now,
+                    h_now
+                );
+                break;
+            }
+            if (w_now, h_now) != (cur_w, cur_h) {
+                tracing::info!(
+                    "desktop session {}: screen size changed {}x{} -> {}x{}",
+                    session_id,
+                    cur_w,
+                    cur_h,
+                    w_now,
+                    h_now
+                );
+                cur_w = w_now;
+                cur_h = h_now;
+                let mut size = screen_size.lock().unwrap();
+                *size = Some((cur_w as u16, cur_h as u16));
+            }
+            // Grab + copy the raw pixels out under the lock; the
+            // conversion and encode run after it is dropped.
+            let raw = {
+                let _guard = x_lock();
+                let _ = take_x_error();
+                let img = unsafe {
                     XGetImage(
                         display,
                         root,
                         0,
                         0,
-                        width as c_uint,
-                        height as c_uint,
+                        cur_w as c_uint,
+                        cur_h as c_uint,
                         ALL_PLANES,
                         Z_PIXMAP,
                     )
+                };
+                if img.is_null() {
+                    let code = take_x_error();
+                    tracing::info!(
+                        "desktop session {}: XGetImage failed (X error {}); stopping",
+                        session_id,
+                        code
+                    );
+                    break;
+                }
+                let (iw, ih, bpp, bpl, rm, gm, bm, data_ptr) = unsafe {
+                    (
+                        (*img).width,
+                        (*img).height,
+                        (*img).bits_per_pixel,
+                        (*img).bytes_per_line,
+                        (*img).red_mask,
+                        (*img).green_mask,
+                        (*img).blue_mask,
+                        (*img).data,
+                    )
+                };
+                let copied = if iw > 0 && ih > 0 && bpl > 0 && !data_ptr.is_null() {
+                    let len = (bpl as usize).checked_mul(ih as usize);
+                    match len {
+                        Some(len) if len <= 512 * 1024 * 1024 => {
+                            let slice =
+                                unsafe { std::slice::from_raw_parts(data_ptr as *const u8, len) };
+                            Some(RawImage {
+                                width: iw as u32,
+                                height: ih as u32,
+                                bits_per_pixel: bpp,
+                                bytes_per_line: bpl as usize,
+                                red_mask: rm as u64,
+                                green_mask: gm as u64,
+                                blue_mask: bm as u64,
+                                data: slice.to_vec(),
+                            })
+                        }
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
+                unsafe { XDestroyImage(img) };
+                match copied {
+                    Some(r) => r,
+                    None => {
+                        tracing::info!(
+                            "desktop session {}: XGetImage returned implausible geometry {}x{} bpp {} bpl {}; skipping frame",
+                            session_id, iw, ih, bpp, bpl
+                        );
+                        continue;
+                    }
                 }
             };
-            if img.is_null() {
-                tracing::info!("desktop session {}: XGetImage failed; stopping", session_id);
-                break;
-            }
-            // Convert + destroy under the same lock hold: the pixels
-            // live in Xlib-allocated memory until XDestroyImage frees
-            // them, so no other thread may be inside Xlib meanwhile.
-            // Encoding (pure Rust) happens after the lock is dropped.
-            let (w, h, bpp, rgb) = {
-                let _guard = x_lock();
-                let (w, h, bpp) =
-                    unsafe { ((*img).width, (*img).height, (*img).bits_per_pixel) };
-                let rgb = image_to_rgb(unsafe { &*img });
-                unsafe { XDestroyImage(img) };
-                (w, h, bpp, rgb)
+            let rgb = match image_to_rgb(&raw) {
+                Ok(rgb) => rgb,
+                Err(e) => {
+                    tracing::info!("desktop session {}: {}; skipping frame", session_id, e);
+                    continue;
+                }
             };
-            if bpp != 24 && bpp != 32 {
-                tracing::info!(
-                    "desktop session {}: unsupported pixel depth {}bpp; skipping frame",
-                    session_id,
-                    bpp
-                );
-                continue;
-            }
-            let encoded = match super::encode_frame(cfg.format, cfg.quality, w as u16, h as u16, &rgb) {
+            let encoded = match super::encode_frame(
+                cfg.format,
+                cfg.quality,
+                raw.width as u16,
+                raw.height as u16,
+                &rgb,
+            ) {
                 Ok(b) => b,
                 Err(e) => {
-                    tracing::info!("desktop session {}: encode failed: {}; stopping", session_id, e);
+                    tracing::info!(
+                        "desktop session {}: encode failed: {}; stopping",
+                        session_id,
+                        e
+                    );
                     break;
                 }
             };
@@ -731,14 +1106,18 @@ mod platform {
             let frame = Frame::DesktopFrame {
                 session_id,
                 seq,
-                width: w as u16,
-                height: h as u16,
+                width: raw.width as u16,
+                height: raw.height as u16,
                 format: cfg.format as u8,
                 data: encoded,
             };
             seq = seq.wrapping_add(1);
-            if tx.send(frame).is_err() {
-                break; // Operator / control channel is gone.
+            // Latest-frame policy: if the parent is behind, drop
+            // this frame instead of queueing stale screen data.
+            match tx.try_send(frame) {
+                Ok(()) => {}
+                Err(std::sync::mpsc::TrySendError::Full(_)) => {}
+                Err(std::sync::mpsc::TrySendError::Disconnected(_)) => break,
             }
         }
         {
@@ -755,28 +1134,26 @@ mod platform {
 
     /// Inject one validated input event into the local X session via
     /// XTest, so the event is indistinguishable from real hardware
-    /// input. Coordinates were already checked against the screen size
-    /// by the caller.
+    /// input. Coordinates were already checked against the screen
+    /// size by the caller. Button events move the pointer to (x, y)
+    /// first (audit M4: the old code clicked wherever the pointer
+    /// happened to be). Buttons 4/5 are wheel up/down: one notch is
+    /// a press+release pair, triggered by `pressed = 1` only.
     ///
     /// All X calls here run under `X_LOCK`, on the one shared input
     /// display (`input_display()`): an earlier version opened and
     /// closed a fresh display per event, and concurrent opens from
     /// throwaway threads corrupted the heap and killed the process
-    /// (see the `INIT_THREADS` comment and TESTING.md). The shared
-    /// display is never closed. As a side effect this also fixes the
-    /// dropped-keypress flakiness noted in TESTING.md: key down/up
-    /// halves can no longer land on different display connections.
-    /// (An earlier version used XSendEvent here; it was replaced
-    /// because several toolkits — Tk included — silently ignore
-    /// synthetic button events. The XSendEvent attempt is
-    /// documented in the test record, not kept as a fallback.)
+    /// (see the `INIT_THREADS` comment and TESTING.md). If the X
+    /// server reports an error for the event, the shared display is
+    /// dropped so the next event reopens it.
     pub fn inject_input(kind: u8, x: u16, y: u16, key: u32, pressed: u8) -> Result<(), String> {
         // Validate everything that needs no display first, so a bad
         // event never touches X at all.
         match kind {
             0 | 2 => {}
             1 => {
-                if !(1..=3).contains(&key) {
+                if !(1..=5).contains(&key) {
                     return Err(format!("unknown mouse button {}", key));
                 }
             }
@@ -786,22 +1163,40 @@ mod platform {
         let _guard = x_lock();
         let display = input_display()?;
         let screen = unsafe { XDefaultScreen(display) };
+        let _ = take_x_error();
         let result = (|| -> Result<(), String> {
             match kind {
                 0 => {
-                    // Mouse move: fake a pointer motion event.
-                    let ok = unsafe {
-                        XTestFakeMotionEvent(display, screen, x as c_int, y as c_int, 0)
-                    };
+                    let ok =
+                        unsafe { XTestFakeMotionEvent(display, screen, x as c_int, y as c_int, 0) };
                     if ok == 0 {
                         return Err("XTestFakeMotionEvent failed".to_string());
                     }
                     Ok(())
                 }
                 1 => {
-                    // Mouse button: fake a press/release. The server
-                    // delivers it to the window under the pointer, as
-                    // if the button had really been pressed there.
+                    // Move first, then the button: the click must
+                    // land at (x, y), not at the pointer's old spot.
+                    let ok =
+                        unsafe { XTestFakeMotionEvent(display, screen, x as c_int, y as c_int, 0) };
+                    if ok == 0 {
+                        return Err("XTestFakeMotionEvent failed".to_string());
+                    }
+                    if key >= 4 {
+                        // Wheel: one notch per pressed=1 event.
+                        if pressed == 0 {
+                            return Ok(());
+                        }
+                        for is_press in [1, 0] {
+                            let ok = unsafe {
+                                XTestFakeButtonEvent(display, key as c_uint, is_press, 0)
+                            };
+                            if ok == 0 {
+                                return Err("XTestFakeButtonEvent failed".to_string());
+                            }
+                        }
+                        return Ok(());
+                    }
                     let ok = unsafe {
                         XTestFakeButtonEvent(display, key as c_uint, pressed as c_int, 0)
                     };
@@ -811,9 +1206,6 @@ mod platform {
                     Ok(())
                 }
                 2 => {
-                    // Key: map the keysym to a keycode, then fake a
-                    // press/release. The server delivers it to the
-                    // window that has the keyboard focus.
                     let keycode = unsafe { XKeysymToKeycode(display, key as KeySym) };
                     if keycode == 0 {
                         return Err(format!("no keycode for keysym {:#x}", key));
@@ -826,12 +1218,23 @@ mod platform {
                     }
                     Ok(())
                 }
-                // Unreachable: validated above.
                 _ => Err(format!("unknown input kind {}", kind)),
             }
         })();
         unsafe {
             XFlush(display);
+            // XSync forces any pending protocol error to be
+            // delivered to the handler now, while we can still
+            // attribute it to this event and reopen the display.
+            XSync(display, 0);
+        }
+        let code = take_x_error();
+        if code != 0 {
+            drop_input_display();
+            return Err(format!(
+                "X error {} injecting input; input display will be reopened",
+                code
+            ));
         }
         result
     }
@@ -843,7 +1246,8 @@ mod platform {
 // Same structure as the Linux side: grab the screen with GDI (BitBlt
 // into a 24-bit top-down DIB), encode, send; inject input with
 // SendInput. This code is cross-compiled on Linux in this repo and
-// has NOT been run on Windows yet — see TESTING.md.
+// has NOT been run on Windows yet — see TESTING.md. It runs inside
+// the `desktop-helper` child process like the Linux side.
 // ---------------------------------------------------------------------------
 
 #[cfg(windows)]
@@ -851,8 +1255,7 @@ mod platform {
     use super::DesktopConfig;
     use crate::protocol::Frame;
     use std::os::raw::{c_int, c_uint, c_void};
-    use std::sync::mpsc::Receiver;
-    use tokio::sync::mpsc::UnboundedSender;
+    use std::sync::mpsc::{Receiver, SyncSender};
 
     type HWND = *mut c_void;
     type HDC = *mut c_void;
@@ -876,6 +1279,8 @@ mod platform {
     const MOUSEEVENTF_RIGHTUP: u32 = 0x0010;
     const MOUSEEVENTF_MIDDLEDOWN: u32 = 0x0020;
     const MOUSEEVENTF_MIDDLEUP: u32 = 0x0040;
+    const MOUSEEVENTF_WHEEL: u32 = 0x0800;
+    const WHEEL_DELTA: i32 = 120;
     const KEYEVENTF_KEYUP: u32 = 0x0002;
 
     #[repr(C)]
@@ -926,11 +1331,45 @@ mod platform {
         keyboard: KeybdInput,
     }
 
+    /// INPUT (winuser.h). No explicit padding field: `repr(C)`
+    /// inserts the 4-byte pad before the union on 64-bit (where the
+    /// union's `usize` forces 8-byte alignment) and none on 32-bit,
+    /// which is exactly the C layout on both (audit L4).
     #[repr(C)]
     struct Input {
         type_: u32,
-        _pad: u32,
         u: InputUnion,
+    }
+
+    fn mouse_input(dx: i32, dy: i32, mouse_data: u32, dw_flags: u32) -> Input {
+        Input {
+            type_: INPUT_MOUSE,
+            u: InputUnion {
+                mouse: MouseInput {
+                    dx,
+                    dy,
+                    mouse_data,
+                    dw_flags,
+                    time: 0,
+                    dw_extra_info: 0,
+                },
+            },
+        }
+    }
+
+    fn key_input(w_vk: u16, dw_flags: u32) -> Input {
+        Input {
+            type_: INPUT_KEYBOARD,
+            u: InputUnion {
+                keyboard: KeybdInput {
+                    w_vk,
+                    w_scan: 0,
+                    dw_flags,
+                    time: 0,
+                    dw_extra_info: 0,
+                },
+            },
+        }
     }
 
     #[link(name = "user32")]
@@ -975,8 +1414,12 @@ mod platform {
         unsafe {
             let width = GetSystemMetrics(SM_CXSCREEN);
             let height = GetSystemMetrics(SM_CYSCREEN);
-            if width <= 0 || height <= 0 {
-                return Err("display reports a zero-size screen".to_string());
+            if width <= 0 || height <= 0 || width > u16::MAX as c_int || height > u16::MAX as c_int
+            {
+                return Err(format!(
+                    "display reports an implausible screen size {}x{}",
+                    width, height
+                ));
             }
             let screen_dc = GetDC(std::ptr::null_mut());
             if screen_dc.is_null() {
@@ -1051,7 +1494,31 @@ mod platform {
     }
 
     pub fn capture_loop(
-        tx: UnboundedSender<Frame>,
+        tx: SyncSender<Frame>,
+        session_id: u32,
+        cfg: DesktopConfig,
+        screen_size: std::sync::Arc<std::sync::Mutex<Option<(u16, u16)>>>,
+        stop: Receiver<()>,
+    ) {
+        let tx2 = tx.clone();
+        let size2 = screen_size.clone();
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            capture_loop_inner(tx, session_id, cfg, screen_size, stop)
+        }));
+        if result.is_err() {
+            tracing::error!(
+                "desktop session {}: capture loop panicked; stopping",
+                session_id
+            );
+            if let Ok(mut size) = size2.lock() {
+                *size = None;
+            }
+            let _ = tx2.send(Frame::DesktopStop { session_id });
+        }
+    }
+
+    fn capture_loop_inner(
+        tx: SyncSender<Frame>,
         session_id: u32,
         cfg: DesktopConfig,
         screen_size: std::sync::Arc<std::sync::Mutex<Option<(u16, u16)>>>,
@@ -1103,14 +1570,26 @@ mod platform {
             let (w, h, rgb) = match grab_screen() {
                 Ok(v) => v,
                 Err(e) => {
-                    tracing::info!("desktop session {}: capture failed: {}; stopping", session_id, e);
+                    tracing::info!(
+                        "desktop session {}: capture failed: {}; stopping",
+                        session_id,
+                        e
+                    );
                     break;
                 }
             };
+            {
+                let mut size = screen_size.lock().unwrap();
+                *size = Some((w, h));
+            }
             let encoded = match super::encode_frame(cfg.format, cfg.quality, w, h, &rgb) {
                 Ok(b) => b,
                 Err(e) => {
-                    tracing::info!("desktop session {}: encode failed: {}; stopping", session_id, e);
+                    tracing::info!(
+                        "desktop session {}: encode failed: {}; stopping",
+                        session_id,
+                        e
+                    );
                     break;
                 }
             };
@@ -1133,8 +1612,10 @@ mod platform {
                 data: encoded,
             };
             seq = seq.wrapping_add(1);
-            if tx.send(frame).is_err() {
-                break;
+            match tx.try_send(frame) {
+                Ok(()) => {}
+                Err(std::sync::mpsc::TrySendError::Full(_)) => {}
+                Err(std::sync::mpsc::TrySendError::Disconnected(_)) => break,
             }
         }
         {
@@ -1147,105 +1628,62 @@ mod platform {
 
     pub fn inject_input(kind: u8, x: u16, y: u16, key: u32, pressed: u8) -> Result<(), String> {
         match kind {
-                0 => {
-                    // Mouse move: absolute coordinates, 0..65535.
-                    let (w, h) = screen_dims();
-                    let dx = (x as i32 * 65535 / w.max(1) as i32) as i32;
-                    let dy = (y as i32 * 65535 / h.max(1) as i32) as i32;
-                    let input = Input {
-                        type_: INPUT_MOUSE,
-                        _pad: 0,
-                        u: InputUnion {
-                            mouse: MouseInput {
-                                dx,
-                                dy,
-                                mouse_data: 0,
-                                dw_flags: MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE,
-                                time: 0,
-                                dw_extra_info: 0,
-                            },
-                        },
-                    };
-                    send_one(&input)
-                }
-                1 => {
-                    // Mouse button: move first, then press/release.
-                    let (w, h) = screen_dims();
-                    let dx = (x as i32 * 65535 / w.max(1) as i32) as i32;
-                    let dy = (y as i32 * 65535 / h.max(1) as i32) as i32;
-                    let move_input = Input {
-                        type_: INPUT_MOUSE,
-                        _pad: 0,
-                        u: InputUnion {
-                            mouse: MouseInput {
-                                dx,
-                                dy,
-                                mouse_data: 0,
-                                dw_flags: MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE,
-                                time: 0,
-                                dw_extra_info: 0,
-                            },
-                        },
-                    };
-                    send_one(&move_input)?;
-                    let flag = match (key, pressed != 0) {
-                        (1, true) => MOUSEEVENTF_LEFTDOWN,
-                        (1, false) => MOUSEEVENTF_LEFTUP,
-                        (2, true) => MOUSEEVENTF_MIDDLEDOWN,
-                        (2, false) => MOUSEEVENTF_MIDDLEUP,
-                        (3, true) => MOUSEEVENTF_RIGHTDOWN,
-                        (3, false) => MOUSEEVENTF_RIGHTUP,
-                        _ => return Err(format!("unknown mouse button {}", key)),
-                    };
-                    let input = Input {
-                        type_: INPUT_MOUSE,
-                        _pad: 0,
-                        u: InputUnion {
-                            mouse: MouseInput {
-                                dx: 0,
-                                dy: 0,
-                                mouse_data: 0,
-                                dw_flags: flag,
-                                time: 0,
-                                dw_extra_info: 0,
-                            },
-                        },
-                    };
-                    send_one(&input)
-                }
-                2 => {
-                    // Key: the wire `key` is a keysym; map it to a
-                    // virtual-key code first.
-                    let vk = match super::keysym_to_vk(key) {
-                        Some(v) => v,
-                        None => return Err(format!("no virtual-key code for keysym {:#x}", key)),
-                    };
-                    let input = Input {
-                        type_: INPUT_KEYBOARD,
-                        _pad: 0,
-                        u: InputUnion {
-                            keyboard: KeybdInput {
-                                w_vk: vk,
-                                w_scan: 0,
-                                dw_flags: if pressed != 0 { 0 } else { KEYEVENTF_KEYUP },
-                                time: 0,
-                                dw_extra_info: 0,
-                            },
-                        },
-                    };
-                    send_one(&input)
-                }
-                other => Err(format!("unknown input kind {}", other)),
+            0 => {
+                let (dx, dy) = absolute(x, y);
+                send_one(&mouse_input(
+                    dx,
+                    dy,
+                    0,
+                    MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE,
+                ))
             }
+            1 => {
+                // Move first, then the button/wheel at (x, y).
+                let (dx, dy) = absolute(x, y);
+                send_one(&mouse_input(
+                    dx,
+                    dy,
+                    0,
+                    MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE,
+                ))?;
+                if key >= 4 {
+                    // Wheel: button 4 = up (+120), 5 = down (-120),
+                    // one notch per pressed=1 event.
+                    if pressed == 0 {
+                        return Ok(());
+                    }
+                    let delta = if key == 4 { WHEEL_DELTA } else { -WHEEL_DELTA };
+                    return send_one(&mouse_input(0, 0, delta as u32, MOUSEEVENTF_WHEEL));
+                }
+                let flag = match (key, pressed != 0) {
+                    (1, true) => MOUSEEVENTF_LEFTDOWN,
+                    (1, false) => MOUSEEVENTF_LEFTUP,
+                    (2, true) => MOUSEEVENTF_MIDDLEDOWN,
+                    (2, false) => MOUSEEVENTF_MIDDLEUP,
+                    (3, true) => MOUSEEVENTF_RIGHTDOWN,
+                    (3, false) => MOUSEEVENTF_RIGHTUP,
+                    _ => return Err(format!("unknown mouse button {}", key)),
+                };
+                send_one(&mouse_input(0, 0, 0, flag))
+            }
+            2 => {
+                let vk = match super::keysym_to_vk(key) {
+                    Some(v) => v,
+                    None => return Err(format!("no virtual-key code for keysym {:#x}", key)),
+                };
+                send_one(&key_input(
+                    vk,
+                    if pressed != 0 { 0 } else { KEYEVENTF_KEYUP },
+                ))
+            }
+            other => Err(format!("unknown input kind {}", other)),
+        }
     }
 
-    fn screen_dims() -> (i32, i32) {
-        unsafe {
-            (
-                GetSystemMetrics(SM_CXSCREEN),
-                GetSystemMetrics(SM_CYSCREEN),
-            )
-        }
+    /// Absolute SendInput coordinates are 0..65535 across the screen.
+    fn absolute(x: u16, y: u16) -> (i32, i32) {
+        let (w, h) = unsafe { (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)) };
+        (x as i32 * 65535 / w.max(1), y as i32 * 65535 / h.max(1))
     }
 
     fn send_one(input: &Input) -> Result<(), String> {
@@ -1273,11 +1711,10 @@ mod platform {
 mod platform {
     use super::DesktopConfig;
     use crate::protocol::Frame;
-    use std::sync::mpsc::Receiver;
-    use tokio::sync::mpsc::UnboundedSender;
+    use std::sync::mpsc::{Receiver, SyncSender};
 
     pub fn capture_loop(
-        tx: UnboundedSender<Frame>,
+        tx: SyncSender<Frame>,
         session_id: u32,
         _cfg: DesktopConfig,
         _screen_size: std::sync::Arc<std::sync::Mutex<Option<(u16, u16)>>>,
@@ -1293,20 +1730,23 @@ mod platform {
         let _ = tx.send(Frame::DesktopStop { session_id });
     }
 
-    pub fn inject_input(_kind: u8, _x: u16, _y: u16, _key: u32, _pressed: u8) -> Result<(), String> {
+    pub fn inject_input(
+        _kind: u8,
+        _x: u16,
+        _y: u16,
+        _key: u32,
+        _pressed: u8,
+    ) -> Result<(), String> {
         Err("input injection is not implemented on this platform".to_string())
     }
 }
 
-// ---------------------------------------------------------------------------
-// Platform-independent entry points, used by the client.
-// ---------------------------------------------------------------------------
-
 /// Start the blocking capture loop for one desktop session. Runs on a
-/// blocking thread (X11 / GDI calls block); callers spawn it with
-/// `tokio::task::spawn_blocking`.
+/// blocking thread (X11 / GDI calls block) inside the helper process.
+/// Frames go to the bounded `tx` with `try_send` (drop when full);
+/// ack/stop are blocking sends and are never dropped.
 pub fn capture_loop(
-    tx: mpsc::UnboundedSender<Frame>,
+    tx: std::sync::mpsc::SyncSender<Frame>,
     session_id: u32,
     cfg: DesktopConfig,
     screen_size: std::sync::Arc<std::sync::Mutex<Option<(u16, u16)>>>,
@@ -1315,43 +1755,802 @@ pub fn capture_loop(
     platform::capture_loop(tx, session_id, cfg, screen_size, stop)
 }
 
-/// Validate one input event against the screen size the client last
-/// captured, then inject it. Out-of-range coordinates, unknown kinds,
-/// and unknown buttons/keys are dropped with a log line — never
-/// clamped, never executed.
-pub fn handle_input(
-    screen_size: Option<(u16, u16)>,
+// ---------------------------------------------------------------------------
+// Parent side: DesktopService owns the helper child process and the
+// per-session state the client needs (screen size, serial input
+// queue, generation). The client calls start/stop/input; frames from
+// the helper are forwarded to the control channel through the
+// FrameSink (desktop frames via the latest-frame mailbox, ack/stop
+// via the control channel).
+// ---------------------------------------------------------------------------
+
+/// Maximum simultaneous desktop sessions on one client (audit M2).
+pub const MAX_DESKTOP_SESSIONS: usize = 4;
+/// Per-session input queue bound (audit M4).
+const INPUT_QUEUE_CAP: usize = 256;
+/// How long to wait for the helper's DesktopStartAck before
+/// declaring the helper hung and killing it.
+const HELPER_ACK_TIMEOUT: Duration = Duration::from_secs(15);
+/// A stopping session whose capture loop has not confirmed the stop
+/// within this long is forgotten so its id can be reused; the loop
+/// normally confirms within one frame interval (audit M4).
+const STOP_QUIESCE_TIMEOUT: Duration = Duration::from_secs(10);
+/// Early input (before the first ack reports the screen size) is
+/// queued this long waiting for the size, then dropped with an
+/// accurate log line (audit I3).
+const INPUT_SIZE_WAIT: Duration = Duration::from_secs(5);
+
+#[derive(Clone, Copy)]
+struct InputEvent {
     kind: u8,
     x: u16,
     y: u16,
     key: u32,
     pressed: u8,
-) -> Result<(), String> {
-    let (width, height) = match screen_size {
-        Some(s) => s,
-        None => return Err("no desktop session is sharing the screen".to_string()),
-    };
-    match kind {
-        0 | 1 => {
-            if x >= width || y >= height {
-                return Err(format!(
-                    "input at {},{} is outside the {}x{} screen; ignored",
-                    x, y, width, height
-                ));
+}
+
+/// Bounded serial input queue for one session. When full, incoming
+/// mouse-moves are dropped; an incoming button/key event evicts the
+/// oldest queued mouse-move if there is one, and is dropped (with a
+/// log) only if the queue holds nothing but button/key events.
+struct InputQueue {
+    inner: Mutex<VecDeque<InputEvent>>,
+    notify: Notify,
+    closed: AtomicBool,
+}
+
+impl InputQueue {
+    fn new() -> InputQueue {
+        InputQueue {
+            inner: Mutex::new(VecDeque::new()),
+            notify: Notify::new(),
+            closed: AtomicBool::new(false),
+        }
+    }
+
+    /// Queue one event. Returns false if it was dropped.
+    fn push(&self, ev: InputEvent) -> bool {
+        if self.closed.load(Ordering::SeqCst) {
+            return false;
+        }
+        let mut q = self.inner.lock().unwrap();
+        if q.len() >= INPUT_QUEUE_CAP {
+            if ev.kind == 0 {
+                return false; // mouse-move: newest position wins later
+            }
+            match q.iter().position(|e| e.kind == 0) {
+                Some(pos) => {
+                    q.remove(pos);
+                }
+                None => return false,
             }
         }
-        2 => {
-            // Key events carry no coordinates; nothing to validate.
+        q.push_back(ev);
+        drop(q);
+        self.notify.notify_one();
+        true
+    }
+
+    async fn pop(&self) -> Option<InputEvent> {
+        loop {
+            {
+                let mut q = self.inner.lock().unwrap();
+                if let Some(ev) = q.pop_front() {
+                    return Some(ev);
+                }
+                if self.closed.load(Ordering::SeqCst) {
+                    return None;
+                }
+            }
+            self.notify.notified().await;
         }
-        _ => return Err(format!("unknown input kind {}", kind)),
     }
-    if kind == 1 && !(1..=3).contains(&key) {
-        return Err(format!("unknown mouse button {}", key));
+
+    fn close(&self) {
+        self.closed.store(true, Ordering::SeqCst);
+        self.notify.notify_waiters();
     }
-    if pressed > 1 {
-        return Err(format!("bad pressed flag {}", pressed));
+}
+
+struct SessionEntry {
+    generation: u64,
+    size: Arc<Mutex<Option<(u16, u16)>>>,
+    queue: Arc<InputQueue>,
+    forwarder: tokio::task::AbortHandle,
+    acked: bool,
+    stopping_since: Option<Instant>,
+}
+
+struct HelperHandle {
+    cmd_tx: mpsc::Sender<Frame>,
+    child: Arc<Mutex<Option<tokio::process::Child>>>,
+}
+
+struct ServiceInner {
+    sessions: HashMap<u32, SessionEntry>,
+    helper: Option<HelperHandle>,
+    closing: bool,
+}
+
+/// Desktop sessions for one control connection, backed by a helper
+/// child process. Cheap to share behind an `Arc`; all methods take
+/// `&self`.
+pub struct DesktopService {
+    sink: FrameSink,
+    inner: Arc<Mutex<ServiceInner>>,
+    next_generation: AtomicU64,
+}
+
+impl DesktopService {
+    pub fn new(sink: FrameSink) -> DesktopService {
+        DesktopService {
+            sink,
+            inner: Arc::new(Mutex::new(ServiceInner {
+                sessions: HashMap::new(),
+                helper: None,
+                closing: false,
+            })),
+            next_generation: AtomicU64::new(1),
+        }
     }
-    platform::inject_input(kind, x, y, key, pressed)
+
+    pub fn active_count(&self) -> usize {
+        self.inner.lock().unwrap().sessions.len()
+    }
+
+    /// Start a session. `Err(message)` means refuse with that
+    /// message in a DesktopStartAck; on `Ok` the helper's ack (or
+    /// refusal) is forwarded asynchronously through the sink.
+    pub async fn start(&self, session_id: u32, cfg: DesktopConfig) -> Result<(), String> {
+        self.cleanup_stale();
+        let generation = self.next_generation.fetch_add(1, Ordering::SeqCst);
+        let queue = Arc::new(InputQueue::new());
+        let size: Arc<Mutex<Option<(u16, u16)>>> = Arc::new(Mutex::new(None));
+        let cmd_tx = {
+            let mut inner = self.inner.lock().unwrap();
+            if inner.closing {
+                return Err("desktop service is shutting down".to_string());
+            }
+            if inner.sessions.contains_key(&session_id) {
+                return Err("desktop session id already in use".to_string());
+            }
+            if inner.sessions.len() >= MAX_DESKTOP_SESSIONS {
+                return Err(format!(
+                    "too many desktop sessions (max {})",
+                    MAX_DESKTOP_SESSIONS
+                ));
+            }
+            let cmd_tx = self.ensure_helper(&mut inner)?;
+            // Serial input forwarder for this session (audit M4):
+            // one task, queue order, generation checked at send.
+            let fwd = tokio::spawn(input_forwarder(
+                self.inner.clone(),
+                session_id,
+                generation,
+                queue.clone(),
+                size.clone(),
+            ));
+            inner.sessions.insert(
+                session_id,
+                SessionEntry {
+                    generation,
+                    size,
+                    queue,
+                    forwarder: fwd.abort_handle(),
+                    acked: false,
+                    stopping_since: None,
+                },
+            );
+            cmd_tx
+        };
+        let start = Frame::DesktopStart {
+            session_id,
+            client_id: 0,
+            fps: cfg.fps,
+            quality: cfg.quality,
+            format: cfg.format as u8,
+        };
+        match tokio::time::timeout(Duration::from_secs(5), cmd_tx.send(start)).await {
+            Ok(Ok(())) => {}
+            _ => {
+                self.remove_entry(session_id, generation);
+                return Err("desktop helper is not responding".to_string());
+            }
+        }
+        tracing::info!(
+            "desktop session {} starting ({} fps, quality {}, format {})",
+            session_id,
+            cfg.fps,
+            cfg.quality,
+            cfg.format.as_str()
+        );
+        // Ack watchdog: a helper that never acks (hung X server,
+        // wrong binary, ...) must not leave the operator hanging.
+        let inner = self.inner.clone();
+        let sink = self.sink.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(HELPER_ACK_TIMEOUT).await;
+            let hung = {
+                let mut inner = inner.lock().unwrap();
+                match inner.sessions.get(&session_id) {
+                    Some(e) if e.generation == generation && !e.acked => {
+                        if let Some(e) = inner.sessions.remove(&session_id) {
+                            e.queue.close();
+                            e.forwarder.abort();
+                        }
+                        // Kill the helper; its reader task ends the
+                        // remaining sessions cleanly.
+                        if let Some(helper) = inner.helper.take() {
+                            kill_child(&helper.child);
+                        }
+                        true
+                    }
+                    _ => false,
+                }
+            };
+            if hung {
+                tracing::warn!(
+                    "desktop session {}: helper did not ack within {:?}; killing it",
+                    session_id,
+                    HELPER_ACK_TIMEOUT
+                );
+                let _ = sink
+                    .send_control(Frame::DesktopStartAck {
+                        session_id,
+                        ok: false,
+                        message: "desktop helper did not respond".to_string(),
+                        width: 0,
+                        height: 0,
+                    })
+                    .await;
+                let _ = sink.send_control(Frame::DesktopStop { session_id }).await;
+            }
+        });
+        Ok(())
+    }
+
+    /// Stop a session: input is cut immediately; the entry stays
+    /// (marked stopping) until the helper confirms the capture loop
+    /// ended, so the id cannot be reused while the old loop might
+    /// still emit a tail frame (audit M4).
+    pub async fn stop(&self, session_id: u32) {
+        let cmd_tx = {
+            let mut inner = self.inner.lock().unwrap();
+            match inner.sessions.get_mut(&session_id) {
+                Some(entry) => {
+                    if entry.stopping_since.is_none() {
+                        entry.stopping_since = Some(Instant::now());
+                    }
+                    entry.queue.close();
+                    entry.forwarder.abort();
+                    inner.helper.as_ref().map(|h| h.cmd_tx.clone())
+                }
+                None => None,
+            }
+        };
+        if let Some(cmd_tx) = cmd_tx {
+            let _ = tokio::time::timeout(
+                Duration::from_secs(2),
+                cmd_tx.send(Frame::DesktopStop { session_id }),
+            )
+            .await;
+            tracing::info!("desktop session {} stop requested", session_id);
+        }
+    }
+
+    /// Queue one input event for a running session. Never blocks
+    /// the caller; drops are logged (mouse-moves silently, they are
+    /// superseded by the next position anyway).
+    pub fn input(&self, session_id: u32, kind: u8, x: u16, y: u16, key: u32, pressed: u8) {
+        let queue = {
+            let inner = self.inner.lock().unwrap();
+            match inner.sessions.get(&session_id) {
+                Some(entry) if entry.stopping_since.is_none() => entry.queue.clone(),
+                Some(_) => {
+                    tracing::info!("desktop input for stopping session {}; ignored", session_id);
+                    return;
+                }
+                None => {
+                    tracing::info!("desktop input for unknown session {}; ignored", session_id);
+                    return;
+                }
+            }
+        };
+        if !queue.push(InputEvent {
+            kind,
+            x,
+            y,
+            key,
+            pressed,
+        }) && kind != 0
+        {
+            tracing::warn!(
+                "desktop session {}: input queue full; dropped kind {} event",
+                session_id,
+                kind
+            );
+        }
+    }
+
+    /// End every session and the helper process. Bounded: the
+    /// helper gets a short grace period to exit on stdin EOF, then
+    /// is killed.
+    pub async fn shutdown(&self) {
+        let helper = {
+            let mut inner = self.inner.lock().unwrap();
+            inner.closing = true;
+            for (_, entry) in inner.sessions.drain() {
+                entry.queue.close();
+                entry.forwarder.abort();
+            }
+            inner.helper.take()
+        };
+        if let Some(helper) = helper {
+            drop(helper.cmd_tx); // writer task closes helper stdin
+            let child = {
+                let mut slot = helper.child.lock().unwrap();
+                slot.take()
+            };
+            if let Some(mut child) = child {
+                match tokio::time::timeout(Duration::from_secs(2), child.wait()).await {
+                    Ok(_) => {}
+                    Err(_) => {
+                        let _ = child.start_kill();
+                        let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
+                    }
+                }
+            }
+        }
+    }
+
+    fn cleanup_stale(&self) {
+        let mut inner = self.inner.lock().unwrap();
+        let stale: Vec<u32> = inner
+            .sessions
+            .iter()
+            .filter(|(_, e)| {
+                e.stopping_since
+                    .map(|t| t.elapsed() > STOP_QUIESCE_TIMEOUT)
+                    .unwrap_or(false)
+            })
+            .map(|(id, _)| *id)
+            .collect();
+        for id in stale {
+            if let Some(entry) = inner.sessions.remove(&id) {
+                entry.queue.close();
+                entry.forwarder.abort();
+                tracing::warn!(
+                    "desktop session {}: stop not confirmed within {:?}; forgetting it",
+                    id,
+                    STOP_QUIESCE_TIMEOUT
+                );
+            }
+        }
+    }
+
+    fn remove_entry(&self, session_id: u32, generation: u64) {
+        let mut inner = self.inner.lock().unwrap();
+        if matches!(inner.sessions.get(&session_id), Some(e) if e.generation == generation) {
+            if let Some(entry) = inner.sessions.remove(&session_id) {
+                entry.queue.close();
+                entry.forwarder.abort();
+            }
+        }
+    }
+
+    /// Spawn the helper if it is not running. Caller holds the
+    /// inner lock; spawning is quick and does not block on IO.
+    fn ensure_helper(&self, inner: &mut ServiceInner) -> Result<mpsc::Sender<Frame>, String> {
+        if let Some(helper) = &inner.helper {
+            return Ok(helper.cmd_tx.clone());
+        }
+        let exe = std::env::current_exe()
+            .map_err(|e| format!("cannot find own executable for desktop helper: {}", e))?;
+        let mut child = tokio::process::Command::new(&exe)
+            .arg("desktop-helper")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::inherit())
+            .kill_on_drop(true)
+            .spawn()
+            .map_err(|e| format!("cannot start desktop helper: {}", e))?;
+        let stdin = child.stdin.take().expect("helper stdin piped");
+        let stdout = child.stdout.take().expect("helper stdout piped");
+        let child = Arc::new(Mutex::new(Some(child)));
+
+        let (cmd_tx, mut cmd_rx) = mpsc::channel::<Frame>(INPUT_QUEUE_CAP);
+        tokio::spawn(async move {
+            let mut stdin = stdin;
+            while let Some(frame) = cmd_rx.recv().await {
+                if write_frame(&mut stdin, &frame).await.is_err() {
+                    break;
+                }
+            }
+            let _ = tokio::io::AsyncWriteExt::shutdown(&mut stdin).await;
+        });
+
+        let inner2 = self.inner.clone();
+        let sink = self.sink.clone();
+        let child2 = child.clone();
+        tokio::spawn(async move {
+            helper_reader(stdout, inner2, sink, child2).await;
+        });
+
+        tracing::info!("desktop helper started");
+        inner.helper = Some(HelperHandle {
+            cmd_tx: cmd_tx.clone(),
+            child,
+        });
+        Ok(cmd_tx)
+    }
+}
+
+fn kill_child(child: &Arc<Mutex<Option<tokio::process::Child>>>) {
+    let mut slot = child.lock().unwrap();
+    if let Some(c) = slot.as_mut() {
+        let _ = c.start_kill();
+    }
+}
+
+/// Forward helper output frames to the control channel; on helper
+/// EOF/death, end every session cleanly (audit H6: the tunnel
+/// client survives, only desktop sessions end).
+async fn helper_reader(
+    mut stdout: tokio::process::ChildStdout,
+    inner: Arc<Mutex<ServiceInner>>,
+    sink: FrameSink,
+    child: Arc<Mutex<Option<tokio::process::Child>>>,
+) {
+    loop {
+        let frame = match read_frame(&mut stdout).await {
+            Ok(Some(f)) => f,
+            Ok(None) => break,
+            Err(e) => {
+                tracing::warn!("desktop helper output error: {}", e);
+                break;
+            }
+        };
+        match frame {
+            Frame::DesktopFrame { session_id, .. } => {
+                let live = {
+                    let inner = inner.lock().unwrap();
+                    matches!(inner.sessions.get(&session_id),
+                        Some(e) if e.stopping_since.is_none())
+                };
+                if live {
+                    // Latest-frame mailbox: never blocks, stale
+                    // frames are overwritten in the sink.
+                    sink.send_desktop(frame);
+                }
+            }
+            Frame::DesktopStartAck {
+                session_id,
+                ok,
+                width,
+                height,
+                ..
+            } => {
+                {
+                    let mut inner = inner.lock().unwrap();
+                    if let Some(entry) = inner.sessions.get_mut(&session_id) {
+                        entry.acked = true;
+                        if ok && width <= u16::MAX as u32 && height <= u16::MAX as u32 {
+                            *entry.size.lock().unwrap() = Some((width as u16, height as u16));
+                        }
+                        if !ok && entry.stopping_since.is_none() {
+                            // Keep the entry until the helper's
+                            // DesktopStop so the id is not reused
+                            // under a tail frame.
+                            entry.stopping_since = Some(Instant::now());
+                            entry.queue.close();
+                            entry.forwarder.abort();
+                        }
+                    }
+                }
+                let _ =
+                    tokio::time::timeout(Duration::from_secs(5), sink.send_control(frame)).await;
+            }
+            Frame::DesktopStop { session_id } => {
+                {
+                    let mut inner = inner.lock().unwrap();
+                    if let Some(entry) = inner.sessions.remove(&session_id) {
+                        entry.queue.close();
+                        entry.forwarder.abort();
+                    }
+                }
+                let _ =
+                    tokio::time::timeout(Duration::from_secs(5), sink.send_control(frame)).await;
+            }
+            other => {
+                tracing::info!("desktop helper sent unexpected frame: {:?}", other);
+            }
+        }
+    }
+    // Helper is gone (X IO error, crash, kill, or our shutdown).
+    kill_child(&child);
+    let (closing, ended) = {
+        let mut inner = inner.lock().unwrap();
+        inner.helper = None;
+        let ended: Vec<(u32, bool)> = inner
+            .sessions
+            .drain()
+            .map(|(id, entry)| {
+                entry.queue.close();
+                entry.forwarder.abort();
+                (id, entry.acked)
+            })
+            .collect();
+        (inner.closing, ended)
+    };
+    if !closing && !ended.is_empty() {
+        tracing::warn!(
+            "desktop helper exited; ending {} desktop session(s)",
+            ended.len()
+        );
+        for (session_id, acked) in ended {
+            if !acked {
+                let _ = sink
+                    .send_control(Frame::DesktopStartAck {
+                        session_id,
+                        ok: false,
+                        message: "desktop helper exited".to_string(),
+                        width: 0,
+                        height: 0,
+                    })
+                    .await;
+            }
+            let _ = sink.send_control(Frame::DesktopStop { session_id }).await;
+        }
+    }
+}
+
+/// One session's serial input forwarder: queue order preserved,
+/// generation re-checked immediately before each event is sent to
+/// the helper, early events held until the screen size is known.
+async fn input_forwarder(
+    inner: Arc<Mutex<ServiceInner>>,
+    session_id: u32,
+    generation: u64,
+    queue: Arc<InputQueue>,
+    size: Arc<Mutex<Option<(u16, u16)>>>,
+) {
+    while let Some(ev) = queue.pop().await {
+        // Wait for the screen size (first ack) without reordering:
+        // this task is the only consumer, so later events stay
+        // queued behind this one (audit I3).
+        let deadline = Instant::now() + INPUT_SIZE_WAIT;
+        let screen = loop {
+            if let Some(s) = *size.lock().unwrap() {
+                break Some(s);
+            }
+            let alive = {
+                let inner = inner.lock().unwrap();
+                matches!(inner.sessions.get(&session_id),
+                    Some(e) if e.generation == generation && e.stopping_since.is_none())
+            };
+            if !alive {
+                return;
+            }
+            if Instant::now() >= deadline {
+                break None;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        };
+        let Some(screen) = screen else {
+            tracing::info!(
+                "desktop session {}: dropping input, screen size still unknown after {:?}",
+                session_id,
+                INPUT_SIZE_WAIT
+            );
+            continue;
+        };
+        if let Err(e) = validate_input(Some(screen), ev.kind, ev.x, ev.y, ev.key, ev.pressed) {
+            tracing::info!("desktop session {}: input rejected: {}", session_id, e);
+            continue;
+        }
+        // Generation check at inject time (audit M4): if the
+        // session was stopped/replaced while this event queued, it
+        // must not land in the new session.
+        let cmd_tx = {
+            let inner = inner.lock().unwrap();
+            match inner.sessions.get(&session_id) {
+                Some(e) if e.generation == generation && e.stopping_since.is_none() => {
+                    inner.helper.as_ref().map(|h| h.cmd_tx.clone())
+                }
+                _ => return,
+            }
+        };
+        let Some(cmd_tx) = cmd_tx else { return };
+        let frame = Frame::DesktopInput {
+            session_id,
+            kind: ev.kind,
+            x: ev.x,
+            y: ev.y,
+            key: ev.key,
+            pressed: ev.pressed,
+        };
+        match tokio::time::timeout(Duration::from_secs(2), cmd_tx.send(frame)).await {
+            Ok(Ok(())) => {}
+            _ => {
+                if ev.kind != 0 {
+                    tracing::warn!(
+                        "desktop session {}: helper input channel full/closed; dropped event",
+                        session_id
+                    );
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Helper process entry point (hidden `desktop-helper` subcommand,
+// wired in main.rs). Protocol: wire frames on stdin/stdout.
+//   in : DesktopStart / DesktopStop / DesktopInput
+//   out: DesktopStartAck / DesktopFrame / DesktopStop
+// Logging must go to stderr in this mode (stdout is the pipe).
+// ---------------------------------------------------------------------------
+
+/// Run the desktop helper process. Blocks until stdin closes.
+/// Runs its own runtime on a dedicated thread, so it works whether
+/// the caller is a plain `main` or already inside a Tokio runtime
+/// (the CLI's `#[tokio::main]`).
+pub fn run_helper() -> anyhow::Result<()> {
+    let handle = std::thread::Builder::new()
+        .name("desktop-helper".to_string())
+        .spawn(|| -> anyhow::Result<()> {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()?;
+            runtime.block_on(helper_main())
+        })?;
+    handle
+        .join()
+        .map_err(|_| anyhow::anyhow!("desktop helper thread panicked"))?
+}
+
+struct HelperSession {
+    stop_tx: std::sync::mpsc::Sender<()>,
+    size: Arc<Mutex<Option<(u16, u16)>>>,
+}
+
+async fn helper_main() -> anyhow::Result<()> {
+    let mut stdin = tokio::io::stdin();
+    let mut stdout = tokio::io::stdout();
+
+    // Capture loops (blocking threads) -> bounded sync channel ->
+    // bridge thread -> this dispatch loop.
+    let (cap_tx, cap_rx) = std::sync::mpsc::sync_channel::<Frame>(8);
+    let (out_tx, mut out_rx) = mpsc::channel::<Frame>(16);
+    std::thread::spawn(move || {
+        while let Ok(frame) = cap_rx.recv() {
+            if out_tx.blocking_send(frame).is_err() {
+                break;
+            }
+        }
+    });
+
+    // Writer task: frames to the parent. Desktop frames are
+    // try_send (drop when the parent is behind); ack/stop await.
+    let (wr_tx, mut wr_rx) = mpsc::channel::<Frame>(8);
+    let writer = tokio::spawn(async move {
+        while let Some(frame) = wr_rx.recv().await {
+            if write_frame(&mut stdout, &frame).await.is_err() {
+                break;
+            }
+        }
+    });
+
+    // Stdin reader task -> command channel (None = EOF).
+    let (cmd_tx, mut cmd_rx) = mpsc::channel::<Option<Frame>>(256);
+    tokio::spawn(async move {
+        loop {
+            match read_frame(&mut stdin).await {
+                Ok(Some(frame)) => {
+                    if cmd_tx.send(Some(frame)).await.is_err() {
+                        break;
+                    }
+                }
+                _ => {
+                    let _ = cmd_tx.send(None).await;
+                    break;
+                }
+            }
+        }
+    });
+
+    let mut sessions: HashMap<u32, HelperSession> = HashMap::new();
+    loop {
+        tokio::select! {
+            cmd = cmd_rx.recv() => {
+                match cmd {
+                    Some(Some(Frame::DesktopStart { session_id, fps, quality, format, .. })) => {
+                        if sessions.contains_key(&session_id) {
+                            let _ = wr_tx.send(Frame::DesktopStartAck {
+                                session_id,
+                                ok: false,
+                                message: "desktop session id already in use".to_string(),
+                                width: 0,
+                                height: 0,
+                            }).await;
+                            continue;
+                        }
+                        let fmt = DesktopFormat::from_u8(format).unwrap_or(DesktopFormat::Jpeg);
+                        let cfg = DesktopConfig::new(fps, quality, fmt);
+                        let (stop_tx, stop_rx) = std::sync::mpsc::channel::<()>();
+                        let size: Arc<Mutex<Option<(u16, u16)>>> =
+                            Arc::new(Mutex::new(None));
+                        sessions.insert(session_id, HelperSession {
+                            stop_tx,
+                            size: size.clone(),
+                        });
+                        let cap_tx = cap_tx.clone();
+                        std::thread::Builder::new()
+                            .name(format!("desktop-capture-{}", session_id))
+                            .spawn(move || {
+                                capture_loop(cap_tx, session_id, cfg, size, stop_rx);
+                            })
+                            .ok();
+                    }
+                    Some(Some(Frame::DesktopStop { session_id })) => {
+                        if let Some(s) = sessions.get(&session_id) {
+                            let _ = s.stop_tx.send(());
+                        }
+                    }
+                    Some(Some(Frame::DesktopInput { session_id, kind, x, y, key, pressed })) => {
+                        // Serial injection: await each event so
+                        // move/button/key order is preserved.
+                        let size = sessions.get(&session_id)
+                            .map(|s| *s.size.lock().unwrap());
+                        match size {
+                            Some(size) => {
+                                let result = tokio::task::spawn_blocking(move || {
+                                    handle_input(size, kind, x, y, key, pressed)
+                                }).await;
+                                match result {
+                                    Ok(Err(e)) => tracing::info!(
+                                        "desktop session {}: input rejected: {}",
+                                        session_id, e
+                                    ),
+                                    Err(e) => tracing::warn!(
+                                        "desktop session {}: input task failed: {}",
+                                        session_id, e
+                                    ),
+                                    Ok(Ok(())) => {}
+                                }
+                            }
+                            None => tracing::info!(
+                                "desktop input for unknown session {}; ignored",
+                                session_id
+                            ),
+                        }
+                    }
+                    Some(Some(other)) => {
+                        tracing::info!("desktop helper got unexpected frame: {:?}", other);
+                    }
+                    Some(None) | None => break, // parent closed stdin
+                }
+            }
+            frame = out_rx.recv() => {
+                let Some(frame) = frame else { break };
+                let is_desktop_frame = matches!(frame, Frame::DesktopFrame { .. });
+                if let Frame::DesktopStop { session_id } = frame {
+                    sessions.remove(&session_id);
+                }
+                if is_desktop_frame {
+                    let _ = wr_tx.try_send(frame);
+                } else if wr_tx.send(frame).await.is_err() {
+                    break;
+                }
+            }
+        }
+    }
+    for (_, s) in sessions.drain() {
+        let _ = s.stop_tx.send(());
+    }
+    drop(wr_tx);
+    let _ = tokio::time::timeout(Duration::from_secs(1), writer).await;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1367,15 +2566,14 @@ mod tests {
         let png = encode_png(2, 1, &rgb);
         assert_eq!(&png[0..8], &[137, 80, 78, 71, 13, 10, 26, 10]);
         assert_eq!(&png[12..16], b"IHDR");
-        // Last chunk is IEND with length 0.
         let n = png.len();
         assert_eq!(&png[n - 12..n - 8], &[0, 0, 0, 0]);
         assert_eq!(&png[n - 8..n - 4], b"IEND");
-        // Walk the chunks and pull out the IDAT payload.
         let mut pos = 8;
         let mut idat: Vec<u8> = Vec::new();
         while pos + 8 <= n {
-            let len = u32::from_be_bytes([png[pos], png[pos + 1], png[pos + 2], png[pos + 3]]) as usize;
+            let len =
+                u32::from_be_bytes([png[pos], png[pos + 1], png[pos + 2], png[pos + 3]]) as usize;
             let name = &png[pos + 4..pos + 8];
             let data = &png[pos + 8..pos + 8 + len];
             if name == b"IDAT" {
@@ -1383,7 +2581,6 @@ mod tests {
             }
             pos += 12 + len;
         }
-        // zlib header 0x78 0x01, then one final stored block.
         assert_eq!(&idat[0..2], &[0x78, 0x01]);
         assert_eq!(idat[2], 1); // BFINAL=1, BTYPE=00
         let block_len = u16::from_le_bytes([idat[3], idat[4]]) as usize;
@@ -1391,25 +2588,64 @@ mod tests {
         assert_eq!(block_nlen, !block_len as u16);
         let raw = &idat[7..7 + block_len];
         assert_eq!(raw, &[0, 255, 0, 0, 0, 255, 0]);
-        // Adler32 of the raw scanline data is the last 4 bytes.
-        let adler = u32::from_be_bytes([idat[7 + block_len], idat[8 + block_len], idat[9 + block_len], idat[10 + block_len]]);
+        let adler = u32::from_be_bytes([
+            idat[7 + block_len],
+            idat[8 + block_len],
+            idat[9 + block_len],
+            idat[10 + block_len],
+        ]);
         assert_eq!(adler, adler32(raw));
     }
 
     #[test]
+    fn png_encoder_handles_multi_block_images() {
+        // 300x100 RGB: raw scanlines = 100 * 901 = 90100 bytes,
+        // which needs two stored blocks. Verify total length and
+        // that both block headers are well formed.
+        let rgb = vec![7u8; 300 * 100 * 3];
+        let png = encode_png(300, 100, &rgb);
+        // Walk chunks to find IDAT.
+        let mut pos = 8;
+        let mut idat_len = 0usize;
+        while pos + 8 <= png.len() {
+            let len =
+                u32::from_be_bytes([png[pos], png[pos + 1], png[pos + 2], png[pos + 3]]) as usize;
+            if &png[pos + 4..pos + 8] == b"IDAT" {
+                idat_len = len;
+                let idat = &png[pos + 8..pos + 8 + len];
+                // First block: not final, 65535 bytes.
+                assert_eq!(idat[2], 0);
+                assert_eq!(u16::from_le_bytes([idat[3], idat[4]]), 65535);
+                // Second block header right after the first block.
+                let second = 2 + 5 + 65535;
+                assert_eq!(idat[second], 1);
+                let rest = 90100 - 65535;
+                assert_eq!(
+                    u16::from_le_bytes([idat[second + 1], idat[second + 2]]) as usize,
+                    rest
+                );
+            }
+            pos += 12 + len;
+        }
+        assert_eq!(idat_len, 2 + 90100 + 2 * 5 + 4);
+    }
+
+    #[test]
     fn jpeg_encoder_produces_a_jpeg() {
-        // 8x8 mid-grey block: must start with SOI and end with EOI.
         let rgb = vec![128u8; 8 * 8 * 3];
         let jpg = encode_frame(DesktopFormat::Jpeg, 70, 8, 8, &rgb).expect("encode");
         assert_eq!(&jpg[0..2], &[0xff, 0xd8]);
         assert_eq!(&jpg[jpg.len() - 2..], &[0xff, 0xd9]);
-        // A higher-quality encode of the same pixels must also be a
-        // valid JPEG (flat input compresses to almost nothing at any
-        // quality, so no size ordering is asserted here).
         let jpg90 = encode_frame(DesktopFormat::Jpeg, 90, 8, 8, &rgb).expect("encode");
         assert_eq!(&jpg90[0..2], &[0xff, 0xd8]);
         assert_eq!(&jpg90[jpg90.len() - 2..], &[0xff, 0xd9]);
         assert!(!jpg90.is_empty());
+    }
+
+    #[test]
+    fn encode_frame_rejects_wrong_buffer_size() {
+        assert!(encode_frame(DesktopFormat::Png, 70, 4, 4, &[0u8; 10]).is_err());
+        assert!(encode_frame(DesktopFormat::Jpeg, 70, 4, 4, &[0u8; 100]).is_err());
     }
 
     #[test]
@@ -1426,15 +2662,55 @@ mod tests {
 
     #[test]
     fn input_validation_rejects_out_of_range() {
-        // No session: everything is rejected.
         assert!(handle_input(None, 0, 10, 10, 0, 0).is_err());
-        // Outside the screen: rejected (on any platform; the check
-        // runs before the platform injection).
         assert!(handle_input(Some((800, 600)), 0, 800, 100, 0, 0).is_err());
         assert!(handle_input(Some((800, 600)), 1, 100, 600, 1, 1).is_err());
-        // Bad button / bad kind / bad pressed flag: rejected.
         assert!(handle_input(Some((800, 600)), 1, 10, 10, 9, 1).is_err());
         assert!(handle_input(Some((800, 600)), 9, 10, 10, 0, 0).is_err());
         assert!(handle_input(Some((800, 600)), 2, 0, 0, 0xff0d, 2).is_err());
+        // Wheel buttons 4/5 validate (injection itself needs a
+        // display, so only validate_input is exercised here).
+        assert!(validate_input(Some((800, 600)), 1, 10, 10, 4, 1).is_ok());
+        assert!(validate_input(Some((800, 600)), 1, 10, 10, 5, 1).is_ok());
+        assert!(validate_input(Some((800, 600)), 1, 10, 10, 6, 1).is_err());
+    }
+
+    #[test]
+    fn input_queue_drops_moves_when_full() {
+        let q = InputQueue::new();
+        let mv = InputEvent {
+            kind: 0,
+            x: 1,
+            y: 1,
+            key: 0,
+            pressed: 0,
+        };
+        for _ in 0..INPUT_QUEUE_CAP {
+            assert!(q.push(mv));
+        }
+        // Full of moves: another move is dropped...
+        assert!(!q.push(mv));
+        // ...but a button event evicts the oldest move.
+        let click = InputEvent {
+            kind: 1,
+            x: 2,
+            y: 2,
+            key: 1,
+            pressed: 1,
+        };
+        assert!(q.push(click));
+        // Fill the rest with keys; then a key has nothing to evict.
+        let key = InputEvent {
+            kind: 2,
+            x: 0,
+            y: 0,
+            key: 0x61,
+            pressed: 1,
+        };
+        // Evict remaining moves one by one.
+        for _ in 0..INPUT_QUEUE_CAP {
+            let _ = q.push(key);
+        }
+        assert!(!q.push(key));
     }
 }

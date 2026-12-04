@@ -3,11 +3,12 @@ name = "yuanqi-shenkong"
 version = "0.1.0"
 edition = "2021"
 description = "元启深空 (Yuanqi Shenkong): a self-contained intranet penetration (tunnel) tool. One binary, server and client modes, plain TCP control channel with multiplexed data streams."
-license = "MIT OR Apache-2.0"
+license = "PolyForm-Noncommercial-1.0.0"
 
 [[bin]]
 name = "yuanqi-shenkong"
 path = "src/main.rs"
+required-features = ["cli"]
 
 [lib]
 name = "yuanqi_shenkong"
@@ -17,17 +18,33 @@ path = "src/lib.rs"
 members = [".", "gui"]
 resolver = "2"
 
+[features]
+default = ["cli"]
+# CLI-only dependencies: the library (used by the GUI with
+# default-features = false) does not need argument parsing or the
+# log formatter.
+cli = ["dep:clap", "dep:tracing-subscriber"]
+
 [dependencies]
-tokio = { version = "1", features = ["full"] }
-clap = { version = "4", features = ["derive"] }
+# Only the tokio features actually used: multi-thread runtime + macros
+# (#[tokio::main], select!), networking, IO utilities, timers, sync
+# primitives, async fs (file transfer) and child processes (shell).
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "io-std", "time", "sync", "fs", "process"] }
+clap = { version = "4", features = ["derive"], optional = true }
 serde = { version = "1", features = ["derive"] }
 toml = "0.8"
 anyhow = "1"
 sha2 = "0.10"
 tracing = "0.1"
-tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+tracing-subscriber = { version = "0.3", features = ["env-filter"], optional = true }
 # Pure-Rust JPEG encoder (no C library): desktop frames, phase 3.
 jpeg-encoder = "0.6"
+# TCP keepalive socket options (server/client liveness).
+socket2 = "0.6"
+
+[target.'cfg(unix)'.dependencies]
+# Process-group management for shell runs (setsid / killpg).
+libc = "0.2"
 
 [profile.release]
 opt-level = 3

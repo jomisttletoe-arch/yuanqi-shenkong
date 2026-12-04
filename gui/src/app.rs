@@ -2,16 +2,39 @@
 //! Shell / Files / Desktop tabs. All network work happens in the
 //! backend thread (`backend.rs`); this file only renders state and
 //! turns user actions into [`BackendCmd`]s.
+//!
+//! State discipline (H9/H11/M17): the desktop session, shell run,
+//! file listing and transfer are all bound to the client they were
+//! started for. Switching or losing the selected client stops the
+//! desktop session, releases any held remote keys/buttons, and
+//! clears shell/file/transfer state, so input can never land on
+//! the wrong machine. Requests are correlated by id (bound when
+//! the first answer arrives; list requests are serialised), stale
+//! answers are dropped, and every pending request has a deadline.
+//! Remote strings are length-capped and stripped of control
+//! characters before rendering (L8/M18), retained text is capped
+//! by bytes, and long lists render virtualised.
 
 use crate::backend::{BackendCmd, BackendEvent, BackendHandle};
-use crate::config::GuiConfig;
+use crate::config::{GuiConfig, LoadedConfig};
+use std::collections::{HashSet, VecDeque};
 use std::path::PathBuf;
+use std::sync::mpsc as std_mpsc;
 use std::time::{Duration, Instant};
 use yuanqi_shenkong::client::ClientEvent;
-use yuanqi_shenkong::config::Forward;
+use yuanqi_shenkong::config::{validate_token, Forward};
 use yuanqi_shenkong::desktop::{DesktopConfig, DesktopFormat};
 use yuanqi_shenkong::protocol::{ClientInfo, FileEntry};
 use yuanqi_shenkong::session::SessionEvent;
+
+const SHELL_TEXT_CAP: usize = 1024 * 1024; // 1 MiB retained shell output
+const SHELL_LINE_CAP: usize = 2048; // chars per retained line
+const LOG_BYTES_CAP: usize = 64 * 1024;
+const LOG_LINE_CAP: usize = 512;
+const FILE_ENTRIES_CAP: usize = 10_000;
+const CLIENTS_CAP: usize = 1024;
+const DRAIN_TIME_BUDGET: Duration = Duration::from_millis(8);
+const DRAIN_BYTES_BUDGET: usize = 4 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Tab {
@@ -20,9 +43,2340 @@ enum Tab {
     Desktop,
 }
 
-/// Map an egui key to the X11 keysym the remote client expects
-/// (see `desktop::parse_keyspec`). Letters honour Shift for case.
-fn egui_key_to_keysym(key: egui::Key, shift: bool) -> Option<u32> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OperatorState {
+    Disconnected,
+    Connecting { since: Instant },
+    Connected,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ClientState {
+    Stopped,
+    /// Task alive but not authenticated (connecting/reconnecting).
+    Starting,
+    /// Authenticated; forwards registered.
+    Running,
+    Stopping {
+        since: Instant,
+    },
+}
+
+struct PendingShell {
+    client_id: u32,
+    deadline: Instant,
+}
+
+struct PendingList {
+    client_id: u32,
+    /// Path the request was for (correlation record; the user may
+    /// have edited the path field since).
+    #[allow(dead_code)]
+    path: String,
+    deadline: Instant,
+    /// Selection moved on; drop the answer when it arrives.
+    cancelled: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TransferKind {
+    Download,
+    Upload,
+}
+
+struct PendingTransfer {
+    kind: TransferKind,
+    client_id: u32,
+    /// Remote directory the transfer belongs to (upload refresh
+    /// only fires when the user is still looking at it).
+    dir: String,
+    request_id: Option<u32>,
+    last_progress: Instant,
+}
+
+struct PendingDesktop {
+    client_id: u32,
+    deadline: Instant,
+}
+
+/// A native file dialog running on its own thread (L7: rfd dialogs
+/// must not freeze the UI/event drain). The snapshot is verified
+/// again when the user picks a path.
+enum DialogRequest {
+    Download {
+        client_id: u32,
+        remote: String,
+        size: u64,
+    },
+    Upload {
+        client_id: u32,
+        dir: String,
+    },
+}
+
+pub struct GuiApp {
+    backend: BackendHandle,
+    backend_dead: bool,
+    cfg: GuiConfig,
+    unknown_keys: toml::Table,
+    config_warning: Option<String>,
+    config_save_blocked: bool,
+    cfg_saved: GuiConfig,
+    cfg_prev: GuiConfig,
+    cfg_last_edit: Option<Instant>,
+    save_status: String,
+    save_failed: bool,
+
+    operator_state: OperatorState,
+    operator_status: String,
+    client_state: ClientState,
+    client_status: String,
+
+    new_forward: String,
+    clients: Vec<ClientInfo>,
+    selected_client: Option<u32>,
+    last_refresh: Option<Instant>,
+
+    tab: Tab,
+
+    shell_input: String,
+    shell_timeout_secs: u32,
+    shell_lines: VecDeque<(bool, String)>,
+    shell_bytes: usize,
+    shell_exit: Option<String>,
+    shell_running: bool,
+    shell_session: Option<u32>,
+    pending_shell: Option<PendingShell>,
+    shell_cancelling: bool,
+
+    file_path: String,
+    file_entries: Vec<FileEntry>,
+    file_error: String,
+    selected_entry: Option<usize>,
+    pending_list: Option<PendingList>,
+    queued_list: Option<(u32, String)>,
+    transfer_status: String,
+    transfer_progress: Option<(u64, u64)>,
+    pending_transfer: Option<PendingTransfer>,
+    dialog: Option<(DialogRequest, std_mpsc::Receiver<Option<PathBuf>>)>,
+
+    desktop_session: Option<u32>,
+    desktop_client: Option<u32>,
+    pending_desktop: Option<PendingDesktop>,
+    /// A start was abandoned (switch/timeout); if DesktopStarted
+    /// still arrives, stop that session immediately.
+    desktop_start_cancelled: bool,
+    desktop_claimed_size: Option<(u32, u32)>,
+    desktop_size: Option<(u32, u32)>,
+    desktop_texture: Option<egui::TextureHandle>,
+    desktop_frames: u64,
+    desktop_error: String,
+    desktop_focused: bool,
+    window_focused: bool,
+    desktop_last_pos: Option<(u16, u16)>,
+    desktop_last_move_sent: Option<Instant>,
+    pressed_keys: HashSet<u32>,
+    pressed_buttons: HashSet<u32>,
+    /// Tab/Escape/arrow events extracted before egui focus
+    /// traversal can consume them; replayed into the desktop.
+    stashed_keys: Vec<egui::Event>,
+
+    log: VecDeque<String>,
+    log_bytes: usize,
+}
+
+impl GuiApp {
+    pub fn new(cc: &eframe::CreationContext<'_>, loaded: LoadedConfig) -> Self {
+        install_cjk_font(&cc.egui_ctx);
+        let cfg = loaded.config;
+        GuiApp {
+            backend: crate::backend::spawn_backend(),
+            backend_dead: false,
+            cfg_saved: cfg.clone(),
+            cfg_prev: cfg.clone(),
+            cfg,
+            unknown_keys: loaded.unknown,
+            config_warning: loaded.warning,
+            config_save_blocked: loaded.save_blocked,
+            cfg_last_edit: None,
+            save_status: String::new(),
+            save_failed: false,
+            operator_state: OperatorState::Disconnected,
+            operator_status: "not connected".to_string(),
+            client_state: ClientState::Stopped,
+            client_status: "client not running".to_string(),
+            new_forward: String::new(),
+            clients: Vec::new(),
+            selected_client: None,
+            last_refresh: None,
+            tab: Tab::Shell,
+            shell_input: String::new(),
+            shell_timeout_secs: 60,
+            shell_lines: VecDeque::new(),
+            shell_bytes: 0,
+            shell_exit: None,
+            shell_running: false,
+            shell_session: None,
+            pending_shell: None,
+            shell_cancelling: false,
+            file_path: ".".to_string(),
+            file_entries: Vec::new(),
+            file_error: String::new(),
+            selected_entry: None,
+            pending_list: None,
+            queued_list: None,
+            transfer_status: String::new(),
+            transfer_progress: None,
+            pending_transfer: None,
+            dialog: None,
+            desktop_session: None,
+            desktop_client: None,
+            pending_desktop: None,
+            desktop_start_cancelled: false,
+            desktop_claimed_size: None,
+            desktop_size: None,
+            desktop_texture: None,
+            desktop_frames: 0,
+            desktop_error: String::new(),
+            desktop_focused: false,
+            window_focused: true,
+            desktop_last_pos: None,
+            desktop_last_move_sent: None,
+            pressed_keys: HashSet::new(),
+            pressed_buttons: HashSet::new(),
+            stashed_keys: Vec::new(),
+            log: VecDeque::new(),
+            log_bytes: 0,
+        }
+    }
+
+    fn operator_connected(&self) -> bool {
+        self.operator_state == OperatorState::Connected
+    }
+
+    fn push_log(&mut self, line: String) {
+        let line = sanitize(&line, LOG_LINE_CAP);
+        self.log_bytes += line.len();
+        self.log.push_back(line);
+        while self.log_bytes > LOG_BYTES_CAP {
+            match self.log.pop_front() {
+                Some(old) => self.log_bytes -= old.len(),
+                None => break,
+            }
+        }
+    }
+
+    /// Queue a command; false (with visible feedback) when the
+    /// backend is gone or its bounded queue is full (M20/C1).
+    fn send(&mut self, cmd: BackendCmd) -> bool {
+        if self.backend_dead {
+            return false;
+        }
+        match self.backend.cmd_tx.try_send(cmd) {
+            Ok(()) => true,
+            Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
+                self.push_log("backend busy: command dropped, try again".to_string());
+                false
+            }
+            Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
+                self.on_backend_dead();
+                false
+            }
+        }
+    }
+
+    /// Desktop input is high-rate: a full queue drops the event
+    /// (moves are superseded by the next one) instead of logging.
+    fn send_input(&mut self, cmd: BackendCmd) {
+        if self.backend_dead {
+            return;
+        }
+        match self.backend.cmd_tx.try_send(cmd) {
+            Ok(()) => {}
+            Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {}
+            Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
+                self.on_backend_dead();
+            }
+        }
+    }
+
+    fn on_backend_dead(&mut self) {
+        if self.backend_dead {
+            return;
+        }
+        self.backend_dead = true;
+        self.operator_state = OperatorState::Disconnected;
+        self.operator_status = "backend died".to_string();
+        self.client_state = ClientState::Stopped;
+        self.client_status = "backend died".to_string();
+        self.reset_target_state(false);
+        self.clients.clear();
+        self.selected_client = None;
+        self.push_log("backend thread died; restart the GUI".to_string());
+    }
+
+    // -- settings persistence (debounced, with feedback) -------------
+
+    fn check_config_dirty(&mut self) {
+        if self.cfg != self.cfg_prev {
+            self.cfg_prev = self.cfg.clone();
+            self.cfg_last_edit = Some(Instant::now());
+        }
+        let due = match self.cfg_last_edit {
+            Some(t) => t.elapsed() > Duration::from_millis(800),
+            None => false,
+        };
+        if due && self.cfg != self.cfg_saved {
+            self.cfg_last_edit = None;
+            if self.config_save_blocked {
+                self.save_status =
+                    "settings not saved: original config file is being preserved".to_string();
+                self.save_failed = true;
+                self.cfg_saved = self.cfg.clone();
+            } else {
+                self.do_save();
+            }
+        }
+    }
+
+    fn do_save(&mut self) {
+        match self.cfg.save(&self.unknown_keys) {
+            Ok(()) => {
+                self.cfg_saved = self.cfg.clone();
+                self.save_status = "settings saved".to_string();
+                self.save_failed = false;
+            }
+            Err(e) => {
+                self.save_status = format!("cannot save settings: {}", e);
+                self.save_failed = true;
+            }
+        }
+    }
+
+    fn save_now(&mut self) {
+        if !self.config_save_blocked && self.cfg != self.cfg_saved {
+            self.cfg_last_edit = None;
+            self.do_save();
+        }
+    }
+
+    fn selected_client_name(&self) -> String {
+        self.clients
+            .iter()
+            .find(|c| Some(c.id) == self.selected_client)
+            .map(|c| format!("{} (id {})", sanitize(&c.name, 128), c.id))
+            .unwrap_or_else(|| "none".to_string())
+    }
+
+    // -- state reset --------------------------------------------------
+
+    /// Clear everything bound to the selected client: desktop
+    /// session, shell run, file listing, transfer. With
+    /// `stop_remote`, a live desktop session is stopped on the
+    /// client first. Held remote keys/buttons are released.
+    fn reset_target_state(&mut self, stop_remote: bool) {
+        self.release_all_input();
+        if let Some(session_id) = self.desktop_session.take() {
+            if stop_remote {
+                self.send(BackendCmd::StopDesktop { session_id });
+            }
+        }
+        if self.pending_desktop.take().is_some() {
+            self.desktop_start_cancelled = true;
+        }
+        self.desktop_client = None;
+        self.desktop_claimed_size = None;
+        self.desktop_size = None;
+        self.desktop_texture = None;
+        self.desktop_frames = 0;
+        self.desktop_error.clear();
+        self.desktop_focused = false;
+        self.desktop_last_pos = None;
+
+        self.shell_running = false;
+        self.shell_session = None;
+        self.pending_shell = None;
+        self.shell_cancelling = false;
+        self.shell_lines.clear();
+        self.shell_bytes = 0;
+        self.shell_exit = None;
+
+        self.file_entries.clear();
+        self.file_error.clear();
+        self.selected_entry = None;
+        if let Some(pending) = &mut self.pending_list {
+            pending.cancelled = true;
+        }
+        self.queued_list = None;
+        self.pending_transfer = None;
+        self.transfer_progress = None;
+        self.transfer_status.clear();
+        self.dialog = None;
+    }
+
+    fn reset_operator_state(&mut self, stop_remote: bool) {
+        self.reset_target_state(stop_remote);
+        self.clients.clear();
+        self.selected_client = None;
+        self.last_refresh = None;
+    }
+
+    // -- actions -------------------------------------------------------
+
+    fn connect_operator(&mut self) {
+        if self.operator_state != OperatorState::Disconnected {
+            return;
+        }
+        if let Err(e) = validate_server_addr(self.cfg.server.trim()) {
+            self.operator_status = e;
+            return;
+        }
+        let token = self.cfg.effective_operator_token().to_string();
+        if let Err(e) = validate_token(&token, "operator token") {
+            self.operator_status = e.to_string();
+            return;
+        }
+        self.save_now();
+        self.operator_status = format!("connecting to {} …", self.cfg.server.trim());
+        if self.send(BackendCmd::ConnectOperator {
+            server: self.cfg.server.trim().to_string(),
+            token,
+        }) {
+            self.operator_state = OperatorState::Connecting {
+                since: Instant::now(),
+            };
+        } else {
+            self.operator_status = "backend unavailable".to_string();
+        }
+    }
+
+    fn disconnect_operator(&mut self) {
+        match self.operator_state {
+            OperatorState::Connecting { .. } => {
+                self.send(BackendCmd::DisconnectOperator);
+                self.operator_state = OperatorState::Disconnected;
+                self.operator_status = "connect cancelled".to_string();
+            }
+            OperatorState::Connected => {
+                self.reset_operator_state(true);
+                self.send(BackendCmd::DisconnectOperator);
+                self.operator_state = OperatorState::Disconnected;
+                self.operator_status = "disconnected".to_string();
+            }
+            OperatorState::Disconnected => {}
+        }
+    }
+
+    fn start_client(&mut self) {
+        if self.client_state != ClientState::Stopped {
+            return;
+        }
+        if let Err(e) = validate_server_addr(self.cfg.server.trim()) {
+            self.client_status = e;
+            return;
+        }
+        let token = self.cfg.client_token().to_string();
+        if let Err(e) = validate_token(&token, "client token") {
+            self.client_status = e.to_string();
+            return;
+        }
+        if self.cfg.client_name.trim().is_empty() {
+            self.client_status = "client name must not be empty".to_string();
+            return;
+        }
+        let file_root = PathBuf::from(self.cfg.file_root.trim());
+        if file_root.is_file() {
+            self.client_status = format!(
+                "file root {} is a file, not a directory",
+                absolute_display(&file_root)
+            );
+            return;
+        }
+        let mut forwards = Vec::new();
+        for spec in &self.cfg.forwards {
+            match Forward::parse(spec) {
+                Ok(f) => forwards.push(f),
+                Err(e) => {
+                    self.client_status = format!("bad forward {:?}: {}", spec, e);
+                    return;
+                }
+            }
+        }
+        let desktop = if self.cfg.desktop_enabled {
+            match DesktopFormat::parse(self.cfg.desktop_format.trim()) {
+                Some(fmt) => Some(DesktopConfig::new(
+                    self.cfg.desktop_fps,
+                    self.cfg.desktop_quality,
+                    fmt,
+                )),
+                None => {
+                    self.client_status = format!(
+                        "bad desktop format {:?} (use jpeg or png)",
+                        self.cfg.desktop_format
+                    );
+                    return;
+                }
+            }
+        } else {
+            None
+        };
+        self.save_now();
+        self.client_status = format!("starting client → {} …", self.cfg.server.trim());
+        if self.send(BackendCmd::StartClient {
+            server: self.cfg.server.trim().to_string(),
+            token,
+            forwards,
+            name: self.cfg.client_name.trim().to_string(),
+            file_root,
+            desktop,
+            enable_shell: self.cfg.shell_enabled,
+            enable_files: self.cfg.files_enabled,
+        }) {
+            self.client_state = ClientState::Starting;
+        } else {
+            self.client_status = "backend unavailable".to_string();
+        }
+    }
+
+    fn stop_client(&mut self) {
+        if self.client_state == ClientState::Stopped {
+            return;
+        }
+        self.client_state = ClientState::Stopping {
+            since: Instant::now(),
+        };
+        self.client_status = "stopping client …".to_string();
+        self.send(BackendCmd::StopClient);
+    }
+
+    fn run_shell(&mut self) {
+        if self.shell_running {
+            return;
+        }
+        let Some(client_id) = self.selected_client else {
+            self.shell_exit = Some("pick a client first".to_string());
+            return;
+        };
+        if !self.operator_connected() {
+            self.shell_exit = Some("operator is not connected".to_string());
+            return;
+        }
+        let command = self.shell_input.trim().to_string();
+        if command.is_empty() {
+            return;
+        }
+        let timeout_secs = self.shell_timeout_secs.clamp(1, 3600);
+        self.shell_lines.clear();
+        self.shell_bytes = 0;
+        self.shell_exit = None;
+        self.shell_session = None;
+        self.shell_cancelling = false;
+        if self.send(BackendCmd::RunShell {
+            client_id,
+            shell: self.cfg.shell.clone(),
+            command,
+            timeout_secs,
+        }) {
+            // Only clear the input once the request is really queued.
+            self.shell_input.clear();
+            self.shell_running = true;
+            self.pending_shell = Some(PendingShell {
+                client_id,
+                deadline: Instant::now() + Duration::from_secs(timeout_secs as u64 + 20),
+            });
+        } else {
+            self.shell_exit = Some("backend unavailable; command not sent".to_string());
+        }
+    }
+
+    fn cancel_shell(&mut self) {
+        match self.shell_session {
+            Some(session_id) => {
+                if self.send(BackendCmd::CancelShell { session_id }) {
+                    self.shell_cancelling = true;
+                    self.shell_exit = Some("cancelling …".to_string());
+                }
+            }
+            None => {
+                self.shell_exit =
+                    Some("shell run has not started yet; nothing to cancel".to_string());
+            }
+        }
+    }
+
+    fn list_dir(&mut self) {
+        let Some(client_id) = self.selected_client else {
+            self.file_error = "pick a client first".to_string();
+            return;
+        };
+        if !self.operator_connected() {
+            self.file_error = "operator is not connected".to_string();
+            return;
+        }
+        let path = self.file_path.clone();
+        if self.pending_list.is_some() {
+            // Serialise list requests so answers correlate exactly;
+            // only the latest queued path is kept.
+            self.queued_list = Some((client_id, path));
+            return;
+        }
+        self.send_list(client_id, path);
+    }
+
+    fn send_list(&mut self, client_id: u32, path: String) {
+        self.file_error.clear();
+        self.selected_entry = None;
+        if self.send(BackendCmd::ListDir {
+            client_id,
+            path: path.clone(),
+        }) {
+            self.pending_list = Some(PendingList {
+                client_id,
+                path,
+                deadline: Instant::now() + Duration::from_secs(30),
+                cancelled: false,
+            });
+        } else {
+            self.file_error = "backend unavailable".to_string();
+        }
+    }
+
+    fn download_selected(&mut self) {
+        if !self.operator_connected() {
+            self.file_error = "operator is not connected".to_string();
+            return;
+        }
+        if self.pending_transfer.is_some() || self.dialog.is_some() {
+            self.transfer_status = "another transfer is already in progress".to_string();
+            return;
+        }
+        let (Some(idx), Some(client_id)) = (self.selected_entry, self.selected_client) else {
+            self.file_error = "pick a client and a file first".to_string();
+            return;
+        };
+        let Some(entry) = self.file_entries.get(idx) else {
+            return;
+        };
+        if entry.is_dir {
+            self.file_error = "that entry is a directory".to_string();
+            return;
+        }
+        if !entry_name_safe(&entry.name) {
+            self.file_error =
+                "refusing entry with a path separator or control characters in its name"
+                    .to_string();
+            return;
+        }
+        let remote = join_remote_path(&self.file_path, &entry.name);
+        let file_name = entry.name.clone();
+        let size = entry.size;
+        let (tx, rx) = std_mpsc::channel();
+        std::thread::spawn(move || {
+            let picked = rfd::FileDialog::new().set_file_name(&file_name).save_file();
+            let _ = tx.send(picked);
+        });
+        self.dialog = Some((
+            DialogRequest::Download {
+                client_id,
+                remote,
+                size,
+            },
+            rx,
+        ));
+        self.transfer_status = "choose where to save …".to_string();
+    }
+
+    fn upload_picked(&mut self) {
+        if !self.operator_connected() {
+            self.file_error = "operator is not connected".to_string();
+            return;
+        }
+        if self.pending_transfer.is_some() || self.dialog.is_some() {
+            self.transfer_status = "another transfer is already in progress".to_string();
+            return;
+        }
+        let Some(client_id) = self.selected_client else {
+            self.file_error = "pick a client first".to_string();
+            return;
+        };
+        let dir = self.file_path.clone();
+        let (tx, rx) = std_mpsc::channel();
+        std::thread::spawn(move || {
+            let picked = rfd::FileDialog::new().pick_file();
+            let _ = tx.send(picked);
+        });
+        self.dialog = Some((DialogRequest::Upload { client_id, dir }, rx));
+        self.transfer_status = "choose a file to upload …".to_string();
+    }
+
+    fn poll_dialog(&mut self) {
+        let Some((_request, rx)) = &self.dialog else {
+            return;
+        };
+        let picked = match rx.try_recv() {
+            Ok(picked) => picked,
+            Err(std_mpsc::TryRecvError::Empty) => return,
+            Err(std_mpsc::TryRecvError::Disconnected) => None,
+        };
+        let (request, _) = self.dialog.take().unwrap();
+        let Some(local) = picked else {
+            self.transfer_status = "cancelled".to_string();
+            return;
+        };
+        if !self.operator_connected() {
+            self.transfer_status = "operator disconnected; transfer not started".to_string();
+            return;
+        }
+        match request {
+            DialogRequest::Download {
+                client_id,
+                remote,
+                size,
+            } => {
+                if self.selected_client != Some(client_id) {
+                    self.transfer_status =
+                        "selected client changed; download not started".to_string();
+                    return;
+                }
+                self.transfer_status = format!("downloading {} …", sanitize(&remote, 256));
+                self.transfer_progress = Some((0, size));
+                if self.send(BackendCmd::Download {
+                    client_id,
+                    remote: remote.clone(),
+                    local,
+                }) {
+                    self.pending_transfer = Some(PendingTransfer {
+                        kind: TransferKind::Download,
+                        client_id,
+                        dir: self.file_path.clone(),
+                        request_id: None,
+                        last_progress: Instant::now(),
+                    });
+                } else {
+                    self.transfer_progress = None;
+                    self.transfer_status = "backend unavailable".to_string();
+                }
+            }
+            DialogRequest::Upload { client_id, dir } => {
+                if self.selected_client != Some(client_id) || self.file_path != dir {
+                    self.transfer_status =
+                        "selected client/path changed; upload not started".to_string();
+                    return;
+                }
+                let name = local
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| "upload".to_string());
+                if !entry_name_safe(&name) {
+                    self.transfer_status = "refusing file name with path separators".to_string();
+                    return;
+                }
+                let remote = join_remote_path(&dir, &name);
+                self.transfer_status = format!(
+                    "uploading {} → {} …",
+                    local.display(),
+                    sanitize(&remote, 256)
+                );
+                self.transfer_progress = Some((0, 0));
+                if self.send(BackendCmd::Upload {
+                    client_id,
+                    local,
+                    remote,
+                }) {
+                    self.pending_transfer = Some(PendingTransfer {
+                        kind: TransferKind::Upload,
+                        client_id,
+                        dir,
+                        request_id: None,
+                        last_progress: Instant::now(),
+                    });
+                } else {
+                    self.transfer_progress = None;
+                    self.transfer_status = "backend unavailable".to_string();
+                }
+            }
+        }
+    }
+
+    fn cancel_transfer(&mut self) {
+        let Some(pending) = &self.pending_transfer else {
+            return;
+        };
+        match pending.request_id {
+            Some(request_id) => {
+                let cmd = match pending.kind {
+                    TransferKind::Download => BackendCmd::CancelDownload { request_id },
+                    TransferKind::Upload => BackendCmd::CancelUpload { request_id },
+                };
+                if self.send(cmd) {
+                    self.transfer_status = "cancelling transfer …".to_string();
+                }
+            }
+            None => {
+                self.transfer_status =
+                    "transfer has not started yet; nothing to cancel".to_string();
+            }
+        }
+    }
+
+    fn start_desktop(&mut self) {
+        if self.desktop_session.is_some() || self.pending_desktop.is_some() {
+            return;
+        }
+        let Some(client_id) = self.selected_client else {
+            self.desktop_error = "pick a client first".to_string();
+            return;
+        };
+        if !self.operator_connected() {
+            self.desktop_error = "operator is not connected".to_string();
+            return;
+        }
+        let Some(format) = DesktopFormat::parse(self.cfg.desktop_format.trim()) else {
+            self.desktop_error = format!(
+                "bad desktop format {:?} (use jpeg or png)",
+                self.cfg.desktop_format
+            );
+            return;
+        };
+        self.desktop_error.clear();
+        self.desktop_frames = 0;
+        self.desktop_texture = None;
+        self.desktop_size = None;
+        self.desktop_claimed_size = None;
+        self.desktop_start_cancelled = false;
+        if self.send(BackendCmd::StartDesktop {
+            client_id,
+            fps: self.cfg.desktop_fps,
+            quality: self.cfg.desktop_quality,
+            format,
+        }) {
+            self.pending_desktop = Some(PendingDesktop {
+                client_id,
+                deadline: Instant::now() + Duration::from_secs(30),
+            });
+        } else {
+            self.desktop_error = "backend unavailable".to_string();
+        }
+    }
+
+    fn stop_desktop(&mut self) {
+        self.release_all_input();
+        if let Some(session_id) = self.desktop_session.take() {
+            self.send(BackendCmd::StopDesktop { session_id });
+        }
+        if self.pending_desktop.take().is_some() {
+            self.desktop_start_cancelled = true;
+        }
+        self.desktop_client = None;
+        self.desktop_claimed_size = None;
+        self.desktop_size = None;
+        self.desktop_texture = None;
+        self.desktop_focused = false;
+        self.desktop_last_pos = None;
+    }
+
+    /// Send one desktop input event, but only to the session bound
+    /// to the currently selected client (H11 double-check).
+    fn send_desktop_input(&mut self, kind: u8, x: u16, y: u16, key: u32, pressed: u8) {
+        if self.desktop_client != self.selected_client {
+            return;
+        }
+        if let Some(session_id) = self.desktop_session {
+            self.send_input(BackendCmd::DesktopInput {
+                session_id,
+                kind,
+                x,
+                y,
+                key,
+                pressed,
+            });
+        }
+    }
+
+    fn key_down(&mut self, keysym: u32) {
+        if self.pressed_keys.insert(keysym) {
+            self.send_desktop_input(2, 0, 0, keysym, 1);
+        }
+    }
+
+    fn key_up(&mut self, keysym: u32) {
+        if self.pressed_keys.remove(&keysym) {
+            self.send_desktop_input(2, 0, 0, keysym, 0);
+        }
+    }
+
+    /// Release every held remote key/button (focus loss, stop,
+    /// switch, disconnect) so nothing sticks on the remote (M12).
+    fn release_all_input(&mut self) {
+        let keys: Vec<u32> = self.pressed_keys.drain().collect();
+        for keysym in keys {
+            self.send_desktop_input(2, 0, 0, keysym, 0);
+        }
+        let buttons: Vec<u32> = self.pressed_buttons.drain().collect();
+        let (x, y) = self.desktop_last_pos.unwrap_or((0, 0));
+        for button in buttons {
+            self.send_desktop_input(1, x, y, button, 0);
+        }
+    }
+
+    /// Send modifier keys themselves as key events whenever their
+    /// state changes (egui reports no Key event for a bare modifier
+    /// press, so this diffs the polled modifier state).
+    fn sync_modifiers(&mut self, modifiers: egui::Modifiers) {
+        for (down, keysym) in [
+            (modifiers.shift, 0xffe1),   // Shift_L
+            (modifiers.ctrl, 0xffe3),    // Control_L
+            (modifiers.alt, 0xffe9),     // Alt_L
+            (modifiers.mac_cmd, 0xffeb), // Super_L (macOS Cmd)
+        ] {
+            if down {
+                self.key_down(keysym);
+            } else {
+                self.key_up(keysym);
+            }
+        }
+    }
+
+    /// Type one character as a key tap (IME/composed text, paste).
+    fn tap_char(&mut self, c: char) {
+        let Some((keysym, need_shift)) = char_to_keysym(c) else {
+            return;
+        };
+        let shift_held = self.pressed_keys.contains(&0xffe1);
+        if need_shift && !shift_held {
+            self.key_down(0xffe1);
+        }
+        self.key_down(keysym);
+        self.key_up(keysym);
+        if need_shift && !shift_held {
+            self.key_up(0xffe1);
+        }
+    }
+
+    // -- backend events -------------------------------------------------
+
+    /// Drain backend events with a time/byte budget so a flood
+    /// (shell output, frames) cannot stall a UI frame (C1). Any
+    /// remainder is handled next frame via an immediate repaint.
+    fn drain_events(&mut self, ctx: &egui::Context) {
+        let deadline = Instant::now() + DRAIN_TIME_BUDGET;
+        let mut bytes = 0usize;
+        loop {
+            match self.backend.event_rx.try_recv() {
+                Ok(ev) => {
+                    bytes += event_bytes(&ev);
+                    self.on_backend_event(ctx, ev);
+                    if bytes > DRAIN_BYTES_BUDGET || Instant::now() > deadline {
+                        ctx.request_repaint();
+                        break;
+                    }
+                }
+                Err(tokio::sync::mpsc::error::TryRecvError::Empty) => break,
+                Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => {
+                    self.on_backend_dead();
+                    break;
+                }
+            }
+        }
+    }
+
+    fn on_backend_event(&mut self, ctx: &egui::Context, ev: BackendEvent) {
+        match ev {
+            BackendEvent::Session(se) => self.on_session_event(se),
+            BackendEvent::Client(ce) => self.on_client_event(ce),
+            BackendEvent::OperatorConnectFailed(msg) => {
+                let msg = sanitize(&msg, 512);
+                match self.operator_state {
+                    OperatorState::Connecting { .. } => {
+                        self.operator_state = OperatorState::Disconnected;
+                        self.operator_status = msg.clone();
+                    }
+                    OperatorState::Connected => {
+                        // Refused duplicate connect; stay connected.
+                    }
+                    OperatorState::Disconnected => {
+                        self.operator_status = msg.clone();
+                    }
+                }
+                self.push_log(format!("operator: {}", msg));
+            }
+            BackendEvent::ClientFailed(msg) => {
+                self.client_state = ClientState::Stopped;
+                self.client_status = format!("client failed: {}", sanitize(&msg, 512));
+                self.push_log(self.client_status.clone());
+            }
+            BackendEvent::ClientNotice(msg) => {
+                self.client_status = sanitize(&msg, 512);
+                self.push_log(self.client_status.clone());
+            }
+            BackendEvent::ClientStopped => {
+                self.client_state = ClientState::Stopped;
+                self.client_status = "client stopped".to_string();
+            }
+            BackendEvent::DesktopFrameDecoded {
+                session_id,
+                width,
+                height,
+                rgb,
+            } => {
+                if self.desktop_session != Some(session_id)
+                    || self.desktop_client != self.selected_client
+                {
+                    return; // stale frame for a session we left
+                }
+                if width == 0 || height == 0 || rgb.len() != (width * height * 3) as usize {
+                    self.desktop_error = "decoded frame has inconsistent size".to_string();
+                    return;
+                }
+                // Geometry comes from the decoded frame, never from
+                // the DesktopStarted claim (M16).
+                if let Some(claimed) = self.desktop_claimed_size {
+                    if claimed != (width, height) && self.desktop_frames == 0 {
+                        self.push_log(format!(
+                            "desktop size is {}x{} (client announced {}x{})",
+                            width, height, claimed.0, claimed.1
+                        ));
+                    }
+                }
+                self.desktop_size = Some((width, height));
+                let image = egui::ColorImage::from_rgb([width as usize, height as usize], &rgb);
+                match &mut self.desktop_texture {
+                    Some(tex) => tex.set(image, egui::TextureOptions::LINEAR),
+                    None => {
+                        self.desktop_texture = Some(ctx.load_texture(
+                            "desktop-frame",
+                            image,
+                            egui::TextureOptions::LINEAR,
+                        ));
+                    }
+                }
+                self.desktop_frames += 1;
+                self.desktop_error.clear();
+            }
+            BackendEvent::DesktopFrameError {
+                session_id,
+                message,
+            } => {
+                if self.desktop_session == Some(session_id) {
+                    self.desktop_error =
+                        format!("cannot decode frame: {}", sanitize(&message, 256));
+                }
+            }
+        }
+    }
+
+    fn on_session_event(&mut self, ev: SessionEvent) {
+        match ev {
+            SessionEvent::Connected => {
+                self.operator_state = OperatorState::Connected;
+                self.operator_status = format!("connected to {}", self.cfg.server.trim());
+                self.push_log("operator connected".to_string());
+                self.send(BackendCmd::RefreshClients);
+                self.last_refresh = Some(Instant::now());
+            }
+            SessionEvent::Disconnected(reason) => {
+                let was_connected = self.operator_connected();
+                self.operator_state = OperatorState::Disconnected;
+                self.reset_operator_state(false);
+                if was_connected || !reason.contains("by user") {
+                    self.operator_status = format!("disconnected: {}", sanitize(&reason, 256));
+                }
+                self.push_log(format!("operator disconnected: {}", sanitize(&reason, 256)));
+            }
+            SessionEvent::Clients(clients) => {
+                self.clients = clients.into_iter().take(CLIENTS_CAP).collect();
+                if let Some(sel) = self.selected_client {
+                    if !self.clients.iter().any(|c| c.id == sel) {
+                        // Selected client vanished: stop its desktop
+                        // session and clear bound state (H11).
+                        self.reset_target_state(true);
+                        self.selected_client = None;
+                        self.file_path = ".".to_string();
+                        self.push_log("selected client disconnected".to_string());
+                    }
+                }
+                self.last_refresh = Some(Instant::now());
+            }
+            SessionEvent::ShellStarted { session_id } => {
+                let ours = self
+                    .pending_shell
+                    .as_ref()
+                    .map(|p| Some(p.client_id) == self.selected_client)
+                    .unwrap_or(false);
+                if ours && self.shell_session.is_none() {
+                    self.shell_session = Some(session_id);
+                }
+                // Otherwise stale/unknown: its output and exit are
+                // dropped by id mismatch below.
+            }
+            SessionEvent::ShellOutput {
+                session_id,
+                stderr,
+                text,
+            } => {
+                if Some(session_id) == self.shell_session {
+                    self.append_shell_text(stderr, &text);
+                }
+            }
+            SessionEvent::ShellExit {
+                session_id,
+                code,
+                message,
+            } => {
+                let ours = Some(session_id) == self.shell_session
+                    || (self.pending_shell.is_some() && self.shell_session.is_none());
+                if ours {
+                    self.shell_running = false;
+                    self.shell_session = None;
+                    self.pending_shell = None;
+                    self.shell_cancelling = false;
+                    let message = sanitize(&message, 512);
+                    self.shell_exit = Some(if message.is_empty() {
+                        format!("exit code {}", code)
+                    } else {
+                        format!("exit code {}: {}", code, message)
+                    });
+                }
+            }
+            SessionEvent::FileList {
+                ok,
+                message,
+                entries,
+                ..
+            } => {
+                let pending = self.pending_list.take();
+                match pending {
+                    Some(p) if !p.cancelled && Some(p.client_id) == self.selected_client => {
+                        if ok {
+                            self.file_entries =
+                                entries.into_iter().take(FILE_ENTRIES_CAP).collect();
+                            self.file_error.clear();
+                        } else {
+                            self.file_entries.clear();
+                            self.file_error = sanitize(&message, 512);
+                        }
+                    }
+                    _ => {} // stale or cancelled answer: drop it
+                }
+                if let Some((client_id, path)) = self.queued_list.take() {
+                    if self.operator_connected() && self.selected_client == Some(client_id) {
+                        self.file_path = path.clone();
+                        self.send_list(client_id, path);
+                    }
+                }
+            }
+            SessionEvent::DownloadStarted {
+                request_id, total, ..
+            } => {
+                if self.bind_transfer(TransferKind::Download, request_id) {
+                    self.transfer_progress = Some((0, total));
+                }
+            }
+            SessionEvent::DownloadProgress {
+                request_id,
+                received,
+                total,
+            } => {
+                if self.transfer_matches(TransferKind::Download, request_id) {
+                    self.transfer_progress = Some((received, total));
+                    if let Some(p) = &mut self.pending_transfer {
+                        p.last_progress = Instant::now();
+                    }
+                }
+            }
+            SessionEvent::DownloadDone {
+                request_id,
+                ok,
+                message,
+                path,
+            } => {
+                if self.bind_transfer(TransferKind::Download, request_id) {
+                    self.pending_transfer = None;
+                    self.transfer_progress = None;
+                    self.transfer_status = if ok {
+                        format!("downloaded → {}", path.display())
+                    } else {
+                        format!("download failed: {}", sanitize(&message, 512))
+                    };
+                    self.push_log(self.transfer_status.clone());
+                }
+            }
+            SessionEvent::UploadStarted { request_id, total } => {
+                if self.bind_transfer(TransferKind::Upload, request_id) {
+                    self.transfer_progress = Some((0, total));
+                }
+            }
+            SessionEvent::UploadProgress {
+                request_id,
+                sent,
+                total,
+            } => {
+                if self.transfer_matches(TransferKind::Upload, request_id) {
+                    self.transfer_progress = Some((sent, total));
+                    if let Some(p) = &mut self.pending_transfer {
+                        p.last_progress = Instant::now();
+                    }
+                }
+            }
+            SessionEvent::UploadDone {
+                request_id,
+                ok,
+                message,
+            } => {
+                if self.bind_transfer(TransferKind::Upload, request_id) {
+                    let pending = self.pending_transfer.take();
+                    self.transfer_progress = None;
+                    self.transfer_status = if ok {
+                        format!("upload done: {}", sanitize(&message, 512))
+                    } else {
+                        format!("upload failed: {}", sanitize(&message, 512))
+                    };
+                    self.push_log(self.transfer_status.clone());
+                    // Refresh only the listing the upload belonged
+                    // to, and only if still looking at it (M17).
+                    if ok {
+                        if let Some(p) = pending {
+                            if self.selected_client == Some(p.client_id)
+                                && self.file_path == p.dir
+                                && self.operator_connected()
+                            {
+                                self.list_dir();
+                            }
+                        }
+                    }
+                }
+            }
+            SessionEvent::DesktopStarted {
+                session_id,
+                width,
+                height,
+            } => {
+                let expected = self
+                    .pending_desktop
+                    .as_ref()
+                    .map(|p| p.client_id == self.selected_client.unwrap_or(0))
+                    .unwrap_or(false)
+                    && self.operator_connected();
+                if expected {
+                    let pending = self.pending_desktop.take().unwrap();
+                    self.desktop_session = Some(session_id);
+                    self.desktop_client = Some(pending.client_id);
+                    self.desktop_claimed_size = Some((width, height));
+                    self.desktop_size = None;
+                    self.desktop_texture = None;
+                    self.desktop_frames = 0;
+                    self.desktop_error.clear();
+                    self.desktop_start_cancelled = false;
+                    self.push_log(format!(
+                        "desktop session started (client announced {}x{})",
+                        width, height
+                    ));
+                } else {
+                    // Orphan: started after we switched client,
+                    // timed out, or double-clicked. Stop it on the
+                    // client instead of leaking a capture session.
+                    self.desktop_start_cancelled = false;
+                    self.send(BackendCmd::StopDesktop { session_id });
+                    self.push_log("stopped an unexpected desktop session".to_string());
+                }
+            }
+            SessionEvent::DesktopFailed {
+                session_id,
+                message,
+            } => {
+                if self.pending_desktop.is_some() {
+                    self.pending_desktop = None;
+                    self.desktop_error = sanitize(&message, 512);
+                } else if self.desktop_session == Some(session_id) {
+                    self.release_all_input();
+                    self.desktop_session = None;
+                    self.desktop_client = None;
+                    self.desktop_size = None;
+                    self.desktop_texture = None;
+                    self.desktop_error = sanitize(&message, 512);
+                }
+                // Otherwise stale: ignore.
+            }
+            SessionEvent::DesktopFrame { .. } => {
+                // Frames are intercepted and decoded in the backend;
+                // one arriving here is unexpected and dropped.
+            }
+            SessionEvent::DesktopStopped { session_id } => {
+                if self.desktop_session == Some(session_id) {
+                    self.release_all_input();
+                    self.desktop_session = None;
+                    self.desktop_client = None;
+                    self.desktop_claimed_size = None;
+                    self.desktop_size = None;
+                    self.desktop_texture = None;
+                    self.desktop_focused = false;
+                }
+            }
+            SessionEvent::Error(msg) => {
+                // Request-queue failures from the backend clear the
+                // matching pending state so nothing sticks (M17).
+                if msg.starts_with("desktop request failed") {
+                    self.pending_desktop = None;
+                    self.desktop_error = sanitize(&msg, 512);
+                } else if msg.starts_with("shell request failed") {
+                    self.shell_running = false;
+                    self.pending_shell = None;
+                    self.shell_exit = Some(sanitize(&msg, 512));
+                } else if msg.starts_with("list request failed") {
+                    self.pending_list = None;
+                    self.file_error = sanitize(&msg, 512);
+                } else if msg.starts_with("download request failed")
+                    || msg.starts_with("upload request failed")
+                {
+                    self.pending_transfer = None;
+                    self.transfer_progress = None;
+                    self.transfer_status = sanitize(&msg, 512);
+                }
+                self.push_log(sanitize(&msg, 512));
+            }
+        }
+    }
+
+    /// Bind a transfer request id on first answer; true when the
+    /// event belongs to the pending transfer.
+    fn bind_transfer(&mut self, kind: TransferKind, request_id: u32) -> bool {
+        match &mut self.pending_transfer {
+            Some(p) if p.kind == kind => match p.request_id {
+                None => {
+                    p.request_id = Some(request_id);
+                    p.last_progress = Instant::now();
+                    true
+                }
+                Some(id) => id == request_id,
+            },
+            _ => false,
+        }
+    }
+
+    fn transfer_matches(&self, kind: TransferKind, request_id: u32) -> bool {
+        match &self.pending_transfer {
+            Some(p) => p.kind == kind && p.request_id == Some(request_id),
+            None => false,
+        }
+    }
+
+    fn append_shell_text(&mut self, stderr: bool, text: &str) {
+        // One chunk can be megabytes; process a bounded slice and
+        // say so, instead of stalling the UI splitting it all.
+        let (text, truncated) = if text.len() > 256 * 1024 {
+            let mut end = 256 * 1024;
+            while !text.is_char_boundary(end) {
+                end -= 1;
+            }
+            (&text[..end], true)
+        } else {
+            (text, false)
+        };
+        for raw_line in text.split('\n') {
+            let line = sanitize_line(raw_line, SHELL_LINE_CAP);
+            self.shell_bytes += line.len();
+            self.shell_lines.push_back((stderr, line));
+            while self.shell_bytes > SHELL_TEXT_CAP {
+                match self.shell_lines.pop_front() {
+                    Some((_, old)) => self.shell_bytes -= old.len(),
+                    None => break,
+                }
+            }
+        }
+        if truncated {
+            let marker = "… (output chunk truncated)".to_string();
+            self.shell_bytes += marker.len();
+            self.shell_lines.push_back((stderr, marker));
+        }
+    }
+
+    fn on_client_event(&mut self, ev: ClientEvent) {
+        match ev {
+            ClientEvent::Connecting { addr } => {
+                if self.client_state != ClientState::Stopped {
+                    self.client_state = ClientState::Starting;
+                }
+                self.client_status = format!("connecting to {} …", sanitize(&addr, 256));
+            }
+            ClientEvent::Connected { peer } => {
+                // TCP up is not "running" until authenticated (L7).
+                if self.client_state != ClientState::Stopped {
+                    self.client_state = ClientState::Starting;
+                }
+                self.client_status =
+                    format!("connected to {}, authenticating …", sanitize(&peer, 256));
+            }
+            ClientEvent::Authenticated => {
+                self.client_state = ClientState::Running;
+                self.client_status = "client connected and authenticated".to_string();
+            }
+            ClientEvent::SessionError { message } => {
+                if self.client_state == ClientState::Running
+                    || self.client_state == ClientState::Starting
+                {
+                    self.client_state = ClientState::Starting;
+                }
+                self.client_status = format!("client error: {}", sanitize(&message, 512));
+                self.push_log(format!("client: {}", sanitize(&message, 512)));
+            }
+            ClientEvent::Reconnecting { delay_secs } => {
+                if self.client_state != ClientState::Stopped {
+                    self.client_state = ClientState::Starting;
+                }
+                self.client_status = format!("reconnecting in {}s …", delay_secs);
+            }
+            ClientEvent::AuthRejected { message } => {
+                if self.client_state != ClientState::Stopped {
+                    self.client_state = ClientState::Starting;
+                }
+                self.client_status =
+                    format!("authentication rejected: {}", sanitize(&message, 512));
+                self.push_log(self.client_status.clone());
+            }
+            ClientEvent::ForwardFailed {
+                remote_port,
+                message,
+            } => {
+                if self.client_state != ClientState::Stopped {
+                    self.client_state = ClientState::Starting;
+                }
+                self.client_status = format!(
+                    "forward {} failed: {}",
+                    remote_port,
+                    sanitize(&message, 512)
+                );
+                self.push_log(self.client_status.clone());
+            }
+        }
+    }
+
+    /// Pending-request deadlines (M17) and connect/stop timeouts.
+    fn check_deadlines(&mut self) {
+        let now = Instant::now();
+        if let OperatorState::Connecting { since } = self.operator_state {
+            if now.duration_since(since) > Duration::from_secs(35) {
+                self.send(BackendCmd::DisconnectOperator);
+                self.operator_state = OperatorState::Disconnected;
+                self.operator_status = "connect timed out".to_string();
+            }
+        }
+        if let ClientState::Stopping { since } = self.client_state {
+            if now.duration_since(since) > Duration::from_secs(10) {
+                self.client_status = "stopping client … (taking long)".to_string();
+            }
+        }
+        if let Some(pending) = &self.pending_shell {
+            if now > pending.deadline {
+                if let Some(session_id) = self.shell_session {
+                    self.send(BackendCmd::CancelShell { session_id });
+                }
+                self.shell_running = false;
+                self.shell_session = None;
+                self.pending_shell = None;
+                self.shell_cancelling = false;
+                self.shell_exit = Some("shell run timed out waiting for the client".to_string());
+            }
+        }
+        if let Some(pending) = &self.pending_list {
+            if now > pending.deadline {
+                self.pending_list = None;
+                self.file_error = "list request timed out".to_string();
+                if let Some((client_id, path)) = self.queued_list.take() {
+                    if self.operator_connected() && self.selected_client == Some(client_id) {
+                        self.file_path = path.clone();
+                        self.send_list(client_id, path);
+                    }
+                }
+            }
+        }
+        if let Some(pending) = &self.pending_desktop {
+            if now > pending.deadline {
+                self.pending_desktop = None;
+                self.desktop_start_cancelled = true;
+                self.desktop_error = "desktop start timed out".to_string();
+            }
+        }
+        if let Some(pending) = &self.pending_transfer {
+            if now.duration_since(pending.last_progress) > Duration::from_secs(120) {
+                let (kind, request_id) = (pending.kind, pending.request_id);
+                if let Some(request_id) = request_id {
+                    let cmd = match kind {
+                        TransferKind::Download => BackendCmd::CancelDownload { request_id },
+                        TransferKind::Upload => BackendCmd::CancelUpload { request_id },
+                    };
+                    self.send(cmd);
+                }
+                self.pending_transfer = None;
+                self.transfer_progress = None;
+                self.transfer_status = "transfer timed out (no progress for 120s)".to_string();
+            }
+        }
+    }
+}
+
+fn event_bytes(ev: &BackendEvent) -> usize {
+    match ev {
+        BackendEvent::Session(SessionEvent::ShellOutput { text, .. }) => text.len(),
+        BackendEvent::Session(SessionEvent::Clients(clients)) => clients.len() * 128,
+        BackendEvent::Session(SessionEvent::FileList { entries, .. }) => entries.len() * 128,
+        BackendEvent::DesktopFrameDecoded { rgb, .. } => rgb.len(),
+        _ => 256,
+    }
+}
+
+impl eframe::App for GuiApp {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.drain_events(ctx);
+        self.poll_dialog();
+        self.check_deadlines();
+        self.check_config_dirty();
+
+        for ev in &ctx.input(|i| i.events.clone()) {
+            if let egui::Event::WindowFocused(focused) = ev {
+                self.window_focused = *focused;
+                if !focused {
+                    self.release_all_input();
+                }
+            }
+        }
+        if self.tab != Tab::Desktop {
+            self.stashed_keys.clear();
+        }
+        // Extract Tab/Escape/arrow keys before egui focus traversal
+        // or focus surrender can eat them while the desktop view
+        // holds focus (M12); they are replayed to the remote in
+        // show_desktop. Window focus loss releases held keys.
+        if self.desktop_focused && self.desktop_session.is_some() {
+            let events = ctx.input(|i| i.events.clone());
+            let mut stash = Vec::new();
+            for ev in &events {
+                match ev {
+                    egui::Event::Key {
+                        key:
+                            egui::Key::Tab
+                            | egui::Key::Escape
+                            | egui::Key::ArrowLeft
+                            | egui::Key::ArrowRight
+                            | egui::Key::ArrowUp
+                            | egui::Key::ArrowDown,
+                        ..
+                    } => stash.push(ev.clone()),
+                    egui::Event::WindowFocused(false) => {
+                        self.release_all_input();
+                    }
+                    _ => {}
+                }
+            }
+            if !stash.is_empty() {
+                ctx.input_mut(|i| {
+                    i.events.retain(|ev| {
+                        !matches!(
+                            ev,
+                            egui::Event::Key {
+                                key: egui::Key::Tab
+                                    | egui::Key::Escape
+                                    | egui::Key::ArrowLeft
+                                    | egui::Key::ArrowRight
+                                    | egui::Key::ArrowUp
+                                    | egui::Key::ArrowDown,
+                                ..
+                            }
+                        )
+                    });
+                });
+                self.stashed_keys.extend(stash);
+            }
+        } else {
+            let lost = ctx.input(|i| {
+                i.events
+                    .iter()
+                    .any(|ev| matches!(ev, egui::Event::WindowFocused(false)))
+            });
+            if lost {
+                self.release_all_input();
+            }
+        }
+
+        // Auto-refresh the clients list while the operator is up.
+        if self.operator_connected() {
+            let due = match self.last_refresh {
+                Some(t) => t.elapsed() > Duration::from_secs(5),
+                None => true,
+            };
+            if due {
+                self.send(BackendCmd::RefreshClients);
+                self.last_refresh = Some(Instant::now());
+            }
+        }
+        // Keep ticking while anything is live (events are only
+        // drained in update), and at 1 Hz regardless so backend
+        // death and deadlines surface without user input.
+        let live = self.desktop_session.is_some()
+            || self.pending_desktop.is_some()
+            || self.shell_running
+            || self.operator_state != OperatorState::Disconnected
+            || self.client_state != ClientState::Stopped
+            || self.pending_transfer.is_some()
+            || self.pending_list.is_some()
+            || self.dialog.is_some()
+            || self.cfg_last_edit.is_some();
+        ctx.request_repaint_after(if live {
+            Duration::from_millis(200)
+        } else {
+            Duration::from_secs(1)
+        });
+
+        egui::TopBottomPanel::top("top").show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                ui.heading("元启深空 Yuanqi Shenkong");
+                ui.label("— tunnel client · operator · remote desktop");
+            });
+            if self.backend_dead {
+                ui.label(
+                    egui::RichText::new(
+                        "Backend thread died — everything is disconnected. Restart the GUI.",
+                    )
+                    .color(egui::Color32::LIGHT_RED)
+                    .strong(),
+                );
+            }
+            if let Some(warning) = &self.config_warning {
+                ui.label(egui::RichText::new(warning).color(egui::Color32::YELLOW));
+            }
+        });
+
+        egui::TopBottomPanel::bottom("bottom").show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(format!("operator: {}", self.operator_status));
+                ui.separator();
+                ui.label(format!("client: {}", self.client_status));
+                if !self.save_status.is_empty() {
+                    ui.separator();
+                    let text = egui::RichText::new(&self.save_status);
+                    ui.label(if self.save_failed {
+                        text.color(egui::Color32::LIGHT_RED)
+                    } else {
+                        text.weak()
+                    });
+                }
+            });
+            if !self.log.is_empty() {
+                let row_height = ui.text_style_height(&egui::TextStyle::Body);
+                egui::ScrollArea::vertical()
+                    .id_salt("log")
+                    .max_height(60.0)
+                    .stick_to_bottom(true)
+                    .show_rows(ui, row_height, self.log.len(), |ui, range| {
+                        for i in range {
+                            if let Some(line) = self.log.get(i) {
+                                ui.label(line);
+                            }
+                        }
+                    });
+            }
+        });
+
+        egui::SidePanel::left("left")
+            .default_width(320.0)
+            .show(ctx, |ui| {
+                egui::ScrollArea::vertical()
+                    .id_salt("left-scroll")
+                    .show(ui, |ui| self.show_left_panel(ui));
+            });
+
+        egui::CentralPanel::default().show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                ui.selectable_value(&mut self.tab, Tab::Shell, "Shell 远程命令");
+                ui.selectable_value(&mut self.tab, Tab::Files, "Files 文件");
+                ui.selectable_value(&mut self.tab, Tab::Desktop, "Desktop 远程桌面");
+                ui.separator();
+                ui.label(format!("target: {}", self.selected_client_name()));
+            });
+            ui.separator();
+            match self.tab {
+                Tab::Shell => self.show_shell(ui),
+                Tab::Files => self.show_files(ui),
+                Tab::Desktop => self.show_desktop(ctx, ui),
+            }
+        });
+    }
+}
+
+impl GuiApp {
+    fn show_left_panel(&mut self, ui: &mut egui::Ui) {
+        let connecting = matches!(self.operator_state, OperatorState::Connecting { .. });
+        ui.heading("连接 Connection");
+        ui.horizontal(|ui| {
+            ui.label("Server");
+            ui.add_enabled(
+                !connecting,
+                egui::TextEdit::singleline(&mut self.cfg.server),
+            );
+        });
+        ui.horizontal(|ui| {
+            ui.label("Client token");
+            ui.add_enabled(
+                !connecting,
+                egui::TextEdit::singleline(&mut self.cfg.token).password(true),
+            );
+        });
+        ui.horizontal(|ui| {
+            ui.label("Operator token");
+            ui.add_enabled(
+                !connecting,
+                egui::TextEdit::singleline(&mut self.cfg.operator_token).password(true),
+            );
+        });
+        ui.label(
+            egui::RichText::new(
+                "Tokens need at least 32 characters. Operator token blank = use the client token.",
+            )
+            .weak()
+            .small(),
+        );
+
+        ui.separator();
+        ui.label("Operator（操作端）");
+        ui.horizontal(|ui| {
+            match self.operator_state {
+                OperatorState::Connected => {
+                    if ui.button("Disconnect").clicked() {
+                        self.disconnect_operator();
+                    }
+                }
+                OperatorState::Connecting { .. } => {
+                    ui.label("connecting …");
+                    if ui.button("Cancel").clicked() {
+                        self.disconnect_operator();
+                    }
+                }
+                OperatorState::Disconnected => {
+                    if ui
+                        .add_enabled(!self.backend_dead, egui::Button::new("Connect as operator"))
+                        .clicked()
+                    {
+                        self.connect_operator();
+                    }
+                }
+            }
+            if ui
+                .add_enabled(
+                    self.operator_connected(),
+                    egui::Button::new("Refresh clients"),
+                )
+                .clicked()
+            {
+                self.send(BackendCmd::RefreshClients);
+                self.last_refresh = Some(Instant::now());
+            }
+        });
+
+        ui.separator();
+        ui.label("Client（本机客户端）");
+        ui.horizontal(|ui| {
+            ui.label("Name");
+            ui.text_edit_singleline(&mut self.cfg.client_name);
+        });
+        ui.horizontal(|ui| {
+            ui.label("File root");
+            ui.text_edit_singleline(&mut self.cfg.file_root);
+        });
+        let root_abs = absolute_display(&PathBuf::from(self.cfg.file_root.trim()));
+        ui.label(
+            egui::RichText::new(format!("file root (absolute): {}", root_abs))
+                .weak()
+                .small(),
+        );
+        ui.checkbox(
+            &mut self.cfg.shell_enabled,
+            "Allow remote shell on this machine",
+        );
+        ui.checkbox(
+            &mut self.cfg.files_enabled,
+            "Allow remote file access under the file root",
+        );
+        ui.checkbox(&mut self.cfg.desktop_enabled, "Share this screen (desktop)");
+        if self.cfg.shell_enabled || self.cfg.files_enabled || self.cfg.desktop_enabled {
+            ui.label(
+                egui::RichText::new(
+                    "Anyone with the operator token can use the enabled features on this machine.",
+                )
+                .color(egui::Color32::YELLOW)
+                .small(),
+            );
+        }
+        ui.horizontal(|ui| match self.client_state {
+            ClientState::Stopped => {
+                if ui
+                    .add_enabled(!self.backend_dead, egui::Button::new("Start client"))
+                    .clicked()
+                {
+                    self.start_client();
+                }
+            }
+            ClientState::Stopping { .. } => {
+                ui.label("stopping …");
+            }
+            ClientState::Starting | ClientState::Running => {
+                if ui.button("Stop client").clicked() {
+                    self.stop_client();
+                }
+                ui.label(if self.client_state == ClientState::Running {
+                    "running"
+                } else {
+                    "starting/reconnecting"
+                });
+            }
+        });
+
+        ui.separator();
+        ui.label("Forwards（端口转发）");
+        let mut remove: Option<usize> = None;
+        for (i, spec) in self.cfg.forwards.iter().enumerate() {
+            ui.horizontal(|ui| {
+                ui.label(sanitize(spec, 128));
+                if ui.small_button("x").clicked() {
+                    remove = Some(i);
+                }
+            });
+        }
+        if let Some(i) = remove {
+            self.cfg.forwards.remove(i);
+        }
+        ui.horizontal(|ui| {
+            ui.text_edit_singleline(&mut self.new_forward);
+            if ui.button("Add").clicked() {
+                let spec = self.new_forward.trim().to_string();
+                if !spec.is_empty() {
+                    match Forward::parse(&spec) {
+                        Ok(_) => {
+                            self.cfg.forwards.push(spec);
+                            self.new_forward.clear();
+                        }
+                        Err(e) => {
+                            self.client_status = format!("bad forward {:?}: {}", spec, e);
+                        }
+                    }
+                }
+            }
+        });
+        ui.label("format: remote:local  or  remote:host:local");
+
+        ui.separator();
+        ui.label("Clients（已连接客户端）");
+        if self.clients.is_empty() {
+            ui.label("(none — connect as operator first)");
+        }
+        // No per-frame clone of the client list (M18): render by
+        // index, act on the click afterwards.
+        let row_height = ui.spacing().interact_size.y;
+        let total = self.clients.len();
+        let mut clicked: Option<u32> = None;
+        egui::ScrollArea::vertical()
+            .id_salt("clients")
+            .max_height(220.0)
+            .show_rows(ui, row_height, total, |ui, range| {
+                for i in range {
+                    let c = &self.clients[i];
+                    let label = format!(
+                        "{}  (id {}, {})",
+                        sanitize(&c.name, 128),
+                        c.id,
+                        sanitize(&c.peer, 64)
+                    );
+                    if ui
+                        .selectable_label(self.selected_client == Some(c.id), label)
+                        .clicked()
+                    {
+                        clicked = Some(c.id);
+                    }
+                }
+            });
+        if let Some(id) = clicked {
+            if self.selected_client != Some(id) {
+                // Switching target stops the old desktop session
+                // and clears bound state before anything else (H11).
+                self.reset_target_state(true);
+                self.selected_client = Some(id);
+                self.file_path = ".".to_string();
+                self.list_dir();
+            }
+        }
+    }
+
+    fn show_shell(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            egui::ComboBox::from_label("Shell")
+                .selected_text(self.cfg.shell.clone())
+                .show_ui(ui, |ui| {
+                    for name in ["auto", "sh", "cmd", "powershell"] {
+                        ui.selectable_value(&mut self.cfg.shell, name.to_string(), name);
+                    }
+                });
+            let resp = ui.text_edit_singleline(&mut self.shell_input);
+            let can_run =
+                self.operator_connected() && self.selected_client.is_some() && !self.shell_running;
+            let run = ui.add_enabled(can_run, egui::Button::new("Run")).clicked()
+                || (resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) && can_run);
+            if run {
+                self.run_shell();
+            }
+            if self.shell_running {
+                if ui
+                    .add_enabled(!self.shell_cancelling, egui::Button::new("Cancel"))
+                    .clicked()
+                {
+                    self.cancel_shell();
+                }
+                ui.label(if self.shell_cancelling {
+                    "cancelling …"
+                } else {
+                    "running …"
+                });
+            }
+            if ui.button("Clear").clicked() {
+                self.shell_lines.clear();
+                self.shell_bytes = 0;
+                self.shell_exit = None;
+            }
+            ui.label("timeout (s)");
+            ui.add(egui::DragValue::new(&mut self.shell_timeout_secs).range(1..=3600));
+        });
+        if let Some(exit) = &self.shell_exit {
+            ui.label(exit);
+        }
+        let row_height = ui.text_style_height(&egui::TextStyle::Monospace);
+        egui::ScrollArea::vertical()
+            .id_salt("shell-output")
+            .stick_to_bottom(true)
+            .show_rows(ui, row_height, self.shell_lines.len(), |ui, range| {
+                for i in range {
+                    if let Some((stderr, line)) = self.shell_lines.get(i) {
+                        let text = egui::RichText::new(line).monospace();
+                        let text = if *stderr {
+                            text.color(egui::Color32::LIGHT_RED)
+                        } else {
+                            text
+                        };
+                        ui.add(egui::Label::new(text).wrap_mode(egui::TextWrapMode::Extend));
+                    }
+                }
+            });
+    }
+
+    fn show_files(&mut self, ui: &mut egui::Ui) {
+        let transfer_active = self.pending_transfer.is_some() || self.dialog.is_some();
+        ui.horizontal(|ui| {
+            ui.label("Path");
+            ui.text_edit_singleline(&mut self.file_path);
+            if ui
+                .add_enabled(self.operator_connected(), egui::Button::new("List"))
+                .clicked()
+            {
+                self.list_dir();
+            }
+            if ui
+                .add_enabled(self.operator_connected(), egui::Button::new("Up"))
+                .clicked()
+            {
+                self.file_path = parent_remote_path(&self.file_path);
+                self.list_dir();
+            }
+            if ui
+                .add_enabled(
+                    self.operator_connected() && !transfer_active,
+                    egui::Button::new("Download"),
+                )
+                .clicked()
+            {
+                self.download_selected();
+            }
+            if ui
+                .add_enabled(
+                    self.operator_connected() && !transfer_active,
+                    egui::Button::new("Upload"),
+                )
+                .clicked()
+            {
+                self.upload_picked();
+            }
+            if self.pending_transfer.is_some() && ui.button("Cancel transfer").clicked() {
+                self.cancel_transfer();
+            }
+        });
+        if !self.file_error.is_empty() {
+            ui.label(egui::RichText::new(&self.file_error).color(egui::Color32::LIGHT_RED));
+        }
+        if !self.transfer_status.is_empty() {
+            ui.label(&self.transfer_status);
+        }
+        if let Some((done, total)) = self.transfer_progress {
+            let frac = if total > 0 {
+                (done as f32 / total as f32).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            ui.add(egui::ProgressBar::new(frac).show_percentage());
+        }
+        let row_height = ui.spacing().interact_size.y;
+        let total = self.file_entries.len();
+        let mut navigate: Option<String> = None;
+        let mut select: Option<usize> = None;
+        egui::ScrollArea::vertical().id_salt("files").show_rows(
+            ui,
+            row_height,
+            total,
+            |ui, range| {
+                for i in range {
+                    let entry = &self.file_entries[i];
+                    let safe = entry_name_safe(&entry.name);
+                    let label = if entry.is_dir {
+                        format!("{}/", sanitize(&entry.name, 256))
+                    } else {
+                        format!("{}  ({} bytes)", sanitize(&entry.name, 256), entry.size)
+                    };
+                    let resp = ui.selectable_label(self.selected_entry == Some(i), label);
+                    if resp.clicked() {
+                        select = Some(i);
+                    }
+                    if resp.double_clicked() && entry.is_dir && safe {
+                        navigate = Some(join_remote_path(&self.file_path, &entry.name));
+                    }
+                }
+            },
+        );
+        if let Some(i) = select {
+            self.selected_entry = Some(i);
+        }
+        if let Some(path) = navigate {
+            self.file_path = path;
+            self.list_dir();
+        }
+    }
+}
+
+impl GuiApp {
+    fn show_desktop(&mut self, ctx: &egui::Context, ui: &mut egui::Ui) {
+        let format_ok = DesktopFormat::parse(self.cfg.desktop_format.trim()).is_some();
+        ui.horizontal(|ui| {
+            if self.desktop_session.is_some() || self.pending_desktop.is_some() {
+                if ui.button("Stop desktop").clicked() {
+                    self.stop_desktop();
+                }
+                if self.pending_desktop.is_some() {
+                    ui.label("starting …");
+                }
+            } else if ui
+                .add_enabled(
+                    self.operator_connected() && self.selected_client.is_some() && format_ok,
+                    egui::Button::new("Start desktop"),
+                )
+                .clicked()
+            {
+                self.start_desktop();
+            }
+            if let Some((w, h)) = self.desktop_size {
+                ui.label(format!(
+                    "screen {}x{} · {} frames",
+                    w, h, self.desktop_frames
+                ));
+            }
+        });
+        ui.horizontal(|ui| {
+            ui.label("fps");
+            ui.add(egui::Slider::new(&mut self.cfg.desktop_fps, 1..=30));
+            ui.label("quality");
+            ui.add(egui::Slider::new(&mut self.cfg.desktop_quality, 1..=100));
+            egui::ComboBox::from_label("format")
+                .selected_text(self.cfg.desktop_format.clone())
+                .show_ui(ui, |ui| {
+                    for name in ["jpeg", "png"] {
+                        ui.selectable_value(&mut self.cfg.desktop_format, name.to_string(), name);
+                    }
+                });
+        });
+        ui.label(
+            egui::RichText::new(
+                "fps/quality/format apply to the next desktop session (and to this machine's sharing at next client start).",
+            )
+            .weak()
+            .small(),
+        );
+        if !format_ok {
+            ui.label(
+                egui::RichText::new(format!(
+                    "bad desktop format {:?} in settings — pick jpeg or png above",
+                    self.cfg.desktop_format
+                ))
+                .color(egui::Color32::LIGHT_RED),
+            );
+        }
+        if !self.desktop_error.is_empty() {
+            ui.label(egui::RichText::new(&self.desktop_error).color(egui::Color32::LIGHT_RED));
+        }
+        if self.desktop_session.is_none() {
+            self.desktop_focused = false;
+            self.stashed_keys.clear();
+            ui.label("Start the desktop session to watch the selected client's screen. Click the picture, then type or click to send input. The remote client must share its screen.");
+            return;
+        }
+        let (Some(tex), Some((fw, fh))) = (self.desktop_texture.clone(), self.desktop_size) else {
+            ui.label("waiting for the first frame …");
+            return;
+        };
+        if fw == 0 || fh == 0 {
+            ui.label("remote screen has zero size");
+            return;
+        }
+        let avail = ui.available_size();
+        if avail.x < 10.0 || avail.y < 10.0 {
+            return;
+        }
+        let scale = (avail.x / fw as f32).min(avail.y / fh as f32).min(1.0);
+        let size = egui::vec2((fw as f32 * scale).max(1.0), (fh as f32 * scale).max(1.0));
+        // Stable widget id (M12): focus must not drift when error
+        // labels appear/disappear around the picture.
+        let id = egui::Id::new("yuanqi-desktop-view");
+        let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
+        let resp = ui.interact(rect, id, egui::Sense::click_and_drag());
+        ui.painter().image(
+            tex.id(),
+            rect,
+            egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+            egui::Color32::WHITE,
+        );
+        let focused = resp.has_focus();
+        if focused {
+            // Visible focus ring + lock Tab/arrows/Escape to us.
+            ui.painter().rect_stroke(
+                rect,
+                0.0,
+                egui::Stroke::new(2.0_f32, egui::Color32::LIGHT_BLUE),
+                egui::StrokeKind::Inside,
+            );
+            ctx.memory_mut(|mem| {
+                mem.set_focus_lock_filter(
+                    id,
+                    egui::EventFilter {
+                        tab: true,
+                        horizontal_arrows: true,
+                        vertical_arrows: true,
+                        escape: true,
+                    },
+                );
+            });
+        } else if self.desktop_focused && !self.pressed_keys.is_empty() {
+            // Focus left the picture: never leave remote keys held.
+            self.release_all_input();
+        }
+        self.desktop_focused = focused;
+        ui.label(if focused {
+            "keyboard/mouse go to the remote machine (click elsewhere to release)"
+        } else {
+            "click the picture to send keyboard/mouse to the remote machine"
+        });
+
+        let to_remote = |pos: egui::Pos2| -> (u16, u16) {
+            let x = ((pos.x - rect.min.x) / rect.width() * fw as f32).floor();
+            let y = ((pos.y - rect.min.y) / rect.height() * fh as f32).floor();
+            (
+                x.clamp(0.0, (fw - 1) as f32) as u16,
+                y.clamp(0.0, (fh - 1) as f32) as u16,
+            )
+        };
+
+        // Mouse (M13): button press/release edges for left/middle/
+        // right, drag moves while a button is held, wheel as
+        // buttons 4/5, hover moves only while focused.
+        let events = ctx.input(|i| i.events.clone());
+        for ev in &events {
+            match ev {
+                egui::Event::PointerButton {
+                    pos,
+                    button,
+                    pressed,
+                    ..
+                } => {
+                    let Some(remote_button) = remote_mouse_button(*button) else {
+                        continue;
+                    };
+                    if *pressed {
+                        if !rect.contains(*pos) {
+                            continue;
+                        }
+                        resp.request_focus();
+                        self.desktop_focused = true;
+                        let (x, y) = to_remote(*pos);
+                        self.send_desktop_input(0, x, y, 0, 0);
+                        self.desktop_last_pos = Some((x, y));
+                        if self.pressed_buttons.insert(remote_button) {
+                            self.send_desktop_input(1, x, y, remote_button, 1);
+                        }
+                    } else if self.pressed_buttons.remove(&remote_button) {
+                        // Release lands even outside the picture, at
+                        // the clamped position, so buttons never stick.
+                        let (x, y) = to_remote(*pos);
+                        self.send_desktop_input(0, x, y, 0, 0);
+                        self.desktop_last_pos = Some((x, y));
+                        self.send_desktop_input(1, x, y, remote_button, 0);
+                    }
+                }
+                egui::Event::PointerMoved(pos) => {
+                    let dragging = !self.pressed_buttons.is_empty();
+                    if (focused || dragging) && rect.contains(*pos) {
+                        let (x, y) = to_remote(*pos);
+                        let changed = self.desktop_last_pos != Some((x, y));
+                        let due = match self.desktop_last_move_sent {
+                            Some(t) => t.elapsed() > Duration::from_millis(30),
+                            None => true,
+                        };
+                        if changed && (due || dragging) {
+                            self.send_desktop_input(0, x, y, 0, 0);
+                            self.desktop_last_pos = Some((x, y));
+                            self.desktop_last_move_sent = Some(Instant::now());
+                        }
+                    }
+                }
+                egui::Event::MouseWheel { unit, delta, .. } => {
+                    if focused && resp.hovered() && delta.y != 0.0 {
+                        let button = if delta.y > 0.0 { 4 } else { 5 };
+                        let notches = match unit {
+                            egui::MouseWheelUnit::Line => delta.y.abs().round(),
+                            egui::MouseWheelUnit::Point => (delta.y.abs() / 50.0).ceil(),
+                            egui::MouseWheelUnit::Page => delta.y.abs() * 10.0,
+                        }
+                        .clamp(1.0, 10.0) as u32;
+                        let (x, y) = self.desktop_last_pos.unwrap_or((0, 0));
+                        for _ in 0..notches {
+                            self.send_desktop_input(1, x, y, button, 1);
+                            self.send_desktop_input(1, x, y, button, 0);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        // Keyboard (M12): only while the picture has focus.
+        if focused || self.desktop_focused {
+            // Modifier-only changes produce no Key event; diff the
+            // polled state so Ctrl/Alt/Shift themselves reach the
+            // remote before the keys they modify.
+            let modifiers = ctx.input(|i| i.modifiers);
+            if self.window_focused {
+                self.sync_modifiers(modifiers);
+            }
+
+            let mut frame_events: Vec<egui::Event> = std::mem::take(&mut self.stashed_keys);
+            frame_events.extend(events.iter().cloned());
+            // Characters already produced by a Key press this frame
+            // must not be typed again via Event::Text.
+            let mut key_chars: Vec<char> = Vec::new();
+            for ev in &frame_events {
+                if let egui::Event::Key {
+                    key,
+                    pressed: true,
+                    repeat: false,
+                    modifiers,
+                    ..
+                } = ev
+                {
+                    if let Some(c) = key_char(*key, modifiers.shift) {
+                        key_chars.push(c);
+                    }
+                }
+            }
+            for ev in &frame_events {
+                match ev {
+                    egui::Event::Key {
+                        key,
+                        pressed,
+                        repeat,
+                        modifiers,
+                        ..
+                    } => {
+                        if *repeat {
+                            continue; // remote auto-repeat handles holds
+                        }
+                        let Some(keysym) = egui_key_to_keysym(*key) else {
+                            continue;
+                        };
+                        if *pressed {
+                            self.sync_modifiers(*modifiers);
+                            self.key_down(keysym);
+                        } else {
+                            self.key_up(keysym);
+                            self.sync_modifiers(*modifiers);
+                        }
+                    }
+                    egui::Event::Text(text) => {
+                        // Composed/IME text and anything the Key
+                        // path did not cover. With Ctrl/Alt held the
+                        // Key event already carries the shortcut.
+                        if modifiers.ctrl || modifiers.alt || modifiers.mac_cmd {
+                            continue;
+                        }
+                        for c in text.chars().take(4096) {
+                            if let Some(pos) = key_chars.iter().position(|k| *k == c) {
+                                key_chars.remove(pos);
+                                continue;
+                            }
+                            self.tap_char(c);
+                        }
+                    }
+                    egui::Event::Ime(egui::ImeEvent::Commit(text)) => {
+                        for c in text.chars().take(4096) {
+                            self.tap_char(c);
+                        }
+                    }
+                    egui::Event::Paste(text) => {
+                        // Ctrl+V already went to the remote as a key
+                        // shortcut (remote clipboard); only type a
+                        // paste that arrived without modifiers.
+                        if !modifiers.ctrl && !modifiers.command {
+                            for c in text.chars().take(4096) {
+                                self.tap_char(c);
+                            }
+                        }
+                    }
+                    egui::Event::Copy => {
+                        if !key_chars.contains(&'c') {
+                            self.key_down(0x63);
+                            self.key_up(0x63);
+                        }
+                    }
+                    egui::Event::Cut => {
+                        if !key_chars.contains(&'x') {
+                            self.key_down(0x78);
+                            self.key_up(0x78);
+                        }
+                    }
+                    egui::Event::WindowFocused(false) => {
+                        self.release_all_input();
+                    }
+                    _ => {}
+                }
+            }
+        } else {
+            self.stashed_keys.clear();
+        }
+    }
+}
+
+fn remote_mouse_button(button: egui::PointerButton) -> Option<u32> {
+    // X11 button numbering: 1 left, 2 middle, 3 right.
+    match button {
+        egui::PointerButton::Primary => Some(1),
+        egui::PointerButton::Middle => Some(2),
+        egui::PointerButton::Secondary => Some(3),
+        egui::PointerButton::Extra1 | egui::PointerButton::Extra2 => None,
+    }
+}
+
+/// Map an egui key to the X11 keysym of the *unshifted* key; Shift
+/// travels as its own key event, so the remote produces the shifted
+/// character itself (and Windows VK mapping stays in its table).
+fn egui_key_to_keysym(key: egui::Key) -> Option<u32> {
     use egui::Key::*;
     let sym = match key {
         A => 0x61,
@@ -87,534 +2441,229 @@ fn egui_key_to_keysym(key: egui::Key, shift: bool) -> Option<u32> {
         F10 => 0xffc7,
         F11 => 0xffc8,
         F12 => 0xffc9,
+        F13 => 0xffca,
+        F14 => 0xffcb,
+        F15 => 0xffcc,
+        F16 => 0xffcd,
+        F17 => 0xffce,
+        F18 => 0xffcf,
+        F19 => 0xffd0,
+        F20 => 0xffd1,
+        F21 => 0xffd2,
+        F22 => 0xffd3,
+        F23 => 0xffd4,
+        F24 => 0xffd5,
+        F25 => 0xffd6,
+        F26 => 0xffd7,
+        F27 => 0xffd8,
+        F28 => 0xffd9,
+        F29 => 0xffda,
+        F30 => 0xffdb,
+        F31 => 0xffdc,
+        F32 => 0xffdd,
+        F33 => 0xffde,
+        F34 => 0xffdf,
+        F35 => 0xffe0,
         Space => 0x0020,
+        Colon | Semicolon => 0x3b,                // ;
+        Comma => 0x2c,                            // ,
+        Period => 0x2e,                           // .
+        Slash | Questionmark => 0x2f,             // /
+        Backslash | Pipe => 0x5c,                 // backslash
+        OpenBracket | OpenCurlyBracket => 0x5b,   // [
+        CloseBracket | CloseCurlyBracket => 0x5d, // ]
+        Backtick => 0x60,                         // `
+        Minus => 0x2d,                            // -
+        Plus | Equals => 0x3d,                    // =
+        Quote => 0x27,                            // '
+        Exclamationmark => 0x31,                  // 1 (shift gives !)
+        Copy | Cut | Paste => return None,        // shortcuts ride the Key events
+    };
+    Some(sym)
+}
+
+/// The character a key press produces (US layout), used to avoid
+/// typing the same character twice via Key + Text.
+fn key_char(key: egui::Key, shift: bool) -> Option<char> {
+    use egui::Key::*;
+    let c = match key {
+        A => 'a',
+        B => 'b',
+        C => 'c',
+        D => 'd',
+        E => 'e',
+        F => 'f',
+        G => 'g',
+        H => 'h',
+        I => 'i',
+        J => 'j',
+        K => 'k',
+        L => 'l',
+        M => 'm',
+        N => 'n',
+        O => 'o',
+        P => 'p',
+        Q => 'q',
+        R => 'r',
+        S => 's',
+        T => 't',
+        U => 'u',
+        V => 'v',
+        W => 'w',
+        X => 'x',
+        Y => 'y',
+        Z => 'z',
+        Num0 => '0',
+        Num1 => '1',
+        Num2 => '2',
+        Num3 => '3',
+        Num4 => '4',
+        Num5 => '5',
+        Num6 => '6',
+        Num7 => '7',
+        Num8 => '8',
+        Num9 => '9',
+        Space => ' ',
+        Semicolon => ';',
+        Colon => ':',
+        Comma => ',',
+        Period => '.',
+        Slash => '/',
+        Questionmark => '?',
+        Backslash => '\\',
+        Pipe => '|',
+        OpenBracket => '[',
+        CloseBracket => ']',
+        OpenCurlyBracket => '{',
+        CloseCurlyBracket => '}',
+        Backtick => '`',
+        Minus => '-',
+        Plus => '+',
+        Equals => '=',
+        Quote => '\'',
+        Exclamationmark => '!',
         _ => return None,
     };
-    // Letters: Shift gives the uppercase keysym.
-    if shift && (0x61..=0x7a).contains(&sym) {
-        Some(sym - 0x20)
+    if shift {
+        Some(match c {
+            'a'..='z' => c.to_ascii_uppercase(),
+            '1' => '!',
+            '2' => '@',
+            '3' => '#',
+            '4' => '$',
+            '5' => '%',
+            '6' => '^',
+            '7' => '&',
+            '8' => '*',
+            '9' => '(',
+            '0' => ')',
+            '-' => '_',
+            '=' => '+',
+            '[' => '{',
+            ']' => '}',
+            '\\' => '|',
+            ';' => ':',
+            '\'' => '"',
+            ',' => '<',
+            '.' => '>',
+            '/' => '?',
+            '`' => '~',
+            other => other,
+        })
     } else {
-        Some(sym)
+        Some(c)
     }
 }
 
-pub struct GuiApp {
-    backend: BackendHandle,
-    cfg: GuiConfig,
-
-    operator_connected: bool,
-    operator_status: String,
-    client_running: bool,
-    client_status: String,
-
-    new_forward: String,
-    clients: Vec<ClientInfo>,
-    selected_client: Option<u32>,
-    last_refresh: Option<Instant>,
-
-    tab: Tab,
-
-    shell_input: String,
-    shell_chunks: Vec<(bool, String)>,
-    shell_exit: Option<String>,
-    shell_running: bool,
-    shell_session: Option<u32>,
-
-    file_path: String,
-    file_entries: Vec<FileEntry>,
-    file_error: String,
-    selected_entry: Option<usize>,
-    transfer_status: String,
-    transfer_progress: Option<(u64, u64)>,
-
-    desktop_session: Option<u32>,
-    desktop_size: Option<(u32, u32)>,
-    desktop_texture: Option<egui::TextureHandle>,
-    desktop_frames: u64,
-    desktop_error: String,
-    desktop_last_move: Option<(u16, u16)>,
-    desktop_last_move_sent: Option<Instant>,
-    desktop_focused: bool,
-
-    log: Vec<String>,
+/// Keysym (plus Shift requirement) to type one character. ASCII
+/// printable characters use their codepoint as keysym; shifted
+/// symbols tap their base key with Shift. Non-ASCII uses the X11
+/// Unicode keysym range — the remote can only inject it if its
+/// keymap has that keysym (documented limit; Windows drops it).
+fn char_to_keysym(c: char) -> Option<(u32, bool)> {
+    let (base, shift) = match c {
+        'A'..='Z' => (c.to_ascii_lowercase(), true),
+        '!' => ('1', true),
+        '@' => ('2', true),
+        '#' => ('3', true),
+        '$' => ('4', true),
+        '%' => ('5', true),
+        '^' => ('6', true),
+        '&' => ('7', true),
+        '*' => ('8', true),
+        '(' => ('9', true),
+        ')' => ('0', true),
+        '_' => ('-', true),
+        '+' => ('=', true),
+        '{' => ('[', true),
+        '}' => (']', true),
+        '|' => ('\\', true),
+        ':' => (';', true),
+        '"' => ('\'', true),
+        '<' => (',', true),
+        '>' => ('.', true),
+        '?' => ('/', true),
+        '~' => ('`', true),
+        '\n' | '\r' => return Some((0xff0d, false)),
+        '\t' => return Some((0xff09, false)),
+        ' '..='~' => (c, false),
+        c if !c.is_control() => return Some((0x0100_0000 | c as u32, false)),
+        _ => return None,
+    };
+    Some((base as u32, shift))
 }
 
-impl GuiApp {
-    pub fn new(cc: &eframe::CreationContext<'_>, cfg: GuiConfig) -> Self {
-        install_cjk_font(&cc.egui_ctx);
-        GuiApp {
-            backend: crate::backend::spawn_backend(),
-            cfg,
-            operator_connected: false,
-            operator_status: "not connected".to_string(),
-            client_running: false,
-            client_status: "client not running".to_string(),
-            new_forward: String::new(),
-            clients: Vec::new(),
-            selected_client: None,
-            last_refresh: None,
-            tab: Tab::Shell,
-            shell_input: String::new(),
-            shell_chunks: Vec::new(),
-            shell_exit: None,
-            shell_running: false,
-            shell_session: None,
-            file_path: ".".to_string(),
-            file_entries: Vec::new(),
-            file_error: String::new(),
-            selected_entry: None,
-            transfer_status: String::new(),
-            transfer_progress: None,
-            desktop_session: None,
-            desktop_size: None,
-            desktop_texture: None,
-            desktop_frames: 0,
-            desktop_error: String::new(),
-            desktop_last_move: None,
-            desktop_last_move_sent: None,
-            desktop_focused: false,
-            log: Vec::new(),
+/// Strip control characters (including ESC, so ANSI sequences in
+/// remote strings render as inert text) and cap the length (L8).
+fn sanitize(text: &str, max_chars: usize) -> String {
+    let mut out = String::new();
+    let mut count = 0usize;
+    for c in text.chars() {
+        if count >= max_chars {
+            out.push('…');
+            break;
+        }
+        count += 1;
+        match c {
+            '\n' | '\r' | '\t' => out.push(' '),
+            c if c.is_control() => {}
+            c => out.push(c),
         }
     }
+    out
+}
 
-    fn push_log(&mut self, line: String) {
-        self.log.push(line);
-        if self.log.len() > 200 {
-            self.log.drain(..self.log.len() - 200);
+/// Like `sanitize` for one shell output line: tabs kept, other
+/// controls stripped, length capped.
+fn sanitize_line(text: &str, max_chars: usize) -> String {
+    let mut out = String::new();
+    let mut count = 0usize;
+    for c in text.chars() {
+        if count >= max_chars {
+            out.push('…');
+            break;
+        }
+        count += 1;
+        match c {
+            '\t' => out.push_str("    "),
+            '\r' => {}
+            c if c.is_control() => {}
+            c => out.push(c),
         }
     }
+    out
+}
 
-    fn send(&self, cmd: BackendCmd) {
-        if self.backend.cmd_tx.send(cmd).is_err() {
-            // Backend thread is gone; nothing more to do.
-        }
-    }
-
-    fn save_config(&self) {
-        self.cfg.save();
-    }
-
-    fn selected_client_name(&self) -> String {
-        self.clients
-            .iter()
-            .find(|c| Some(c.id) == self.selected_client)
-            .map(|c| format!("{} (id {})", c.name, c.id))
-            .unwrap_or_else(|| "none".to_string())
-    }
-
-    // -- actions -------------------------------------------------------
-
-    fn connect_operator(&mut self) {
-        if self.cfg.server.trim().is_empty() || self.cfg.token.is_empty() {
-            self.operator_status = "server and token are required".to_string();
-            return;
-        }
-        self.operator_status = format!("connecting to {} …", self.cfg.server);
-        self.save_config();
-        self.send(BackendCmd::ConnectOperator {
-            server: self.cfg.server.trim().to_string(),
-            token: self.cfg.token.clone(),
-        });
-    }
-
-    fn disconnect_operator(&mut self) {
-        self.send(BackendCmd::DisconnectOperator);
-        self.operator_connected = false;
-        self.operator_status = "disconnected".to_string();
-        self.clients.clear();
-        self.selected_client = None;
-        self.stop_desktop_local();
-    }
-
-    fn start_client(&mut self) {
-        if self.cfg.server.trim().is_empty() || self.cfg.token.is_empty() {
-            self.client_status = "server and token are required".to_string();
-            return;
-        }
-        let mut forwards = Vec::new();
-        for spec in &self.cfg.forwards {
-            match Forward::parse(spec) {
-                Ok(f) => forwards.push(f),
-                Err(e) => {
-                    self.client_status = format!("bad forward {:?}: {}", spec, e);
-                    return;
-                }
-            }
-        }
-        let desktop = if self.cfg.desktop_enabled {
-            match DesktopFormat::parse(&self.cfg.desktop_format) {
-                Some(fmt) => Some(DesktopConfig::new(
-                    self.cfg.desktop_fps,
-                    self.cfg.desktop_quality,
-                    fmt,
-                )),
-                None => {
-                    self.client_status =
-                        format!("bad desktop format {:?}", self.cfg.desktop_format);
-                    return;
-                }
-            }
-        } else {
-            None
-        };
-        self.client_status = format!("starting client → {} …", self.cfg.server);
-        self.save_config();
-        self.send(BackendCmd::StartClient {
-            server: self.cfg.server.trim().to_string(),
-            token: self.cfg.token.clone(),
-            forwards,
-            name: self.cfg.client_name.clone(),
-            file_root: PathBuf::from(self.cfg.file_root.clone()),
-            desktop,
-        });
-    }
-
-    fn stop_client(&mut self) {
-        self.send(BackendCmd::StopClient);
-        self.client_running = false;
-        self.client_status = "client stopped".to_string();
-    }
-
-    fn run_shell(&mut self) {
-        let Some(client_id) = self.selected_client else {
-            self.shell_exit = Some("pick a client first".to_string());
-            return;
-        };
-        let command = self.shell_input.trim().to_string();
-        if command.is_empty() {
-            return;
-        }
-        if !self.operator_connected {
-            self.shell_exit = Some("operator is not connected".to_string());
-            return;
-        }
-        self.shell_chunks.clear();
-        self.shell_exit = None;
-        self.shell_running = true;
-        self.shell_input.clear();
-        self.send(BackendCmd::RunShell {
-            client_id,
-            shell: self.cfg.shell.clone(),
-            command,
-            timeout_secs: 60,
-        });
-    }
-
-    fn list_dir(&mut self) {
-        let Some(client_id) = self.selected_client else {
-            self.file_error = "pick a client first".to_string();
-            return;
-        };
-        if !self.operator_connected {
-            self.file_error = "operator is not connected".to_string();
-            return;
-        }
-        self.file_error.clear();
-        self.selected_entry = None;
-        self.send(BackendCmd::ListDir {
-            client_id,
-            path: self.file_path.clone(),
-        });
-    }
-
-    fn download_selected(&mut self) {
-        let Some(idx) = self.selected_entry else {
-            return;
-        };
-        let Some(entry) = self.file_entries.get(idx) else {
-            return;
-        };
-        if entry.is_dir {
-            return;
-        }
-        let Some(client_id) = self.selected_client else {
-            return;
-        };
-        let remote = join_remote_path(&self.file_path, &entry.name);
-        let Some(local) = rfd::FileDialog::new()
-            .set_file_name(&entry.name)
-            .save_file()
-        else {
-            return; // user cancelled
-        };
-        self.transfer_status = format!("downloading {} …", remote);
-        self.transfer_progress = Some((0, entry.size));
-        self.send(BackendCmd::Download {
-            client_id,
-            remote,
-            local,
-        });
-    }
-
-    fn upload_picked(&mut self) {
-        let Some(client_id) = self.selected_client else {
-            self.file_error = "pick a client first".to_string();
-            return;
-        };
-        let Some(local) = rfd::FileDialog::new().pick_file() else {
-            return; // user cancelled
-        };
-        let name = local
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "upload".to_string());
-        let remote = join_remote_path(&self.file_path, &name);
-        self.transfer_status = format!("uploading {} → {} …", local.display(), remote);
-        self.transfer_progress = Some((0, 0));
-        self.send(BackendCmd::Upload {
-            client_id,
-            local,
-            remote,
-        });
-    }
-
-    fn start_desktop(&mut self) {
-        let Some(client_id) = self.selected_client else {
-            self.desktop_error = "pick a client first".to_string();
-            return;
-        };
-        if !self.operator_connected {
-            self.desktop_error = "operator is not connected".to_string();
-            return;
-        }
-        self.desktop_error.clear();
-        self.desktop_frames = 0;
-        self.send(BackendCmd::StartDesktop {
-            client_id,
-            fps: self.cfg.desktop_fps,
-            quality: self.cfg.desktop_quality,
-            format: DesktopFormat::parse(&self.cfg.desktop_format).unwrap_or(DesktopFormat::Jpeg),
-        });
-    }
-
-    fn stop_desktop(&mut self) {
-        if let Some(session_id) = self.desktop_session.take() {
-            self.send(BackendCmd::StopDesktop { session_id });
-        }
-        self.desktop_size = None;
-    }
-
-    fn stop_desktop_local(&mut self) {
-        self.desktop_session = None;
-        self.desktop_size = None;
-    }
-
-    fn send_desktop_input(&self, kind: u8, x: u16, y: u16, key: u32, pressed: u8) {
-        if let Some(session_id) = self.desktop_session {
-            self.send(BackendCmd::DesktopInput {
-                session_id,
-                kind,
-                x,
-                y,
-                key,
-                pressed,
-            });
-        }
-    }
-
-    // -- backend events -------------------------------------------------
-
-    fn drain_events(&mut self, ctx: &egui::Context) {
-        for _ in 0..500 {
-            let ev = match self.backend.event_rx.try_recv() {
-                Ok(ev) => ev,
-                Err(_) => break,
-            };
-            match ev {
-                BackendEvent::Session(se) => self.on_session_event(ctx, se),
-                BackendEvent::Client(ce) => self.on_client_event(ce),
-                BackendEvent::OperatorConnectFailed(msg) => {
-                    self.operator_connected = false;
-                    self.operator_status = msg.clone();
-                    self.push_log(format!("operator connect failed: {}", msg));
-                }
-            }
-        }
-    }
-
-    fn on_session_event(&mut self, ctx: &egui::Context, ev: SessionEvent) {
-        match ev {
-            SessionEvent::Connected => {
-                self.operator_connected = true;
-                self.operator_status = format!("connected to {}", self.cfg.server);
-                self.push_log("operator connected".to_string());
-                self.send(BackendCmd::RefreshClients);
-                self.last_refresh = Some(Instant::now());
-            }
-            SessionEvent::Disconnected(reason) => {
-                self.operator_connected = false;
-                self.operator_status = format!("disconnected: {}", reason);
-                self.clients.clear();
-                self.selected_client = None;
-                self.stop_desktop_local();
-                self.shell_running = false;
-                self.push_log(format!("operator disconnected: {}", reason));
-            }
-            SessionEvent::Clients(clients) => {
-                self.clients = clients;
-                if let Some(sel) = self.selected_client {
-                    if !self.clients.iter().any(|c| c.id == sel) {
-                        self.selected_client = None;
-                    }
-                }
-                self.last_refresh = Some(Instant::now());
-            }
-            SessionEvent::ShellStarted { session_id } => {
-                self.shell_session = Some(session_id);
-            }
-            SessionEvent::ShellOutput {
-                session_id,
-                stderr,
-                text,
-            } => {
-                if Some(session_id) == self.shell_session {
-                    self.shell_chunks.push((stderr, text));
-                    if self.shell_chunks.len() > 2000 {
-                        self.shell_chunks.drain(..self.shell_chunks.len() - 2000);
-                    }
-                }
-            }
-            SessionEvent::ShellExit {
-                session_id,
-                code,
-                message,
-            } => {
-                if Some(session_id) == self.shell_session {
-                    self.shell_running = false;
-                    self.shell_session = None;
-                    self.shell_exit = Some(if message.is_empty() {
-                        format!("exit code {}", code)
-                    } else {
-                        format!("exit code {}: {}", code, message)
-                    });
-                }
-            }
-            SessionEvent::FileList {
-                ok,
-                message,
-                entries,
-                ..
-            } => {
-                if ok {
-                    self.file_entries = entries;
-                    self.file_error.clear();
-                } else {
-                    self.file_entries.clear();
-                    self.file_error = message;
-                }
-            }
-            SessionEvent::DownloadStarted { total, .. } => {
-                self.transfer_progress = Some((0, total));
-            }
-            SessionEvent::DownloadProgress {
-                received, total, ..
-            } => {
-                self.transfer_progress = Some((received, total));
-            }
-            SessionEvent::DownloadDone {
-                ok, message, path, ..
-            } => {
-                self.transfer_progress = None;
-                self.transfer_status = if ok {
-                    format!("downloaded → {}", path.display())
-                } else {
-                    format!("download failed: {}", message)
-                };
-                self.push_log(self.transfer_status.clone());
-            }
-            SessionEvent::UploadStarted { total, .. } => {
-                self.transfer_progress = Some((0, total));
-            }
-            SessionEvent::UploadProgress { sent, total, .. } => {
-                self.transfer_progress = Some((sent, total));
-            }
-            SessionEvent::UploadDone { ok, message, .. } => {
-                self.transfer_progress = None;
-                self.transfer_status = if ok {
-                    format!("upload done: {}", message)
-                } else {
-                    format!("upload failed: {}", message)
-                };
-                self.push_log(self.transfer_status.clone());
-                self.list_dir();
-            }
-            SessionEvent::DesktopStarted {
-                session_id,
-                width,
-                height,
-            } => {
-                self.desktop_session = Some(session_id);
-                self.desktop_size = Some((width, height));
-                self.desktop_error.clear();
-                self.desktop_frames = 0;
-                self.desktop_texture = None;
-                self.push_log(format!("desktop session started: {}x{}", width, height));
-            }
-            SessionEvent::DesktopFailed { message, .. } => {
-                self.desktop_error = message;
-            }
-            SessionEvent::DesktopFrame {
-                session_id,
-                format,
-                data,
-                ..
-            } => {
-                if Some(session_id) != self.desktop_session {
-                    return;
-                }
-                match decode_frame(format, &data) {
-                    Ok((w, h, rgb)) => {
-                        let image = egui::ColorImage::from_rgb([w, h], &rgb);
-                        match &mut self.desktop_texture {
-                            Some(tex) => tex.set(image, egui::TextureOptions::LINEAR),
-                            None => {
-                                self.desktop_texture = Some(ctx.load_texture(
-                                    "desktop-frame",
-                                    image,
-                                    egui::TextureOptions::LINEAR,
-                                ));
-                            }
-                        }
-                        self.desktop_frames += 1;
-                    }
-                    Err(e) => {
-                        self.desktop_error = format!("cannot decode frame: {}", e);
-                    }
-                }
-            }
-            SessionEvent::DesktopStopped { session_id } => {
-                if Some(session_id) == self.desktop_session {
-                    self.stop_desktop_local();
-                }
-            }
-            SessionEvent::Error(msg) => {
-                self.push_log(msg);
-            }
-        }
-    }
-
-    fn on_client_event(&mut self, ev: ClientEvent) {
-        match ev {
-            ClientEvent::Connecting { addr } => {
-                self.client_status = format!("connecting to {} …", addr);
-            }
-            ClientEvent::Connected { peer } => {
-                self.client_running = true;
-                self.client_status = format!("connected to {}", peer);
-            }
-            ClientEvent::Authenticated => {
-                self.client_running = true;
-                self.client_status = "client connected and authenticated".to_string();
-            }
-            ClientEvent::SessionError { message } => {
-                self.client_status = format!("client error: {}", message);
-                self.push_log(format!("client: {}", message));
-            }
-            ClientEvent::Reconnecting { delay_secs } => {
-                self.client_status = format!("reconnecting in {}s …", delay_secs);
-            }
-        }
-    }
+/// A remote entry name is only ever a plain file name; anything
+/// with a separator, dot-segment or control character is refused
+/// for download/navigation (L8).
+fn entry_name_safe(name: &str) -> bool {
+    !name.is_empty()
+        && name != "."
+        && name != ".."
+        && !name.contains('/')
+        && !name.contains('\\')
+        && !name.chars().any(|c| c.is_control())
 }
 
 /// Join a remote directory path and a file name the way the client
@@ -625,406 +2674,6 @@ fn join_remote_path(dir: &str, name: &str) -> String {
         name.to_string()
     } else {
         format!("{}/{}", dir, name)
-    }
-}
-
-/// Decode one desktop frame (JPEG format 1, PNG format 0) to RGB8.
-fn decode_frame(format: u8, data: &[u8]) -> Result<(usize, usize, Vec<u8>), String> {
-    let _ = format; // both formats go through the same decoder
-    let img = image::load_from_memory(data).map_err(|e| e.to_string())?;
-    let rgb = img.to_rgb8();
-    let (w, h) = rgb.dimensions();
-    Ok((w as usize, h as usize, rgb.into_raw()))
-}
-
-impl eframe::App for GuiApp {
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        self.drain_events(ctx);
-
-        // Auto-refresh the clients list while the operator is up.
-        if self.operator_connected {
-            let due = match self.last_refresh {
-                Some(t) => t.elapsed() > Duration::from_secs(5),
-                None => true,
-            };
-            if due {
-                self.send(BackendCmd::RefreshClients);
-                self.last_refresh = Some(Instant::now());
-            }
-        }
-        // Keep the UI ticking while anything live is happening:
-        // backend events only get drained in update(), and egui
-        // otherwise goes idle — without a periodic repaint the
-        // clients list, transfers, and reconnect status would freeze
-        // until the user moves the mouse.
-        if self.desktop_session.is_some()
-            || self.shell_running
-            || self.operator_connected
-            || self.client_running
-            || self.transfer_progress.is_some()
-        {
-            ctx.request_repaint_after(Duration::from_millis(200));
-        }
-
-        egui::TopBottomPanel::top("top").show(ctx, |ui| {
-            ui.horizontal(|ui| {
-                ui.heading("元启深空 Yuanqi Shenkong");
-                ui.label("— tunnel client · operator · remote desktop");
-            });
-        });
-
-        egui::TopBottomPanel::bottom("bottom").show(ctx, |ui| {
-            ui.horizontal(|ui| {
-                ui.label(format!("operator: {}", self.operator_status));
-                ui.separator();
-                ui.label(format!("client: {}", self.client_status));
-            });
-            if !self.log.is_empty() {
-                egui::ScrollArea::vertical()
-                    .max_height(60.0)
-                    .show(ui, |ui| {
-                        for line in &self.log {
-                            ui.label(line);
-                        }
-                    });
-            }
-        });
-
-        egui::SidePanel::left("left")
-            .default_width(300.0)
-            .show(ctx, |ui| {
-                ui.heading("连接 Connection");
-                ui.horizontal(|ui| {
-                    ui.label("Server");
-                    ui.text_edit_singleline(&mut self.cfg.server);
-                });
-                ui.horizontal(|ui| {
-                    ui.label("Token ");
-                    ui.add(egui::TextEdit::singleline(&mut self.cfg.token).password(true));
-                });
-
-                ui.separator();
-                ui.label("Operator（操作端）");
-                ui.horizontal(|ui| {
-                    if self.operator_connected {
-                        if ui.button("Disconnect").clicked() {
-                            self.disconnect_operator();
-                        }
-                    } else if ui.button("Connect as operator").clicked() {
-                        self.connect_operator();
-                    }
-                    if ui.button("Refresh clients").clicked() {
-                        self.send(BackendCmd::RefreshClients);
-                    }
-                });
-
-                ui.separator();
-                ui.label("Client（本机客户端）");
-                ui.horizontal(|ui| {
-                    ui.label("Name");
-                    ui.text_edit_singleline(&mut self.cfg.client_name);
-                });
-                ui.horizontal(|ui| {
-                    ui.label("File root");
-                    ui.text_edit_singleline(&mut self.cfg.file_root);
-                });
-                ui.checkbox(&mut self.cfg.desktop_enabled, "Share this screen (desktop)");
-                ui.horizontal(|ui| {
-                    if self.client_running {
-                        if ui.button("Stop client").clicked() {
-                            self.stop_client();
-                        }
-                    } else if ui.button("Start client").clicked() {
-                        self.start_client();
-                    }
-                });
-
-                ui.separator();
-                ui.label("Forwards（端口转发）");
-                let mut remove: Option<usize> = None;
-                for (i, spec) in self.cfg.forwards.iter().enumerate() {
-                    ui.horizontal(|ui| {
-                        ui.label(spec);
-                        if ui.small_button("x").clicked() {
-                            remove = Some(i);
-                        }
-                    });
-                }
-                if let Some(i) = remove {
-                    self.cfg.forwards.remove(i);
-                    self.save_config();
-                }
-                ui.horizontal(|ui| {
-                    ui.text_edit_singleline(&mut self.new_forward);
-                    if ui.button("Add").clicked() {
-                        let spec = self.new_forward.trim().to_string();
-                        if !spec.is_empty() {
-                            match Forward::parse(&spec) {
-                                Ok(_) => {
-                                    self.cfg.forwards.push(spec);
-                                    self.new_forward.clear();
-                                    self.save_config();
-                                }
-                                Err(e) => {
-                                    self.client_status =
-                                        format!("bad forward {:?}: {}", spec, e);
-                                }
-                            }
-                        }
-                    }
-                });
-                ui.label("format: remote:local  or  remote:host:local");
-
-                ui.separator();
-                ui.label("Clients（已连接客户端）");
-                if self.clients.is_empty() {
-                    ui.label("(none — connect as operator first)");
-                }
-                for c in self.clients.clone() {
-                    let label = format!("{}  (id {}, {})", c.name, c.id, c.peer);
-                    if ui
-                        .selectable_label(self.selected_client == Some(c.id), label)
-                        .clicked()
-                    {
-                        self.selected_client = Some(c.id);
-                        self.file_path = ".".to_string();
-                        self.list_dir();
-                    }
-                }
-            });
-
-        egui::CentralPanel::default().show(ctx, |ui| {
-            ui.horizontal(|ui| {
-                ui.selectable_value(&mut self.tab, Tab::Shell, "Shell 远程命令");
-                ui.selectable_value(&mut self.tab, Tab::Files, "Files 文件");
-                ui.selectable_value(&mut self.tab, Tab::Desktop, "Desktop 远程桌面");
-                ui.separator();
-                ui.label(format!("target: {}", self.selected_client_name()));
-            });
-            ui.separator();
-            match self.tab {
-                Tab::Shell => self.show_shell(ui),
-                Tab::Files => self.show_files(ui),
-                Tab::Desktop => self.show_desktop(ctx, ui),
-            }
-        });
-    }
-}
-
-impl GuiApp {
-    fn show_shell(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal(|ui| {
-            egui::ComboBox::from_label("Shell")
-                .selected_text(self.cfg.shell.clone())
-                .show_ui(ui, |ui| {
-                    for name in ["auto", "sh", "cmd", "powershell"] {
-                        ui.selectable_value(
-                            &mut self.cfg.shell,
-                            name.to_string(),
-                            name,
-                        );
-                    }
-                });
-            let resp = ui.text_edit_singleline(&mut self.shell_input);
-            let run = ui
-                .add_enabled(
-                    self.operator_connected
-                        && self.selected_client.is_some()
-                        && !self.shell_running,
-                    egui::Button::new("Run"),
-                )
-                .clicked()
-                || (resp.lost_focus()
-                    && ui.input(|i| i.key_pressed(egui::Key::Enter)));
-            if run {
-                self.run_shell();
-            }
-            if ui.button("Clear").clicked() {
-                self.shell_chunks.clear();
-                self.shell_exit = None;
-            }
-            if self.shell_running {
-                ui.label("running …");
-            }
-        });
-        if let Some(exit) = &self.shell_exit {
-            ui.label(exit);
-        }
-        egui::ScrollArea::vertical()
-            .stick_to_bottom(true)
-            .show(ui, |ui| {
-                for (stderr, chunk) in &self.shell_chunks {
-                    let text = egui::RichText::new(chunk).monospace();
-                    let text = if *stderr {
-                        text.color(egui::Color32::LIGHT_RED)
-                    } else {
-                        text
-                    };
-                    ui.label(text);
-                }
-            });
-    }
-
-    fn show_files(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal(|ui| {
-            ui.label("Path");
-            ui.text_edit_singleline(&mut self.file_path);
-            if ui.button("List").clicked() {
-                self.list_dir();
-            }
-            if ui.button("Up").clicked() {
-                self.file_path = parent_remote_path(&self.file_path);
-                self.list_dir();
-            }
-            if ui.button("Download").clicked() {
-                self.download_selected();
-            }
-            if ui.button("Upload").clicked() {
-                self.upload_picked();
-            }
-        });
-        if !self.file_error.is_empty() {
-            ui.label(egui::RichText::new(&self.file_error).color(egui::Color32::LIGHT_RED));
-        }
-        if !self.transfer_status.is_empty() {
-            ui.label(&self.transfer_status);
-        }
-        if let Some((done, total)) = self.transfer_progress {
-            let frac = if total > 0 {
-                done as f32 / total as f32
-            } else {
-                0.0
-            };
-            ui.add(egui::ProgressBar::new(frac).show_percentage());
-        }
-        egui::ScrollArea::vertical().show(ui, |ui| {
-            let mut navigate: Option<String> = None;
-            for (i, entry) in self.file_entries.iter().enumerate() {
-                let label = if entry.is_dir {
-                    format!("{}/", entry.name)
-                } else {
-                    format!("{}  ({} bytes)", entry.name, entry.size)
-                };
-                let resp =
-                    ui.selectable_label(self.selected_entry == Some(i), label);
-                if resp.clicked() {
-                    self.selected_entry = Some(i);
-                }
-                if resp.double_clicked() && entry.is_dir {
-                    navigate = Some(join_remote_path(&self.file_path, &entry.name));
-                }
-            }
-            if let Some(path) = navigate {
-                self.file_path = path;
-                self.list_dir();
-            }
-        });
-    }
-
-    fn show_desktop(&mut self, ctx: &egui::Context, ui: &mut egui::Ui) {
-        ui.horizontal(|ui| {
-            if self.desktop_session.is_some() {
-                if ui.button("Stop desktop").clicked() {
-                    self.stop_desktop();
-                }
-            } else if ui.button("Start desktop").clicked() {
-                self.start_desktop();
-            }
-            ui.label(format!(
-                "fps {} · quality {} · format {}",
-                self.cfg.desktop_fps, self.cfg.desktop_quality, self.cfg.desktop_format
-            ));
-            if let Some((w, h)) = self.desktop_size {
-                ui.label(format!("screen {}x{} · {} frames", w, h, self.desktop_frames));
-            }
-        });
-        ui.horizontal(|ui| {
-            ui.label("fps");
-            ui.add(egui::Slider::new(&mut self.cfg.desktop_fps, 1..=30));
-            ui.label("quality");
-            ui.add(egui::Slider::new(&mut self.cfg.desktop_quality, 1..=100));
-            egui::ComboBox::from_label("format")
-                .selected_text(self.cfg.desktop_format.clone())
-                .show_ui(ui, |ui| {
-                    for name in ["jpeg", "png"] {
-                        ui.selectable_value(
-                            &mut self.cfg.desktop_format,
-                            name.to_string(),
-                            name,
-                        );
-                    }
-                });
-        });
-        if !self.desktop_error.is_empty() {
-            ui.label(egui::RichText::new(&self.desktop_error).color(egui::Color32::LIGHT_RED));
-        }
-        if self.desktop_session.is_none() {
-            ui.label("Start the desktop session to watch the selected client's screen. Click the picture, then type or click to send input.");
-            return;
-        }
-        let Some(tex) = self.desktop_texture.clone() else {
-            ui.label("waiting for the first frame …");
-            return;
-        };
-        let Some((fw, fh)) = self.desktop_size else {
-            ui.label("waiting for the first frame …");
-            return;
-        };
-        let avail = ui.available_size();
-        let scale = (avail.x / fw as f32).min(avail.y / fh as f32).min(1.0);
-        let size = egui::vec2(fw as f32 * scale, fh as f32 * scale);
-        let resp = ui.add(
-            egui::Image::new((tex.id(), size)).sense(egui::Sense::click_and_drag()),
-        );
-        self.desktop_focused = resp.has_focus();
-        let rect = resp.rect;
-
-        // Mouse: hover moves the remote pointer; a click sends
-        // move + button down + button up. `clicked()` is used
-        // (not polling the button state) because it is driven by
-        // the event stream — a fast click between two repaint ticks
-        // would otherwise be missed entirely.
-        if let Some(pos) = resp.hover_pos() {
-            let x = ((pos.x - rect.min.x) / rect.width() * fw as f32) as u16;
-            let y = ((pos.y - rect.min.y) / rect.height() * fh as f32) as u16;
-            let changed = self.desktop_last_move != Some((x, y));
-            let due = match self.desktop_last_move_sent {
-                Some(t) => t.elapsed() > Duration::from_millis(30),
-                None => true,
-            };
-            if changed && due {
-                self.send_desktop_input(0, x, y, 0, 0);
-                self.desktop_last_move = Some((x, y));
-                self.desktop_last_move_sent = Some(Instant::now());
-            }
-            if resp.clicked() {
-                // An Image never takes keyboard focus on its own
-                // (egui only auto-focuses TextEdit/DragValue); without
-                // this the keyboard handler below never fires.
-                resp.request_focus();
-                self.send_desktop_input(0, x, y, 0, 0);
-                self.send_desktop_input(1, x, y, 1, 1);
-                self.send_desktop_input(1, x, y, 1, 0);
-            }
-        }
-
-        // Keyboard: only while the picture has focus (click it first).
-        if self.desktop_focused {
-            let events = ctx.input(|i| i.events.clone());
-            for ev in &events {
-                if let egui::Event::Key {
-                    key,
-                    pressed,
-                    modifiers,
-                    ..
-                } = ev
-                {
-                    if let Some(keysym) = egui_key_to_keysym(*key, modifiers.shift) {
-                        self.send_desktop_input(2, 0, 0, keysym, if *pressed { 1 } else { 0 });
-                    }
-                }
-            }
-        }
     }
 }
 
@@ -1040,50 +2689,255 @@ fn parent_remote_path(path: &str) -> String {
     }
 }
 
+/// Friendly server-address validation (L7): catch the common
+/// paste mistakes here instead of a raw resolver error later.
+fn validate_server_addr(server: &str) -> Result<(), String> {
+    if server.is_empty() {
+        return Err("server address is required (host:port)".to_string());
+    }
+    if server.contains("://") {
+        return Err(format!(
+            "server address {:?} looks like a URL; use host:port without a scheme",
+            server
+        ));
+    }
+    if server.chars().any(|c| c.is_whitespace()) {
+        return Err(format!("server address {:?} contains spaces", server));
+    }
+    let (host, port) = if let Some(rest) = server.strip_prefix('[') {
+        // Bracketed IPv6: [::1]:7000
+        match rest.split_once("]:") {
+            Some((host, port)) => (host, port),
+            None => {
+                return Err(format!(
+                    "server address {:?}: bracketed IPv6 needs [address]:port",
+                    server
+                ))
+            }
+        }
+    } else {
+        match server.rsplit_once(':') {
+            Some((host, port)) => {
+                if host.contains(':') {
+                    return Err(format!(
+                        "server address {:?} looks like a bare IPv6 address; write it as [address]:port",
+                        server
+                    ));
+                }
+                (host, port)
+            }
+            None => {
+                return Err(format!(
+                    "server address {:?} has no port; use host:port",
+                    server
+                ))
+            }
+        }
+    };
+    if host.is_empty() {
+        return Err("server host is empty; use host:port".to_string());
+    }
+    match port.parse::<u16>() {
+        Ok(0) => Err("server port must not be 0".to_string()),
+        Ok(_) => Ok(()),
+        Err(_) => Err(format!(
+            "server port {:?} is not a number between 1 and 65535",
+            port
+        )),
+    }
+}
+
+/// Absolute form of a (possibly relative) path for display, so the
+/// shared file root is never a mystery "." (L7).
+fn absolute_display(path: &std::path::Path) -> String {
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map(|cwd| cwd.join(path))
+            .unwrap_or_else(|_| path.to_path_buf())
+    };
+    // Lexically collapse "." and ".." for display only.
+    let mut parts: Vec<std::ffi::OsString> = Vec::new();
+    for comp in abs.components() {
+        match comp {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                parts.pop();
+            }
+            other => parts.push(other.as_os_str().to_os_string()),
+        }
+    }
+    let mut out = PathBuf::new();
+    for part in parts {
+        out.push(part);
+    }
+    if out.as_os_str().is_empty() {
+        "/".to_string()
+    } else {
+        out.display().to_string()
+    }
+}
+
 /// Load a CJK font from the system so Chinese labels render instead
-/// of tofu boxes. egui's built-in font has no CJK glyphs. On Linux
-/// the Noto Sans CJK collection is the usual one; on Windows the
-/// system font directory is searched. If nothing is found the UI
-/// still works — Chinese text just shows as boxes.
+/// of tofu boxes. Each candidate carries its own TTC face index
+/// (Noto Sans CJK SC is index 2; Windows msyh.ttc is index 0), and
+/// the collection header is probed before `set_fonts`, because
+/// epaint panics on an out-of-range index (M19). If nothing usable
+/// is found the UI still works — Chinese text shows as boxes.
 fn install_cjk_font(ctx: &egui::Context) {
     #[allow(unused_mut)]
-    let mut candidates: Vec<std::path::PathBuf> = vec![
-        "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc".into(),
-        "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc".into(),
+    let mut candidates: Vec<(PathBuf, u32)> = vec![
+        (
+            "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc".into(),
+            2,
+        ),
+        (
+            "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc".into(),
+            2,
+        ),
+        (
+            "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc".into(),
+            2,
+        ),
     ];
     #[cfg(windows)]
     {
         if let Some(win) = std::env::var_os("WINDIR") {
-            candidates.push(
-                std::path::PathBuf::from(win)
-                    .join("Fonts")
-                    .join("msyh.ttc"),
-            );
+            let fonts = PathBuf::from(win).join("Fonts");
+            // msyh.ttc: YaHei (0) + YaHei UI (1) — index 2 does
+            // not exist and used to panic at startup.
+            candidates.push((fonts.join("msyh.ttc"), 0));
+            candidates.push((fonts.join("msyhl.ttc"), 0));
+            candidates.push((fonts.join("simsun.ttc"), 0));
         }
     }
-    for path in candidates {
-        if let Ok(bytes) = std::fs::read(&path) {
-            // TTC index 2 is the SC (Simplified Chinese) face of the
-            // Noto CJK collection (0 = JP, 1 = KR, 2 = SC, 3 = TC).
-            let mut font_data = egui::FontData::from_owned(bytes);
-            font_data.index = 2;
-            let mut fonts = egui::FontDefinitions::default();
-            fonts.font_data.insert("cjk".to_owned(), font_data.into());
-            if let Some(family) = fonts.families.get_mut(&egui::FontFamily::Proportional) {
-                family.insert(0, "cjk".to_owned());
-            }
-            if let Some(family) = fonts.families.get_mut(&egui::FontFamily::Monospace) {
-                family.insert(0, "cjk".to_owned());
-            }
-            ctx.set_fonts(fonts);
-            return;
-        }
+    #[cfg(target_os = "macos")]
+    {
+        candidates.push(("/System/Library/Fonts/PingFang.ttc".into(), 0));
     }
+    for (path, index) in candidates {
+        let Ok(bytes) = std::fs::read(&path) else {
+            continue;
+        };
+        if !font_face_exists(&bytes, index) {
+            continue;
+        }
+        let mut font_data = egui::FontData::from_owned(bytes);
+        font_data.index = index;
+        let mut fonts = egui::FontDefinitions::default();
+        fonts.font_data.insert("cjk".to_owned(), font_data.into());
+        if let Some(family) = fonts.families.get_mut(&egui::FontFamily::Proportional) {
+            family.insert(0, "cjk".to_owned());
+        }
+        if let Some(family) = fonts.families.get_mut(&egui::FontFamily::Monospace) {
+            family.insert(0, "cjk".to_owned());
+        }
+        ctx.set_fonts(fonts);
+        return;
+    }
+}
+
+/// Fallible probe: is `index` a real face in this font file?
+/// Handles TrueType collections ('ttcf' + face count) and single
+/// sfnt fonts (index must be 0).
+fn font_face_exists(bytes: &[u8], index: u32) -> bool {
+    if bytes.len() < 12 {
+        return false;
+    }
+    if &bytes[0..4] == b"ttcf" {
+        let count = u32::from_be_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]);
+        return count > 0 && index < count;
+    }
+    // Single-face sfnt flavours.
+    matches!(
+        &bytes[0..4],
+        b"\x00\x01\x00\x00" | b"OTTO" | b"true" | b"typ1"
+    ) && index == 0
 }
 
 impl Drop for GuiApp {
     fn drop(&mut self) {
-        let _ = self.backend.cmd_tx.send(BackendCmd::Shutdown);
-        self.cfg.save();
+        // Persist pending edits, but never overwrite a config file
+        // we promised to preserve (M15).
+        if !self.config_save_blocked && self.cfg != self.cfg_saved {
+            let _ = self.cfg.save(&self.unknown_keys);
+        }
+        let _ = self.backend.cmd_tx.try_send(BackendCmd::Shutdown);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn punctuation_keysyms_are_mapped() {
+        assert_eq!(egui_key_to_keysym(egui::Key::Semicolon), Some(0x3b));
+        assert_eq!(egui_key_to_keysym(egui::Key::Colon), Some(0x3b));
+        assert_eq!(egui_key_to_keysym(egui::Key::Comma), Some(0x2c));
+        assert_eq!(egui_key_to_keysym(egui::Key::Slash), Some(0x2f));
+        assert_eq!(egui_key_to_keysym(egui::Key::Minus), Some(0x2d));
+        assert_eq!(egui_key_to_keysym(egui::Key::Equals), Some(0x3d));
+        assert_eq!(egui_key_to_keysym(egui::Key::Quote), Some(0x27));
+        assert_eq!(egui_key_to_keysym(egui::Key::OpenBracket), Some(0x5b));
+        assert_eq!(egui_key_to_keysym(egui::Key::Backslash), Some(0x5c));
+        assert_eq!(egui_key_to_keysym(egui::Key::Tab), Some(0xff09));
+        assert_eq!(egui_key_to_keysym(egui::Key::Escape), Some(0xff1b));
+    }
+
+    #[test]
+    fn char_taps_cover_shifted_symbols() {
+        assert_eq!(char_to_keysym('a'), Some((0x61, false)));
+        assert_eq!(char_to_keysym('A'), Some((0x61, true)));
+        assert_eq!(char_to_keysym('!'), Some((0x31, true)));
+        assert_eq!(char_to_keysym('@'), Some((0x32, true)));
+        assert_eq!(char_to_keysym(':'), Some((0x3b, true)));
+        assert_eq!(char_to_keysym(' '), Some((0x20, false)));
+        assert_eq!(char_to_keysym('\n'), Some((0xff0d, false)));
+        assert!(char_to_keysym('\u{4e2d}').is_some()); // CJK: Unicode keysym
+        assert_eq!(char_to_keysym('\u{0007}'), None); // bell: dropped
+    }
+
+    #[test]
+    fn sanitize_strips_controls_and_caps() {
+        assert_eq!(sanitize("a\u{1b}[31mred\nnext", 100), "a[31mred next");
+        assert_eq!(sanitize("abcdef", 3), "abc…");
+    }
+
+    #[test]
+    fn entry_names_with_separators_are_unsafe() {
+        assert!(entry_name_safe("report.txt"));
+        assert!(!entry_name_safe("../secret"));
+        assert!(!entry_name_safe("a/b"));
+        assert!(!entry_name_safe("a\\b"));
+        assert!(!entry_name_safe(".."));
+        assert!(!entry_name_safe(""));
+    }
+
+    #[test]
+    fn server_addr_validation_is_friendly() {
+        assert!(validate_server_addr("127.0.0.1:7000").is_ok());
+        assert!(validate_server_addr("example.invalid:7000").is_ok());
+        assert!(validate_server_addr("[::1]:7000").is_ok());
+        assert!(validate_server_addr("https://example.invalid:7000").is_err());
+        assert!(validate_server_addr("example.invalid").is_err());
+        assert!(validate_server_addr("::1:7000").is_err());
+        assert!(validate_server_addr("example.invalid:0").is_err());
+        assert!(validate_server_addr("example.invalid:abc").is_err());
+        assert!(validate_server_addr("").is_err());
+    }
+
+    #[test]
+    fn font_probe_checks_ttc_face_count() {
+        let mut ttc = b"ttcf".to_vec();
+        ttc.extend_from_slice(&[0, 1, 0, 0]); // version
+        ttc.extend_from_slice(&2u32.to_be_bytes()); // 2 faces (msyh-like)
+        ttc.extend_from_slice(&[0; 8]);
+        assert!(font_face_exists(&ttc, 0));
+        assert!(font_face_exists(&ttc, 1));
+        assert!(!font_face_exists(&ttc, 2)); // the old Windows panic
+        assert!(!font_face_exists(b"junkjunkjunk", 0));
+        assert!(!font_face_exists(&[], 0));
     }
 }

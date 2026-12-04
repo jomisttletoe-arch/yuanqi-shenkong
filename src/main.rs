@@ -1,14 +1,14 @@
 //! 元启深空 (yuanqi-shenkong) — a self-contained intranet penetration tool.
 //!
 //! One binary, several modes:
-//!   yuanqi-shenkong server --listen 0.0.0.0:7000 --token SECRET
-//!   yuanqi-shenkong client --server host:7000 --token SECRET --forward 8080:127.0.0.1:80
-//!   yuanqi-shenkong shell --server host:7000 --token SECRET -- echo hello
-//!   yuanqi-shenkong clients --server host:7000 --token SECRET
-//!   yuanqi-shenkong ls --server host:7000 --token SECRET /some/dir
-//!   yuanqi-shenkong download --server host:7000 --token SECRET remote.txt
-//!   yuanqi-shenkong upload --server host:7000 --token SECRET local.txt
-//!   yuanqi-shenkong desktop --server host:7000 --token SECRET --frames 10
+//!   yuanqi-shenkong server --listen 0.0.0.0:7000 --token CLIENT-SECRET --operator-token OPERATOR-SECRET
+//!   yuanqi-shenkong client --server host:7000 --token CLIENT-SECRET --forward 8080:127.0.0.1:80
+//!   yuanqi-shenkong shell --server host:7000 --operator-token OPERATOR-SECRET -- echo hello
+//!   yuanqi-shenkong clients --server host:7000 --operator-token OPERATOR-SECRET
+//!   yuanqi-shenkong ls --server host:7000 --operator-token OPERATOR-SECRET /some/dir
+//!   yuanqi-shenkong download --server host:7000 --operator-token OPERATOR-SECRET remote.txt
+//!   yuanqi-shenkong upload --server host:7000 --operator-token OPERATOR-SECRET local.txt
+//!   yuanqi-shenkong desktop --server host:7000 --operator-token OPERATOR-SECRET --frames 10
 //!     (client needs --desktop to share its screen; frames land in
 //!     ./desktop-frames/ as image files)
 //!
@@ -16,8 +16,13 @@
 //! The server multiplexes many proxied connections over it, so a machine
 //! inside a LAN can expose local services on the server's public ports.
 //! The same control connection also carries remote control: an operator
-//! (shell / ls / download / upload) authenticates with the same token,
-//! picks a connected client, and the server routes the request to it.
+//! (shell / ls / download / upload) authenticates with the separate
+//! operator token, picks a connected client, and the server routes the
+//! request to it. Client and operator tokens must differ and be at
+//! least 32 characters; shell/file serving is opt-in on the client
+//! (--enable-shell / --enable-files). Tokens can also come from the
+//! YUANQI_TOKEN / YUANQI_OPERATOR_TOKEN environment variables or the
+//! config file (CLI flag > env > config).
 //! No Cloudflare, no third-party service, no other tunnel program.
 
 use yuanqi_shenkong::{client, config, desktop, operator, server};
@@ -25,7 +30,8 @@ use yuanqi_shenkong::{client, config, desktop, operator, server};
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use yuanqi_shenkong::config::{FileConfig, Forward};
-use std::net::{IpAddr, SocketAddr};
+use std::collections::HashSet;
+use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
 use std::path::PathBuf;
 
 /// 元启深空 — self-contained intranet penetration (tunnel).
@@ -47,19 +53,30 @@ enum Command {
         /// Address to listen on for client control connections.
         #[arg(long)]
         listen: Option<String>,
-        /// Shared secret token; clients must present the same token.
+        /// Client token; tunnel clients must present it. At least 32
+        /// characters. May be omitted when the config file defines
+        /// per-client tokens.
         #[arg(long)]
         token: Option<String>,
+        /// Operator token; operators must present it. Must differ
+        /// from the client token. When unset, operator connections
+        /// are rejected.
+        #[arg(long)]
+        operator_token: Option<String>,
         /// Address the forwarded public ports bind on (default 0.0.0.0).
         #[arg(long)]
         bind: Option<String>,
+        /// Allow clients to register remote ports below 1024.
+        #[arg(long)]
+        allow_privileged_ports: bool,
     },
     /// Run as the client inside the LAN: connect out and forward ports.
     Client {
         /// Server address, host:port (e.g. example.com:7000).
         #[arg(long)]
         server: Option<String>,
-        /// Shared secret token; must match the server's token.
+        /// Client token; must match the server's client token (or
+        /// this client's per-client token). At least 32 characters.
         #[arg(long)]
         token: Option<String>,
         /// Forward spec, repeatable: remote-port:local-host:local-port
@@ -87,15 +104,24 @@ enum Command {
         /// Desktop frame format: jpeg or png (default jpeg).
         #[arg(long)]
         desktop_format: Option<String>,
+        /// Serve remote shell requests from operators. Off by
+        /// default: a forwarding-only client exposes no shell.
+        #[arg(long)]
+        enable_shell: bool,
+        /// Serve remote file list/download/upload requests. Off by
+        /// default.
+        #[arg(long)]
+        enable_files: bool,
     },
     /// Run a command on a connected client and stream its output back.
     Shell {
         /// Server address, host:port.
         #[arg(long)]
         server: Option<String>,
-        /// Shared secret token.
-        #[arg(long)]
-        token: Option<String>,
+        /// Operator token (at least 32 characters). --token is a
+        /// deprecated alias.
+        #[arg(long = "operator-token", alias = "token")]
+        operator_token: Option<String>,
         /// Which client to run on: name, id, or peer address (default: first).
         #[arg(long)]
         client: Option<String>,
@@ -114,18 +140,20 @@ enum Command {
         /// Server address, host:port.
         #[arg(long)]
         server: Option<String>,
-        /// Shared secret token.
-        #[arg(long)]
-        token: Option<String>,
+        /// Operator token (at least 32 characters). --token is a
+        /// deprecated alias.
+        #[arg(long = "operator-token", alias = "token")]
+        operator_token: Option<String>,
     },
     /// List a directory on a connected client.
     Ls {
         /// Server address, host:port.
         #[arg(long)]
         server: Option<String>,
-        /// Shared secret token.
-        #[arg(long)]
-        token: Option<String>,
+        /// Operator token (at least 32 characters). --token is a
+        /// deprecated alias.
+        #[arg(long = "operator-token", alias = "token")]
+        operator_token: Option<String>,
         /// Which client: name, id, or peer address (default: first).
         #[arg(long)]
         client: Option<String>,
@@ -137,9 +165,10 @@ enum Command {
         /// Server address, host:port.
         #[arg(long)]
         server: Option<String>,
-        /// Shared secret token.
-        #[arg(long)]
-        token: Option<String>,
+        /// Operator token (at least 32 characters). --token is a
+        /// deprecated alias.
+        #[arg(long = "operator-token", alias = "token")]
+        operator_token: Option<String>,
         /// Which client: name, id, or peer address (default: first).
         #[arg(long)]
         client: Option<String>,
@@ -153,9 +182,10 @@ enum Command {
         /// Server address, host:port.
         #[arg(long)]
         server: Option<String>,
-        /// Shared secret token.
-        #[arg(long)]
-        token: Option<String>,
+        /// Operator token (at least 32 characters). --token is a
+        /// deprecated alias.
+        #[arg(long = "operator-token", alias = "token")]
+        operator_token: Option<String>,
         /// Which client: name, id, or peer address (default: first).
         #[arg(long)]
         client: Option<String>,
@@ -172,9 +202,10 @@ enum Command {
         /// Server address, host:port.
         #[arg(long)]
         server: Option<String>,
-        /// Shared secret token.
-        #[arg(long)]
-        token: Option<String>,
+        /// Operator token (at least 32 characters). --token is a
+        /// deprecated alias.
+        #[arg(long = "operator-token", alias = "token")]
+        operator_token: Option<String>,
         /// Which client: name, id, or peer address (default: first).
         #[arg(long)]
         client: Option<String>,
@@ -206,12 +237,19 @@ enum Command {
         #[arg(long)]
         input: Vec<String>,
     },
+    /// Internal: desktop capture/input helper process (spawned by
+    /// the client so an X11 failure cannot kill the tunnel).
+    #[command(hide = true)]
+    DesktopHelper,
 }
 
 fn init_logging() {
     use tracing_subscriber::{fmt, EnvFilter};
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
-    fmt().with_env_filter(filter).init();
+    fmt()
+        .with_env_filter(filter)
+        .with_writer(std::io::stderr)
+        .init();
 }
 
 fn missing(what: &str) -> anyhow::Error {
@@ -221,20 +259,31 @@ fn missing(what: &str) -> anyhow::Error {
     )
 }
 
-/// Server + token for an operator subcommand (CLI flags win over the
-/// [operator] config section).
+/// Environment variable token source, if set (even to an invalid
+/// value, so validation can report it instead of silently ignoring).
+fn env_token(name: &str) -> Option<String> {
+    std::env::var(name).ok()
+}
+
+/// Server + operator token for an operator subcommand.
+/// Resolution: CLI flag > YUANQI_OPERATOR_TOKEN > YUANQI_TOKEN >
+/// config [operator] operator_token > config [operator] token.
 fn operator_auth(
     file_cfg: &Option<FileConfig>,
     server: Option<String>,
-    token: Option<String>,
+    operator_token: Option<String>,
 ) -> Result<(String, String)> {
     let op = file_cfg.as_ref().and_then(|c| c.operator.as_ref());
     let server = server
         .or_else(|| op.and_then(|o| o.server.clone()))
         .ok_or_else(|| missing("server"))?;
-    let token = token
+    let token = operator_token
+        .or_else(|| env_token("YUANQI_OPERATOR_TOKEN"))
+        .or_else(|| env_token("YUANQI_TOKEN"))
+        .or_else(|| op.and_then(|o| o.operator_token.clone()))
         .or_else(|| op.and_then(|o| o.token.clone()))
-        .ok_or_else(|| missing("token"))?;
+        .ok_or_else(|| missing("operator-token"))?;
+    config::validate_token(&token, "operator token")?;
     Ok((server, token))
 }
 
@@ -250,8 +299,12 @@ fn shell_exit_code(code: i32) -> i32 {
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    init_logging();
     let cli = Cli::parse();
+    if matches!(cli.command, Command::DesktopHelper) {
+        // Helper protocol runs over stdin/stdout; no log setup here.
+        return desktop::run_helper();
+    }
+    init_logging();
 
     // Load the config file if one was given.
     let file_cfg = match &cli.config {
@@ -263,24 +316,57 @@ async fn main() -> Result<()> {
         Command::Server {
             listen,
             token,
+            operator_token,
             bind,
+            allow_privileged_ports,
         } => {
             let srv = file_cfg.as_ref().and_then(|c| c.server.as_ref());
             let listen = listen
                 .or_else(|| srv.and_then(|s| s.listen.clone()))
                 .ok_or_else(|| missing("listen"))?;
+            let client_tokens = srv.map(|s| s.client_tokens.clone()).unwrap_or_default();
+            let client_ports = srv.map(|s| s.client_ports.clone()).unwrap_or_default();
             let token = token
-                .or_else(|| srv.and_then(|s| s.token.clone()))
-                .ok_or_else(|| missing("token"))?;
+                .or_else(|| env_token("YUANQI_TOKEN"))
+                .or_else(|| srv.and_then(|s| s.token.clone()));
+            if token.is_none() && client_tokens.is_empty() {
+                return Err(missing("token"));
+            }
+            if let Some(token) = &token {
+                config::validate_token(token, "server client token")?;
+            }
+            let operator_token = operator_token
+                .or_else(|| env_token("YUANQI_OPERATOR_TOKEN"))
+                .or_else(|| srv.and_then(|s| s.operator_token.clone()));
+            if let Some(token) = &operator_token {
+                config::validate_token(token, "server operator token")?;
+            }
             let bind = bind
                 .or_else(|| srv.and_then(|s| s.bind.clone()))
                 .unwrap_or_else(|| "0.0.0.0".to_string());
             let listen_addr: SocketAddr = config::parse_socket_addr(&listen)?;
-            let bind_host: IpAddr = bind
-                .parse()
-                .with_context(|| format!("bad bind address {:?}", bind))?;
+            let bind_host: IpAddr = match bind.parse() {
+                Ok(ip) => ip,
+                Err(_) => (bind.as_str(), 0)
+                    .to_socket_addrs()
+                    .with_context(|| format!("bad bind address {:?}", bind))?
+                    .next()
+                    .map(|a| a.ip())
+                    .with_context(|| format!("cannot resolve bind address {:?}", bind))?,
+            };
+            let allow_privileged_ports = allow_privileged_ports
+                || srv.and_then(|s| s.allow_privileged_ports).unwrap_or(false);
             tracing::info!("元启深空 server starting");
-            server::run_server(listen_addr, token, bind_host).await
+            server::run_server(server::ServerOptions {
+                listen: listen_addr,
+                client_token: token,
+                operator_token,
+                bind_host,
+                allow_privileged_ports,
+                client_tokens,
+                client_ports,
+            })
+            .await
         }
         Command::Client {
             server,
@@ -292,14 +378,18 @@ async fn main() -> Result<()> {
             desktop_fps,
             desktop_quality,
             desktop_format,
+            enable_shell,
+            enable_files,
         } => {
             let cli_cfg = file_cfg.as_ref().and_then(|c| c.client.as_ref());
             let server = server
                 .or_else(|| cli_cfg.and_then(|c| c.server.clone()))
                 .ok_or_else(|| missing("server"))?;
             let token = token
+                .or_else(|| env_token("YUANQI_TOKEN"))
                 .or_else(|| cli_cfg.and_then(|c| c.token.clone()))
                 .ok_or_else(|| missing("token"))?;
+            config::validate_token(&token, "client token")?;
             let mut specs = forward;
             if specs.is_empty() {
                 if let Some(f) = cli_cfg.and_then(|c| c.forward.clone()) {
@@ -307,8 +397,16 @@ async fn main() -> Result<()> {
                 }
             }
             let mut forwards = Vec::new();
+            let mut seen_remote_ports = HashSet::new();
             for spec in &specs {
-                forwards.push(Forward::parse(spec)?);
+                let fwd = Forward::parse(spec)?;
+                if !seen_remote_ports.insert(fwd.remote_port) {
+                    anyhow::bail!(
+                        "duplicate remote port {} in forward specs",
+                        fwd.remote_port
+                    );
+                }
+                forwards.push(fwd);
             }
             let name = name
                 .or_else(|| cli_cfg.and_then(|c| c.name.clone()))
@@ -333,68 +431,77 @@ async fn main() -> Result<()> {
             } else {
                 None
             };
+            if name.is_empty() || name.chars().count() > 128 || name.chars().any(|c| c.is_control()) {
+                anyhow::bail!("client name must be 1-128 characters without control characters");
+            }
+            let enable_shell =
+                enable_shell || cli_cfg.and_then(|c| c.enable_shell).unwrap_or(false);
+            let enable_files =
+                enable_files || cli_cfg.and_then(|c| c.enable_files).unwrap_or(false);
             tracing::info!("元启深空 client starting");
-            client::run_client(
+            client::run_client(client::ClientOptions {
                 server,
                 token,
                 forwards,
                 name,
-                PathBuf::from(file_root),
-                desktop_cfg,
-            )
+                file_root: PathBuf::from(file_root),
+                desktop: desktop_cfg,
+                enable_shell,
+                enable_files,
+            })
             .await
         }
         Command::Shell {
             server,
-            token,
+            operator_token,
             client,
             shell,
             timeout,
             command,
         } => {
-            let (server, token) = operator_auth(&file_cfg, server, token)?;
+            let (server, token) = operator_auth(&file_cfg, server, operator_token)?;
             let code =
                 operator::run_shell_cmd(&server, &token, &client, &shell, timeout, &command)
                     .await?;
             std::process::exit(shell_exit_code(code));
         }
-        Command::Clients { server, token } => {
-            let (server, token) = operator_auth(&file_cfg, server, token)?;
+        Command::Clients { server, operator_token } => {
+            let (server, token) = operator_auth(&file_cfg, server, operator_token)?;
             operator::run_list_clients(&server, &token).await
         }
         Command::Ls {
             server,
-            token,
+            operator_token,
             client,
             path,
         } => {
-            let (server, token) = operator_auth(&file_cfg, server, token)?;
+            let (server, token) = operator_auth(&file_cfg, server, operator_token)?;
             let path = path.as_deref().unwrap_or(".");
             operator::run_ls(&server, &token, &client, path).await
         }
         Command::Download {
             server,
-            token,
+            operator_token,
             client,
             remote,
             local,
         } => {
-            let (server, token) = operator_auth(&file_cfg, server, token)?;
+            let (server, token) = operator_auth(&file_cfg, server, operator_token)?;
             operator::run_download(&server, &token, &client, &remote, local.as_deref()).await
         }
         Command::Upload {
             server,
-            token,
+            operator_token,
             client,
             local,
             remote,
         } => {
-            let (server, token) = operator_auth(&file_cfg, server, token)?;
+            let (server, token) = operator_auth(&file_cfg, server, operator_token)?;
             operator::run_upload(&server, &token, &client, &local, remote.as_deref()).await
         }
         Command::Desktop {
             server,
-            token,
+            operator_token,
             client,
             fps,
             quality,
@@ -404,7 +511,7 @@ async fn main() -> Result<()> {
             out_dir,
             input,
         } => {
-            let (server, token) = operator_auth(&file_cfg, server, token)?;
+            let (server, token) = operator_auth(&file_cfg, server, operator_token)?;
             let format = desktop::DesktopFormat::parse(&format)
                 .ok_or_else(|| anyhow::anyhow!("bad --format {:?}: use jpeg or png", format))?;
             let saved = operator::run_desktop(
@@ -423,5 +530,6 @@ async fn main() -> Result<()> {
             println!("saved {} frame(s)", saved);
             Ok(())
         }
+        Command::DesktopHelper => desktop::run_helper(),
     }
 }

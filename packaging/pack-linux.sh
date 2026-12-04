@@ -55,6 +55,11 @@ else
 fi
 
 cp "$README" "$STAGING/$NAME/README.md"
+# License terms must accompany distribution (PolyForm Noncommercial).
+cp "$ROOT/LICENSE" "$STAGING/$NAME/LICENSE"
+if [ -f "$ROOT/USAGE.md" ]; then
+    cp "$ROOT/USAGE.md" "$STAGING/$NAME/USAGE.md"
+fi
 
 # --- pack -------------------------------------------------------------------
 OUT="$OUT_DIR/$NAME.tar.gz"

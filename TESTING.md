@@ -425,3 +425,92 @@ regression from this fix (the shell path is untouched by it).
   a later pass could report the size from the ack path instead.
 - The fix was verified on Xvfb (`:98`, 1280x800x24) only, not on a
   real desktop with a compositor, and not under a slow/lossy link.
+
+
+## Audit fix pass (2026-12-05)
+
+A full code audit (44 findings: 2 critical, 11 high, 20 medium, 8 low,
+3 info; report kept locally, not published) was fixed in full. Headline
+changes, in the audit's priority order:
+
+- **Permission model**: client and operator credentials split
+  (`--token` = client token, `--operator-token` = operator token; they
+  must differ; no operator token configured means operators cannot
+  connect; role is bound to the credential, hello must match). Tokens
+  shorter than 32 characters are refused at startup. Optional
+  per-client tokens (`[server.client_tokens]`) and per-client port
+  allowlists (`[server.client_ports]`); privileged remote ports
+  (<1024) refused unless `--allow-privileged-ports`. Shell and file
+  access are opt-in on the client (`--enable-shell` / `--enable-files`,
+  default off, like desktop). Auth failures are rate-limited per IP
+  with temporary bans; connection counts capped (1024 global, 32/IP).
+- **Backpressure**: every frame channel is bounded; control frames ride
+  a priority channel, stream/file/shell producers pause at capacity,
+  desktop frames use a latest-only mailbox. A fast sender into a
+  forwarded port with a non-reading local service no longer grows
+  server memory (measured RSS growth 0 MiB under a ~100 MiB flood
+  attempt; sender blocked after ~7 MiB).
+- **Connection lifecycle**: 60 s server idle timeout, 45 s client
+  liveness deadline, TCP keepalive, JoinSet teardown that aborts all
+  session tasks (reconnect can never wedge), per-stream writer tasks,
+  accept-error retry, relay failure rollback, pending TTL.
+- **Stream correctness**: TCP half-close (`StreamCloseWrite` 0x0E)
+  preserves replies after FIN; duplicate stream ids rejected.
+- **File safety**: downloads verify received <= declared, run to a
+  temp file and rename only after size+SHA-256 verification (the
+  original file is never truncated first); upload temp files are
+  random-suffix `create_new` (+O_NOFOLLOW), fsynced before rename;
+  single-open download with fstat and read caps.
+- **Logs**: frame payloads, tokens, and shell command text are never
+  logged; names are sanitized before logging.
+- **Desktop**: Linux capture/input isolated in a `desktop-helper`
+  child process — killing the X server mid-session ends the desktop
+  session cleanly and the tunnel keeps working (verified). Serial
+  per-session input queue, wheel support, fps/quality capped by the
+  client owner's settings.
+- **GUI**: reconnect after server restart without app restart, desktop
+  session bound to the selected client, full keyboard mapping with
+  modifiers, all mouse buttons + wheel, config file 0600/atomic/
+  never silently overwritten, decode limits off the UI thread,
+  byte-based retention caps, backend-death banner.
+- **License**: relicensed to PolyForm Noncommercial License 1.0.0
+  (noncommercial only; commercial use needs the author's prior
+  written consent). LICENSE ships in every package.
+
+### Verification (2026-12-05, this VM)
+
+- `cargo build --release --workspace`: clean. `cargo test --release
+  --workspace`: 52 passed (39 lib + 13 GUI). Windows cross-build
+  (`x86_64-pc-windows-gnu`, CLI + GUI): clean, not run on Windows.
+- 24-check integration suite, all pass: empty/short/identical tokens
+  refused; curl through forward; half-close reply preserved; client
+  token rejected as operator and vice versa; shell echo / nested
+  `sh -c "exit 3"` reports 3 / argv quoting blocks injection;
+  download+upload byte-identical; path escape refused; multi-client
+  requires explicit `--client`; shell/files refused cleanly when not
+  enabled; privileged forward rejected; 6 wrong-token attempts took
+  9 s (rate limiting); per-IP connection cap holds and server stays
+  responsive; backpressure bounds memory (above).
+- Desktop smoke on Xvfb: 5 JPEG frames 1024x768 + scripted
+  move/click/key input; X server killed mid-session, shell still
+  answered (`tunnel-alive`), next desktop request refused cleanly.
+- GUI smoke on Xvfb: window renders split Client/Operator token
+  fields and the three opt-in checkboxes; packaged Linux CLI
+  `--version` prints `yuanqi-shenkong 0.1.0`.
+
+### Packages (rebuilt 2026-12-05, include LICENSE + USAGE.md)
+
+| Package | Size | SHA-256 |
+|---|---|---|
+| `dist/yuanqi-shenkong-linux-x86_64.tar.gz` | 10,543,233 | `f8e3829fa40b88d4f21f67fef1bdc9869121d153c43ad76cabc2d33f4a14279b` |
+| `dist/yuanqi-shenkong-windows-x86_64.zip` | 10,275,377 | `089e00a3436e39a5c61d23a3900fffa8755b4dbafc9145ad4e4b2c3336d35ec0` |
+| `dist/yuanqi-shenkong_0.1.0_amd64.deb` | 1,804,230 | `736eece06cce6f6a1570356fbed90b06491f50cf56857c1bbaae11a16804a52b` |
+
+### Still open after this pass
+
+- Android app and packaging scripts were outside the audit's scope;
+  no APK, no on-device verification.
+- Windows binaries cross-compiled only, never run on real Windows.
+- Control channel is still plain TCP (no TLS yet).
+- GUI keyboard/upload paths are implemented and unit-tested but not
+  yet verified end-to-end on a real desktop.
