@@ -55,18 +55,10 @@ class DesktopFragment : Fragment() {
     }
 
     override fun onViewCreated(view: View, savedInstanceState: Bundle?) {
-        binding.spinnerFormat.adapter = ArrayAdapter(
-            requireContext(),
-            android.R.layout.simple_spinner_dropdown_item,
-            listOf("JPEG", "PNG")
-        )
-        binding.spinnerKeymap.adapter = ArrayAdapter(
-            requireContext(),
-            android.R.layout.simple_spinner_dropdown_item,
-            listOf("X11 (Linux)", "Windows")
-        )
+        binding.spinnerFormat.adapter = spinnerAdapter(listOf("JPEG", "PNG"))
+        binding.spinnerKeymap.adapter = spinnerAdapter(listOf("X11 (Linux)", "Windows"))
         binding.buttonStart.setOnClickListener { startDesktop() }
-        binding.buttonStop.setOnClickListener { stopDesktop("stopped") }
+        binding.buttonStop.setOnClickListener { stopDesktop("已停止观看") }
         binding.buttonType.setOnClickListener { typeText() }
         binding.imageScreen.setOnTouchListener { _, event -> onScreenTouch(event) }
         updateTargetLabel()
@@ -83,23 +75,34 @@ class DesktopFragment : Fragment() {
         super.onDestroyView()
     }
 
+    private fun spinnerAdapter(items: List<String>): ArrayAdapter<String> {
+        val adapter = ArrayAdapter(requireContext(), R.layout.item_spinner, items)
+        adapter.setDropDownViewResource(R.layout.item_spinner_dropdown)
+        return adapter
+    }
+
     private fun updateTargetLabel() {
         val selected = activity().state.selectedClient
         binding.textTarget.text = if (selected == null) {
-            "target: none — pick a client on the Clients tab"
+            "目标设备：未选中（先去“设备”页点一台）"
         } else {
-            "target: ${selected.name} (id ${selected.id})"
+            "目标设备：${selected.name} (id ${selected.id})"
         }
+    }
+
+    private fun showError(message: String?) {
+        binding.textError.visibility = if (message.isNullOrEmpty()) View.GONE else View.VISIBLE
+        if (!message.isNullOrEmpty()) binding.textError.text = message
     }
 
     private fun startDesktop() {
         val client = activity().state.selectedClient
         if (client == null) {
-            binding.textStatus.text = "pick a client on the Clients tab first"
+            showError("还没选中设备：先去“设备”页点一台在线设备。")
             return
         }
         if (sessionId != null) {
-            binding.textStatus.text = "a desktop session is already running"
+            showError("桌面会话已经在运行了。")
             return
         }
         val fps = binding.editFps.text.toString().toIntOrNull()?.coerceIn(1, 30) ?: 5
@@ -109,7 +112,8 @@ class DesktopFragment : Fragment() {
         } else {
             DESKTOP_FORMAT_JPEG
         }
-        binding.textStatus.text = "starting desktop session…"
+        showError(null)
+        binding.textStatus.text = "正在启动桌面会话…"
         Thread({
             try {
                 val id = activity().operator().startDesktop(
@@ -117,12 +121,14 @@ class DesktopFragment : Fragment() {
                     object : OperatorClient.DesktopListener {
                         override fun onAck(ok: Boolean, message: String, width: Int, height: Int) {
                             activity().runOnUiThread {
+                                if (_binding == null) return@runOnUiThread
                                 if (ok) {
                                     frameWidth = width
                                     frameHeight = height
-                                    binding.textStatus.text = "sharing ${width}x$height at ${fps}fps"
+                                    binding.textStatus.text = "正在观看 ${width}x$height，${fps}fps"
                                 } else {
-                                    binding.textStatus.text = "desktop refused: $message"
+                                    binding.textStatus.text = ""
+                                    showError("对方拒绝了桌面分享：$message")
                                     sessionId = null
                                     refreshButtons()
                                 }
@@ -135,20 +141,23 @@ class DesktopFragment : Fragment() {
                             frameWidth = width
                             frameHeight = height
                             activity().runOnUiThread {
+                                if (_binding == null) return@runOnUiThread
                                 binding.imageScreen.setImageBitmap(bitmap)
                                 framesShown++
                                 binding.textStatus.text =
-                                    "sharing ${width}x$height — $framesShown frame(s)"
+                                    "正在观看 ${width}x$height — 已收到 $framesShown 帧"
                             }
                         }
                     }
                 )
                 sessionId = id
-                activity().runOnUiThread { refreshButtons() }
+                activity().runOnUiThread { if (_binding != null) refreshButtons() }
             } catch (e: Exception) {
                 activity().dropOperator()
                 activity().runOnUiThread {
-                    binding.textStatus.text = "failed: ${e.message}"
+                    if (_binding == null) return@runOnUiThread
+                    binding.textStatus.text = ""
+                    showError("启动失败：${e.message}")
                     sessionId = null
                     refreshButtons()
                 }
@@ -207,7 +216,7 @@ class DesktopFragment : Fragment() {
     private fun typeText() {
         val id = sessionId
         if (id == null) {
-            binding.textStatus.text = "start a desktop session first"
+            showError("先点“开始观看”，再发送按键。")
             return
         }
         val text = binding.editType.text.toString()

@@ -1,8 +1,9 @@
 // 元启深空 (yuanqi-shenkong) — Android client: Clients tab.
 //
 // Original code written for this project. Lists the clients connected
-// to the server; tapping one selects it as the target for the Shell,
-// Files and Desktop tabs.
+// to the server (via the operator connection); tapping one selects it
+// as the target for Shell / Files / Desktop, and the three shortcut
+// buttons jump straight there in one tap.
 
 package dev.yuanqi.app
 
@@ -33,8 +34,12 @@ class ClientsFragment : Fragment() {
 
     override fun onViewCreated(view: View, savedInstanceState: Bundle?) {
         binding.buttonRefresh.setOnClickListener { refresh() }
+        binding.buttonGoShell.setOnClickListener { activity().showTab(MainActivity.TAB_SHELL) }
+        binding.buttonGoFiles.setOnClickListener { activity().showTab(MainActivity.TAB_FILES) }
+        binding.buttonGoDesktop.setOnClickListener { activity().showTab(MainActivity.TAB_DESKTOP) }
         binding.listClients.setOnItemClickListener { _, _, position, _ ->
-            val client = activity().state.clients.getOrNull(position) ?: return@setOnItemClickListener
+            val client = activity().state.clients.getOrNull(position)
+                ?: return@setOnItemClickListener
             activity().state.selectedClient = client
             updateSelectionLabel()
         }
@@ -49,19 +54,25 @@ class ClientsFragment : Fragment() {
     }
 
     private fun refresh() {
-        binding.textStatus.text = "loading…"
+        binding.textStatus.text = "正在读取在线设备…"
+        showError(null)
         Thread({
             try {
                 val clients = activity().operator().listClients()
                 activity().state.clients = clients
                 activity().runOnUiThread {
+                    if (_binding == null) return@runOnUiThread
                     showClients(clients)
                     binding.textStatus.text =
-                        if (clients.isEmpty()) "no clients connected" else "${clients.size} client(s)"
+                        if (clients.isEmpty()) "现在没有设备在线" else "共 ${clients.size} 台设备在线"
                 }
             } catch (e: Exception) {
                 activity().dropOperator()
-                activity().runOnUiThread { binding.textStatus.text = "failed: ${e.message}" }
+                activity().runOnUiThread {
+                    if (_binding == null) return@runOnUiThread
+                    binding.textStatus.text = ""
+                    showError("读取设备列表失败：${e.message}。请检查服务器地址和操作端令牌（在“连接”页填写）。")
+                }
             }
         }, "ys-list-clients").start()
     }
@@ -70,7 +81,7 @@ class ClientsFragment : Fragment() {
         val labels = clients.map { "${it.name}  (id ${it.id}, ${it.peer})" }
         binding.listClients.adapter = ArrayAdapter(
             requireContext(),
-            android.R.layout.simple_list_item_1,
+            R.layout.item_row,
             labels
         )
     }
@@ -78,9 +89,14 @@ class ClientsFragment : Fragment() {
     private fun updateSelectionLabel() {
         val selected = activity().state.selectedClient
         binding.textSelected.text = if (selected == null) {
-            "selected: none (tap a client)"
+            "尚未选中设备（点下面一台）"
         } else {
-            "selected: ${selected.name} (id ${selected.id})"
+            "已选中：${selected.name} (id ${selected.id})"
         }
+    }
+
+    private fun showError(message: String?) {
+        binding.textError.visibility = if (message.isNullOrEmpty()) View.GONE else View.VISIBLE
+        if (!message.isNullOrEmpty()) binding.textError.text = message
     }
 }

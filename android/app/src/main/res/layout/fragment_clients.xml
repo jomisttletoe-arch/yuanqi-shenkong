@@ -5,27 +5,103 @@
     android:orientation="vertical"
     android:padding="16dp">
 
-    <Button
-        android:id="@+id/button_refresh"
-        android:layout_width="match_parent"
+    <TextView
+        style="@style/YsTitle"
+        android:layout_width="wrap_content"
         android:layout_height="wrap_content"
-        android:text="Refresh" />
+        android:text="在线设备" />
 
     <TextView
-        android:id="@+id/text_selected"
+        style="@style/YsHint"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:text="点一台设备选中它，再用下面三个按钮直接去终端、文件或桌面。" />
+
+    <TextView
+        android:id="@+id/text_error"
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
-        android:text="selected: none (tap a client)" />
+        android:layout_marginTop="10dp"
+        android:background="@drawable/bg_error"
+        android:padding="12dp"
+        android:textColor="@color/ys_error"
+        android:textSize="14sp"
+        android:visibility="gone" />
+
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="12dp"
+        android:background="@drawable/bg_card"
+        android:gravity="center_vertical"
+        android:orientation="horizontal"
+        android:padding="14dp">
+
+        <TextView
+            android:id="@+id/text_selected"
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_weight="1"
+            android:text="尚未选中设备"
+            android:textColor="@color/ys_text"
+            android:textSize="15sp"
+            android:textStyle="bold" />
+
+        <Button
+            android:id="@+id/button_refresh"
+            style="@style/YsButtonGhost"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:text="刷新" />
+    </LinearLayout>
+
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="10dp"
+        android:orientation="horizontal">
+
+        <Button
+            android:id="@+id/button_go_shell"
+            style="@style/YsButtonGhost"
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_weight="1"
+            android:text="终端" />
+
+        <Button
+            android:id="@+id/button_go_files"
+            style="@style/YsButtonGhost"
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_marginLeft="8dp"
+            android:layout_weight="1"
+            android:text="文件" />
+
+        <Button
+            android:id="@+id/button_go_desktop"
+            style="@style/YsButtonGhost"
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_marginLeft="8dp"
+            android:layout_weight="1"
+            android:text="桌面" />
+    </LinearLayout>
 
     <ListView
         android:id="@+id/list_clients"
         android:layout_width="match_parent"
         android:layout_height="0dp"
-        android:layout_weight="1" />
+        android:layout_marginTop="12dp"
+        android:layout_weight="1"
+        android:divider="@null"
+        android:dividerHeight="0dp" />
 
     <TextView
         android:id="@+id/text_status"
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
-        android:text="" />
+        android:layout_marginTop="8dp"
+        android:textColor="@color/ys_text_muted"
+        android:textSize="13sp" />
 </LinearLayout>

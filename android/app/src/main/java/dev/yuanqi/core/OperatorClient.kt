@@ -1,8 +1,9 @@
 // 元启深空 (yuanqi-shenkong) — Android client: operator.
 //
 // Original code written for this project. Mirrors the Rust core's
-// src/operator.rs: connect to the server, authenticate with the same
-// token, announce OperatorHello, then route requests to a chosen tunnel
+// src/operator.rs: connect to the server, authenticate with the
+// operator token (split from the client token, at least 32 chars),
+// announce OperatorHello, then route requests to a chosen tunnel
 // client — run a shell command, list a directory, download a file,
 // upload a file, watch a desktop. Downloads and uploads are verified
 // end to end with size + SHA-256, and a failed verification deletes the
@@ -65,6 +66,13 @@ class OperatorClient(
         fun onFrame(seq: Int, width: Int, height: Int, format: Int, data: ByteArray)
     }
 
+    /** Wire-byte counters for the traffic graph (headers included). */
+    val traffic = TrafficMeter()
+
+    init {
+        validateToken(token, "operator token")
+    }
+
     private val nextId = AtomicInteger(1)
 
     @Volatile
@@ -78,7 +86,8 @@ class OperatorClient(
     /** Request/response futures, by request id. */
     private val pending = ConcurrentHashMap<Int, CompletableFuture<Frame>>()
 
-    /** Streaming frame queues, by session/request id (shell, file data). */
+    /** Streaming frame queues, by session/request id (shell, file data).
+     *  Bounded: see [QUEUE_CAP]. */
     private val queues = ConcurrentHashMap<Int, LinkedBlockingQueue<Frame>>()
 
     /** Live desktop listeners, by session id. */
@@ -99,8 +108,8 @@ class OperatorClient(
         if (isConnected()) return
         val s = Socket()
         s.connect(InetSocketAddress(serverHost, serverPort), 10_000)
-        val input = DataInputStream(s.getInputStream())
-        val output = s.getOutputStream()
+        val input = DataInputStream(traffic.countingIn(s.getInputStream()))
+        val output = traffic.countingOut(s.getOutputStream())
         socket = s
         out = output
         try {
@@ -171,7 +180,7 @@ class OperatorClient(
     ): Int {
         ensureConnected()
         val sessionId = nextId.getAndIncrement()
-        val queue = LinkedBlockingQueue<Frame>()
+        val queue = LinkedBlockingQueue<Frame>(QUEUE_CAP)
         queues[sessionId] = queue
         try {
             send(Frame.ShellRun(sessionId, clientId, shell, command, timeoutSecs))
@@ -241,7 +250,7 @@ class OperatorClient(
     ) {
         ensureConnected()
         val requestId = nextId.getAndIncrement()
-        val queue = LinkedBlockingQueue<Frame>()
+        val queue = LinkedBlockingQueue<Frame>(QUEUE_CAP)
         queues[requestId] = queue
         val metaFuture = CompletableFuture<Frame>()
         pending[requestId] = metaFuture
@@ -443,12 +452,12 @@ class OperatorClient(
             }
             is Frame.Pong -> { /* keepalive answer; nothing to do */ }
             is Frame.ClientsList -> listClientsFuture?.complete(frame.clients)
-            is Frame.ShellOutput -> queues[frame.sessionId]?.offer(frame)
-            is Frame.ShellExit -> queues[frame.sessionId]?.offer(frame)
+            is Frame.ShellOutput -> offerBounded(frame.sessionId, frame)
+            is Frame.ShellExit -> offerBounded(frame.sessionId, frame)
             is Frame.FileListResult -> pending[frame.requestId]?.complete(frame)
             is Frame.FileGetMeta -> pending[frame.requestId]?.complete(frame)
-            is Frame.FileData -> queues[frame.requestId]?.offer(frame)
-            is Frame.FileDataEnd -> queues[frame.requestId]?.offer(frame)
+            is Frame.FileData -> offerBounded(frame.requestId, frame)
+            is Frame.FileDataEnd -> offerBounded(frame.requestId, frame)
             is Frame.FilePutAck -> pending[frame.requestId]?.complete(frame)
             is Frame.FileResult -> pending[frame.requestId]?.complete(frame)
             is Frame.DesktopStartAck -> {
@@ -480,6 +489,19 @@ class OperatorClient(
         }
     }
 
+    /**
+     * Offer a streaming frame to its bounded queue. A full queue means
+     * the consumer cannot keep up; dropping a chunk would corrupt the
+     * stream silently, so the connection is closed instead and every
+     * pending call fails visibly.
+     */
+    private fun offerBounded(id: Int, frame: Frame) {
+        val queue = queues[id] ?: return
+        if (!queue.offer(frame)) {
+            disconnect()
+        }
+    }
+
     private fun failAllPending(e: IOException) {
         listClientsFuture?.completeExceptionally(e)
         for (f in pending.values) f.completeExceptionally(e)
@@ -491,5 +513,10 @@ class OperatorClient(
             s?.close()
         } catch (ignored: IOException) {
         }
+    }
+
+    companion object {
+        /** Streaming queue bound: 256 frames x 32 KiB chunks = 8 MiB max. */
+        private const val QUEUE_CAP = 256
     }
 }

@@ -1,9 +1,10 @@
 // 元启深空 (yuanqi-shenkong) — Android client: Files tab.
 //
 // Original code written for this project. Lists a directory on the
-// selected client (paths are relative to the client's file root),
-// downloads files with SHA-256 verification, and uploads files picked
-// with the system file picker.
+// selected client (paths are relative to the client's file root,
+// which the client only serves after opting in), downloads files with
+// SHA-256 verification, and uploads files picked with the system file
+// picker. Errors are shown in a visible banner.
 
 package dev.yuanqi.app
 
@@ -41,6 +42,7 @@ class FilesFragment : Fragment() {
     }
 
     override fun onViewCreated(view: View, savedInstanceState: Bundle?) {
+        binding.editPath.setText(currentPath)
         binding.buttonList.setOnClickListener {
             currentPath = binding.editPath.text.toString().trim().ifEmpty { "." }
             listCurrent()
@@ -55,11 +57,12 @@ class FilesFragment : Fragment() {
         }
         binding.buttonUpload.setOnClickListener {
             if (activity().state.selectedClient == null) {
-                binding.textStatus.text = "pick a client on the Clients tab first"
+                showError("还没选中设备：先去“设备”页点一台在线设备。")
                 return@setOnClickListener
             }
             val intent = Intent(Intent.ACTION_GET_CONTENT).apply { type = "*/*" }
-            startActivityForResult(Intent.createChooser(intent, "Pick a file to upload"), REQUEST_PICK_FILE)
+            @Suppress("DEPRECATION")
+            startActivityForResult(Intent.createChooser(intent, "选一个文件上传"), REQUEST_PICK_FILE)
         }
         binding.listFiles.setOnItemClickListener { _, _, position, _ ->
             val entry = entries.getOrNull(position) ?: return@setOnItemClickListener
@@ -80,7 +83,10 @@ class FilesFragment : Fragment() {
         updateTargetLabel()
     }
 
+    @Deprecated("Deprecated in Java")
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        @Suppress("DEPRECATION")
+        super.onActivityResult(requestCode, resultCode, data)
         if (requestCode == REQUEST_PICK_FILE && resultCode == Activity.RESULT_OK) {
             val uri = data?.data ?: return
             upload(uri)
@@ -95,37 +101,49 @@ class FilesFragment : Fragment() {
     private fun updateTargetLabel() {
         val selected = activity().state.selectedClient
         binding.textTarget.text = if (selected == null) {
-            "target: none — pick a client on the Clients tab"
+            "目标设备：未选中（先去“设备”页点一台）"
         } else {
-            "target: ${selected.name} (id ${selected.id})"
+            "目标设备：${selected.name} (id ${selected.id})"
         }
+    }
+
+    private fun showError(message: String?) {
+        binding.textError.visibility = if (message.isNullOrEmpty()) View.GONE else View.VISIBLE
+        if (!message.isNullOrEmpty()) binding.textError.text = message
     }
 
     private fun listCurrent() {
         val client = activity().state.selectedClient
         if (client == null) {
-            binding.textStatus.text = "pick a client on the Clients tab first"
+            binding.textStatus.text = ""
+            showError("还没选中设备：先去“设备”页点一台在线设备。")
             return
         }
-        binding.textStatus.text = "loading…"
+        showError(null)
+        binding.textStatus.text = "正在读取目录…"
         Thread({
             try {
                 val result = activity().operator().listFiles(client.id, currentPath)
                 entries = result
                 activity().runOnUiThread {
+                    if (_binding == null) return@runOnUiThread
                     val labels = result.map { e ->
-                        if (e.isDir) "${e.name}/" else "${e.name}  (${e.size} bytes)"
+                        if (e.isDir) "${e.name}/" else "${e.name}  (${MainActivity.formatBytes(e.size)})"
                     }
                     binding.listFiles.adapter = ArrayAdapter(
                         requireContext(),
-                        android.R.layout.simple_list_item_1,
+                        R.layout.item_row,
                         labels
                     )
-                    binding.textStatus.text = "$currentPath — ${result.size} entr(ies)"
+                    binding.textStatus.text = "$currentPath — 共 ${result.size} 项"
                 }
             } catch (e: Exception) {
                 activity().dropOperator()
-                activity().runOnUiThread { binding.textStatus.text = "failed: ${e.message}" }
+                activity().runOnUiThread {
+                    if (_binding == null) return@runOnUiThread
+                    binding.textStatus.text = ""
+                    showError("读取目录失败：${e.message}")
+                }
             }
         }, "ys-list-files").start()
     }
@@ -135,27 +153,37 @@ class FilesFragment : Fragment() {
         val remotePath = joinPath(currentPath, entry.name)
         val dir = activity().getExternalFilesDir("downloads") ?: activity().filesDir
         val localFile = File(dir, entry.name)
-        binding.textStatus.text = "downloading ${entry.name}…"
+        showError(null)
+        binding.textStatus.text = "正在下载 ${entry.name}…"
         Thread({
             try {
                 activity().operator().downloadFile(client.id, remotePath, localFile) { received, total ->
                     activity().runOnUiThread {
-                        binding.textStatus.text = "downloading ${entry.name}: $received / $total bytes"
+                        if (_binding == null) return@runOnUiThread
+                        binding.textStatus.text =
+                            "正在下载 ${entry.name}：${MainActivity.formatBytes(received)} / ${MainActivity.formatBytes(total)}"
                     }
                 }
                 activity().runOnUiThread {
-                    binding.textStatus.text = "downloaded ${entry.name} (${entry.size} bytes, sha256 OK) to ${localFile.path}"
+                    if (_binding == null) return@runOnUiThread
+                    binding.textStatus.text =
+                        "已下载 ${entry.name}（${MainActivity.formatBytes(entry.size)}，SHA-256 校验通过）到 ${localFile.path}"
                 }
             } catch (e: Exception) {
                 activity().dropOperator()
-                activity().runOnUiThread { binding.textStatus.text = "download failed: ${e.message}" }
+                activity().runOnUiThread {
+                    if (_binding == null) return@runOnUiThread
+                    binding.textStatus.text = ""
+                    showError("下载失败：${e.message}")
+                }
             }
         }, "ys-download").start()
     }
 
     private fun upload(uri: Uri) {
         val client = activity().state.selectedClient ?: return
-        binding.textStatus.text = "uploading…"
+        showError(null)
+        binding.textStatus.text = "正在上传…"
         Thread({
             try {
                 // Copy the picked content into a temp file first so the
@@ -164,17 +192,22 @@ class FilesFragment : Fragment() {
                 val tmp = File(activity().cacheDir, "upload-$name")
                 activity().contentResolver.openInputStream(uri)?.use { input ->
                     FileOutputStream(tmp).use { out -> input.copyTo(out) }
-                } ?: throw IllegalStateException("cannot read picked file")
+                } ?: throw IllegalStateException("读不到选中的文件")
                 val remotePath = joinPath(currentPath, name)
                 activity().operator().uploadFile(client.id, tmp, remotePath)
                 tmp.delete()
                 activity().runOnUiThread {
-                    binding.textStatus.text = "uploaded $name to $remotePath"
+                    if (_binding == null) return@runOnUiThread
+                    binding.textStatus.text = "已上传 $name 到 $remotePath"
                     listCurrent()
                 }
             } catch (e: Exception) {
                 activity().dropOperator()
-                activity().runOnUiThread { binding.textStatus.text = "upload failed: ${e.message}" }
+                activity().runOnUiThread {
+                    if (_binding == null) return@runOnUiThread
+                    binding.textStatus.text = ""
+                    showError("上传失败：${e.message}")
+                }
             }
         }, "ys-upload").start()
     }

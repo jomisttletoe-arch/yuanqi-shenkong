@@ -6,40 +6,73 @@
     android:padding="16dp">
 
     <TextView
+        style="@style/YsTitle"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:text="远程终端" />
+
+    <TextView
         android:id="@+id/text_target"
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
-        android:text="target: none" />
+        android:layout_marginTop="10dp"
+        android:background="@drawable/bg_card"
+        android:padding="12dp"
+        android:text="目标设备：未选中"
+        android:textColor="@color/ys_text"
+        android:textSize="14sp"
+        android:textStyle="bold" />
+
+    <TextView
+        android:id="@+id/text_error"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="10dp"
+        android:background="@drawable/bg_error"
+        android:padding="12dp"
+        android:textColor="@color/ys_error"
+        android:textSize="14sp"
+        android:visibility="gone" />
 
     <Spinner
         android:id="@+id/spinner_shell"
         android:layout_width="match_parent"
-        android:layout_height="wrap_content" />
+        android:layout_height="wrap_content"
+        android:layout_marginTop="12dp" />
 
     <EditText
         android:id="@+id/edit_command"
+        style="@style/YsInput"
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
-        android:hint="command to run on the client"
+        android:layout_marginTop="10dp"
+        android:hint="要在这台设备上运行的命令"
+        android:imeOptions="actionSend"
         android:inputType="text" />
 
     <Button
         android:id="@+id/button_run"
+        style="@style/YsButtonPrimary"
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
-        android:text="Run" />
+        android:layout_marginTop="10dp"
+        android:text="运行" />
 
     <ScrollView
         android:id="@+id/scroll_output"
         android:layout_width="match_parent"
         android:layout_height="0dp"
-        android:layout_weight="1">
+        android:layout_marginTop="12dp"
+        android:layout_weight="1"
+        android:background="@drawable/bg_card"
+        android:padding="10dp">
 
         <TextView
             android:id="@+id/text_output"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:fontFamily="monospace"
+            android:textColor="@color/ys_text"
             android:textSize="13sp" />
     </ScrollView>
 
@@ -47,5 +80,7 @@
         android:id="@+id/text_exit"
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
-        android:text="" />
+        android:layout_marginTop="8dp"
+        android:textColor="@color/ys_text_muted"
+        android:textSize="13sp" />
 </LinearLayout>

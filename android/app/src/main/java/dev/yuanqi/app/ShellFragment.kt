@@ -1,8 +1,10 @@
 // 元启深空 (yuanqi-shenkong) — Android client: Shell tab.
 //
-// Original code written for this project. Runs a command on the selected
-// client and streams its output back (stdout and stderr are shown in
-// order; the exit code is shown when the command finishes).
+// Original code written for this project. Runs a command on the
+// selected client (which must have opted in to shell serving) and
+// streams its output back; the exit code is shown when it finishes.
+// Errors — no target, empty command, refusal, timeout — are shown in
+// a visible banner, not buried in the output.
 
 package dev.yuanqi.app
 
@@ -10,6 +12,7 @@ import android.os.Bundle
 import android.view.LayoutInflater
 import android.view.View
 import android.view.ViewGroup
+import android.view.inputmethod.EditorInfo
 import android.widget.ArrayAdapter
 import androidx.fragment.app.Fragment
 import dev.yuanqi.app.databinding.FragmentShellBinding
@@ -33,12 +36,22 @@ class ShellFragment : Fragment() {
     }
 
     override fun onViewCreated(view: View, savedInstanceState: Bundle?) {
-        binding.spinnerShell.adapter = ArrayAdapter(
+        val adapter = ArrayAdapter(
             requireContext(),
-            android.R.layout.simple_spinner_dropdown_item,
+            R.layout.item_spinner,
             listOf("auto", "sh", "cmd", "powershell")
         )
+        adapter.setDropDownViewResource(R.layout.item_spinner_dropdown)
+        binding.spinnerShell.adapter = adapter
         binding.buttonRun.setOnClickListener { runCommand() }
+        binding.editCommand.setOnEditorActionListener { _, actionId, _ ->
+            if (actionId == EditorInfo.IME_ACTION_SEND) {
+                runCommand()
+                true
+            } else {
+                false
+            }
+        }
         updateTargetLabel()
     }
 
@@ -55,26 +68,32 @@ class ShellFragment : Fragment() {
     private fun updateTargetLabel() {
         val selected = activity().state.selectedClient
         binding.textTarget.text = if (selected == null) {
-            "target: none — pick a client on the Clients tab"
+            "目标设备：未选中（先去“设备”页点一台）"
         } else {
-            "target: ${selected.name} (id ${selected.id})"
+            "目标设备：${selected.name} (id ${selected.id})"
         }
+    }
+
+    private fun showError(message: String?) {
+        binding.textError.visibility = if (message.isNullOrEmpty()) View.GONE else View.VISIBLE
+        if (!message.isNullOrEmpty()) binding.textError.text = message
     }
 
     private fun runCommand() {
         val client = activity().state.selectedClient
         if (client == null) {
-            binding.textExit.text = "pick a client on the Clients tab first"
+            showError("还没选中设备：先去“设备”页点一台在线设备。")
             return
         }
         val command = binding.editCommand.text.toString()
         if (command.isBlank()) {
-            binding.textExit.text = "type a command first"
+            showError("先输入要运行的命令。")
             return
         }
+        showError(null)
         val shell = binding.spinnerShell.selectedItem.toString()
         binding.textOutput.text = ""
-        binding.textExit.text = "running…"
+        binding.textExit.text = "运行中…"
         binding.buttonRun.isEnabled = false
         Thread({
             try {
@@ -83,6 +102,7 @@ class ShellFragment : Fragment() {
                     object : OperatorClient.ShellListener {
                         override fun onOutput(stream: Int, text: String) {
                             activity().runOnUiThread {
+                                if (_binding == null) return@runOnUiThread
                                 val old = binding.textOutput.text.toString()
                                 val tagged = if (stream == SHELL_STREAM_STDERR) "[stderr] $text" else text
                                 binding.textOutput.text = (old + tagged).takeLast(20000)
@@ -94,23 +114,28 @@ class ShellFragment : Fragment() {
 
                         override fun onExit(code: Int, message: String) {
                             activity().runOnUiThread {
-                                binding.textExit.text = "exit code $code" +
-                                    if (message.isNotEmpty()) " ($message)" else ""
+                                if (_binding == null) return@runOnUiThread
+                                binding.textExit.text = "退出码 $code" +
+                                    if (message.isNotEmpty()) "（$message）" else ""
+                                if (code == -1 && message.isNotEmpty()) showError(message)
                                 binding.buttonRun.isEnabled = true
                             }
                         }
                     }
                 )
                 activity().runOnUiThread {
-                    if (binding.textExit.text.toString() == "running…") {
-                        binding.textExit.text = "exit code $code"
+                    if (_binding == null) return@runOnUiThread
+                    if (binding.textExit.text.toString() == "运行中…") {
+                        binding.textExit.text = "退出码 $code"
                     }
                     binding.buttonRun.isEnabled = true
                 }
             } catch (e: Exception) {
                 activity().dropOperator()
                 activity().runOnUiThread {
-                    binding.textExit.text = "failed: ${e.message}"
+                    if (_binding == null) return@runOnUiThread
+                    binding.textExit.text = ""
+                    showError("运行失败：${e.message}")
                     binding.buttonRun.isEnabled = true
                 }
             }

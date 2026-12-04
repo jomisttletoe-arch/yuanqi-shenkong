@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- 元启深空 design language, sampled from the logo: deep indigo-navy
+     ground (#18123E), golden crescent, cyan circuit light. The desktop
+     GUI uses the same deep-blue / gold / cyan family. -->
+<resources>
+    <color name="ys_bg">#12102E</color>
+    <color name="ys_bg_deep">#0D0B24</color>
+    <color name="ys_surface">#1E1A4A</color>
+    <color name="ys_surface_hi">#28235C</color>
+    <color name="ys_stroke">#3A3573</color>
+    <color name="ys_text">#F2F0FF</color>
+    <color name="ys_text_muted">#A7A3C7</color>
+    <color name="ys_gold">#E8B84B</color>
+    <color name="ys_gold_dark">#8A6A1F</color>
+    <color name="ys_cyan">#2DD4E8</color>
+    <color name="ys_cyan_dim">#1B7F8F</color>
+    <color name="ys_ok">#4ADE80</color>
+    <color name="ys_warn">#FACC15</color>
+    <color name="ys_error">#FF7A7A</color>
+    <color name="ys_error_bg">#4A1E2E</color>
+    <color name="ys_on_gold">#241A02</color>
+    <color name="ic_launcher_background">#18123E</color>
+</resources>
