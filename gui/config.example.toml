@@ -29,3 +29,15 @@ desktop_fps = 5
 desktop_quality = 70
 desktop_format = "jpeg"
 shell = "auto"
+# TLS settings (all optional; empty = defaults). Connections are
+# always TLS-encrypted; old plaintext servers cannot connect.
+# Expected server fingerprint pin, as printed by the server at
+# startup. Empty = confirm on first connection and save the pin.
+tls_fingerprint = ""
+# Custom CA bundle PEM for strict verification. Empty = public roots.
+tls_ca_cert = ""
+# Name to verify the certificate against. Empty = host from `server`.
+tls_server_name = ""
+# Known-hosts file with saved fingerprints. Empty = default
+# (known_hosts.toml in the OS config directory).
+tls_known_hosts = ""

@@ -19,7 +19,10 @@
 //! stream ends, so reconnecting after a server restart works
 //! without restarting the GUI (H9). A finished client task is
 //! reaped and reported instead of silently swallowing restarts
-//! (M11).
+//! (M11). Both roles connect over TLS with the settings snapshot
+//! from the UI and a role-labelled first-use prompt callback
+//! (`tls_ui.rs`); disconnect/stop rejects that role's open
+//! prompt before aborting its task.
 
 use std::path::PathBuf;
 use std::time::Duration;
@@ -29,6 +32,10 @@ use yuanqi_shenkong::config::{validate_token, Forward};
 use yuanqi_shenkong::desktop::{DesktopConfig, DesktopFormat};
 use yuanqi_shenkong::session::{connect_with_stats, OperatorSession, SessionEvent};
 use yuanqi_shenkong::stats::{TrafficCounters, TrafficSnapshot};
+use yuanqi_shenkong::tls::ClientTlsOptions;
+
+use crate::config::TlsSettings;
+use crate::tls_ui::{Role, TrustPromptInfo, TrustPromptRegistry};
 use std::sync::Arc;
 
 /// Commands from the UI to the backend thread.
@@ -36,6 +43,13 @@ pub enum BackendCmd {
     ConnectOperator {
         server: String,
         token: String,
+        /// TLS settings snapshot taken when Connect was clicked.
+        tls: TlsSettings,
+    },
+    /// The user answered the first-use trust modal.
+    TrustDecision {
+        id: u64,
+        trust: bool,
     },
     /// Disconnect, or cancel an in-flight connect attempt.
     DisconnectOperator,
@@ -95,6 +109,8 @@ pub enum BackendCmd {
         desktop: Option<DesktopConfig>,
         enable_shell: bool,
         enable_files: bool,
+        /// TLS settings snapshot taken when Start was clicked.
+        tls: TlsSettings,
     },
     StopClient,
     Shutdown,
@@ -111,6 +127,11 @@ impl std::fmt::Debug for BackendCmd {
                 .field("token", &"<redacted>")
                 .finish(),
             BackendCmd::DisconnectOperator => write!(f, "DisconnectOperator"),
+            BackendCmd::TrustDecision { id, trust } => f
+                .debug_struct("TrustDecision")
+                .field("id", id)
+                .field("trust", trust)
+                .finish(),
             BackendCmd::RefreshClients => write!(f, "RefreshClients"),
             BackendCmd::RunShell {
                 client_id,
@@ -217,6 +238,15 @@ pub enum BackendEvent {
         operator: TrafficSnapshot,
         client: TrafficSnapshot,
     },
+    /// Present (or refresh) the first-use trust modal. Never
+    /// droppable: an unseen prompt would park the connect until
+    /// it times out as a rejection.
+    TrustPrompt(TrustPromptInfo),
+    /// The presented prompt was decided, timed out or cancelled;
+    /// close its modal.
+    TrustPromptClosed {
+        id: u64,
+    },
 }
 
 /// Manual Debug: variant-level only, no payloads (shell output,
@@ -244,13 +274,19 @@ impl std::fmt::Debug for BackendEvent {
                 write!(f, "DesktopFrameError(session {})", session_id)
             }
             BackendEvent::Traffic { .. } => write!(f, "Traffic"),
+            BackendEvent::TrustPrompt(info) => {
+                write!(f, "TrustPrompt(id {}, roles {:?})", info.id, info.roles)
+            }
+            BackendEvent::TrustPromptClosed { id } => {
+                write!(f, "TrustPromptClosed(id {})", id)
+            }
         }
     }
 }
 
 fn session_event_name(ev: &SessionEvent) -> &'static str {
     match ev {
-        SessionEvent::Connected => "Connected",
+        SessionEvent::Connected { .. } => "Connected",
         SessionEvent::Disconnected(_) => "Disconnected",
         SessionEvent::Clients(_) => "Clients",
         SessionEvent::ShellStarted { .. } => "ShellStarted",
@@ -345,6 +381,9 @@ struct Backend {
     /// so the UI graph and totals never reset mid-session.
     operator_stats: Arc<TrafficCounters>,
     client_stats: Arc<TrafficCounters>,
+    /// First-use trust prompts for both roles (dedup/queue/
+    /// timeout/cancel; see tls_ui.rs).
+    trust_prompts: Arc<TrustPromptRegistry>,
 }
 
 impl Backend {
@@ -414,6 +453,7 @@ async fn backend_main(
     mut cmd_rx: mpsc::Receiver<BackendCmd>,
     event_tx: mpsc::Sender<BackendEvent>,
 ) {
+    let trust_prompts = TrustPromptRegistry::new(event_tx.clone());
     let mut be = Backend {
         event_tx,
         session: None,
@@ -428,6 +468,7 @@ async fn backend_main(
         pending_decoded: None,
         operator_stats: TrafficCounters::new(),
         client_stats: TrafficCounters::new(),
+        trust_prompts,
     };
     let mut tick = tokio::time::interval(Duration::from_millis(100));
     let mut traffic_tick = tokio::time::interval(Duration::from_secs(1));
@@ -574,7 +615,10 @@ async fn backend_main(
         }
     }
 
-    // Shutdown: cancel everything we own.
+    // Shutdown: cancel everything we own. Open trust prompts
+    // reject first so no connect task parks on a modal that will
+    // never be answered.
+    be.trust_prompts.cancel_all().await;
     if let Some(task) = be.connect_task.take() {
         task.abort();
     }
@@ -646,7 +690,7 @@ async fn handle_session_event(be: &mut Backend, ev: SessionEvent) {
 /// Returns false when the backend should exit.
 async fn handle_cmd(be: &mut Backend, cmd: BackendCmd) -> bool {
     match cmd {
-        BackendCmd::ConnectOperator { server, token } => {
+        BackendCmd::ConnectOperator { server, token, tls } => {
             if be.session.is_some() {
                 be.emit(BackendEvent::OperatorConnectFailed(
                     "already connected as operator; disconnect first".to_string(),
@@ -670,13 +714,18 @@ async fn handle_cmd(be: &mut Backend, cmd: BackendCmd) -> bool {
             // block Disconnect/StopClient/DesktopInput (M10), and
             // cancelling is just aborting this task.
             let stats = be.operator_stats.clone();
+            let tls_options = build_tls_options(&tls, Role::Operator, &be.trust_prompts);
             be.connect_task = Some(tokio::spawn(async move {
-                connect_with_stats(&server, token.trim(), stats)
+                connect_with_stats(&server, token.trim(), tls_options, stats)
                     .await
                     .map_err(|e| format!("cannot connect to {}: {}", server, e))
             }));
         }
         BackendCmd::DisconnectOperator => {
+            // Reject any operator trust prompt first: the modal
+            // closes (or drops the operator role from a shared
+            // prompt) and the parked connect refuses before auth.
+            be.trust_prompts.cancel_role(Role::Operator).await;
             if let Some(task) = be.connect_task.take() {
                 task.abort();
                 be.emit(BackendEvent::OperatorConnectFailed(
@@ -696,6 +745,9 @@ async fn handle_cmd(be: &mut Backend, cmd: BackendCmd) -> bool {
                 )))
                 .await;
             }
+        }
+        BackendCmd::TrustDecision { id, trust } => {
+            be.trust_prompts.decide(id, trust).await;
         }
         BackendCmd::RefreshClients => {
             session_call(be, "refresh clients", |s| s.list_clients()).await;
@@ -785,6 +837,7 @@ async fn handle_cmd(be: &mut Backend, cmd: BackendCmd) -> bool {
             desktop,
             enable_shell,
             enable_files,
+            tls,
         } => {
             // Reap a finished task before the already-running
             // check, so a client that died on setup can be
@@ -835,6 +888,7 @@ async fn handle_cmd(be: &mut Backend, cmd: BackendCmd) -> bool {
                 enable_shell,
                 enable_files,
                 stats: Some(be.client_stats.clone()),
+                tls: build_tls_options(&tls, Role::Client, &be.trust_prompts),
             };
             be.client_task = Some(tokio::spawn(async move {
                 run_client_with_status(opts, Some(status_tx))
@@ -843,6 +897,9 @@ async fn handle_cmd(be: &mut Backend, cmd: BackendCmd) -> bool {
             }));
         }
         BackendCmd::StopClient => {
+            // Reject any client trust prompt first, same as the
+            // operator disconnect path.
+            be.trust_prompts.cancel_role(Role::Client).await;
             // The client core exposes no graceful-stop handle, so
             // stopping is abort + await confirmation: the UI only
             // flips to "stopped" once the task has really ended
@@ -858,6 +915,24 @@ async fn handle_cmd(be: &mut Backend, cmd: BackendCmd) -> bool {
         BackendCmd::Shutdown => return false,
     }
     true
+}
+
+/// Turn the settings snapshot into core TLS options with this
+/// role's first-use prompt callback. Both roles share the same
+/// settings and the same prompt registry, so connecting both at
+/// once asks once.
+fn build_tls_options(
+    settings: &TlsSettings,
+    role: Role,
+    registry: &Arc<TrustPromptRegistry>,
+) -> ClientTlsOptions {
+    ClientTlsOptions {
+        fingerprint: settings.fingerprint,
+        known_hosts: settings.known_hosts.clone(),
+        ca_cert: settings.ca_cert.clone(),
+        server_name: settings.server_name.clone(),
+        prompt: Some(registry.prompt_callback(role)),
+    }
 }
 
 /// Run one operator-session call, reporting "not connected" and
@@ -927,6 +1002,12 @@ mod tests {
         let cmd = BackendCmd::ConnectOperator {
             server: "example.invalid:7000".to_string(),
             token: "super-secret-token-value".to_string(),
+            tls: TlsSettings {
+                fingerprint: None,
+                ca_cert: None,
+                server_name: None,
+                known_hosts: None,
+            },
         };
         assert!(!format!("{:?}", cmd).contains("super-secret"));
         let cmd = BackendCmd::RunShell {

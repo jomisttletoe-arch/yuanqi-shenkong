@@ -2,10 +2,13 @@
 //! on Windows targets, embed it as the executable icon.
 //!
 //! The repository stores the logo as text (`assets/logo.png.b64`,
-//! the 616x616 master PNG base64-encoded) so the source tree stays
-//! UTF-8. This script decodes it into `OUT_DIR/logo.png`, which the
-//! GUI embeds with `include_bytes!` for the window icon and the
-//! in-app branding. On Windows targets it also builds a multi-size
+//! the master PNG base64-encoded, and `assets/logo-anim.gif.b64`,
+//! the animated transparent logo) so the source tree stays
+//! UTF-8. This script decodes them into `OUT_DIR/logo.png` and
+//! `OUT_DIR/logo-anim.gif`, which the GUI embeds with
+//! `include_bytes!`: the PNG for the window/taskbar icon (static)
+//! and as the in-app fallback, the GIF for the looping top-bar
+//! logo animation. On Windows targets it also builds a multi-size
 //! `.ico` (PNG entries) in `OUT_DIR` and compiles a tiny resource
 //! script referencing it with `windres`, so Explorer/taskbar show
 //! the 元启深空 logo instead of a generic icon. If `windres` is
@@ -32,6 +35,16 @@ fn main() {
     let logo_png = out_dir.join("logo.png");
     std::fs::write(&logo_png, &png)
         .unwrap_or_else(|e| panic!("cannot write {}: {}", logo_png.display(), e));
+
+    let anim_source = manifest_dir.join("../assets/logo-anim.gif.b64");
+    println!("cargo:rerun-if-changed={}", anim_source.display());
+    let encoded = std::fs::read_to_string(&anim_source)
+        .unwrap_or_else(|e| panic!("cannot read {}: {}", anim_source.display(), e));
+    let gif = decode_base64(&encoded)
+        .unwrap_or_else(|e| panic!("cannot decode {}: {}", anim_source.display(), e));
+    let logo_gif = out_dir.join("logo-anim.gif");
+    std::fs::write(&logo_gif, &gif)
+        .unwrap_or_else(|e| panic!("cannot write {}: {}", logo_gif.display(), e));
 
     if std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default() != "windows" {
         return;

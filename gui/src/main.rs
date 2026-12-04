@@ -13,6 +13,7 @@ mod app;
 mod backend;
 mod config;
 mod theme;
+mod tls_ui;
 mod traffic;
 
 fn main() -> eframe::Result<()> {
