@@ -44,9 +44,9 @@ Credentials are split, and this is the first thing to get straight:
 
 ### 安装包 · Packages
 
-发布包有三个，内容如下（三个包都包含 README、USAGE 和 LICENSE）。`assets/logo.svg` 是矢量主图的占位版（最终版待作者提供后替换），透明底图标由 `assets/logo.png.b64`（base64 文本）在构建/打包时自动生成（窗口、Linux 应用菜单、Windows `.ico`、安卓启动图标），源码树里没有二进制图片。
+发布包有三个，内容如下（三个包都包含 README、USAGE 和 LICENSE）。`assets/logo.svg` 是作者提供的矢量主图，透明底图标由 `assets/logo.png.b64`（base64 文本）在构建/打包时自动生成（窗口、Linux 应用菜单、Windows `.ico`、安卓启动图标），源码树里没有二进制图片。
 
-There are three release packages (all three include README, USAGE, and LICENSE). `assets/logo.svg` is a placeholder vector master (to be replaced when the author supplies the final artwork); transparent icons are generated automatically at build/packaging time from `assets/logo.png.b64` (base64 text) — window, Linux launcher, Windows `.ico`, Android launcher — so the source tree contains no binary images.
+There are three release packages (all three include README, USAGE, and LICENSE). `assets/logo.svg` is the author-supplied vector master artwork; transparent icons are generated automatically at build/packaging time from `assets/logo.png.b64` (base64 text) — window, Linux launcher, Windows `.ico`, Android launcher — so the source tree contains no binary images.
 
 | 包 Package | 内容 Contents | 安装与运行 Install & run |
 | ---------- | ------------- | ------------------------ |
