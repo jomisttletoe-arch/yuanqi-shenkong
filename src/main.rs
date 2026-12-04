@@ -1,0 +1,311 @@
+//! 元启深空 (yuanqi-shenkong) — a self-contained intranet penetration tool.
+//!
+//! One binary, several modes:
+//!   yuanqi-shenkong server --listen 0.0.0.0:7000 --token SECRET
+//!   yuanqi-shenkong client --server host:7000 --token SECRET --forward 8080:127.0.0.1:80
+//!   yuanqi-shenkong shell --server host:7000 --token SECRET -- echo hello
+//!   yuanqi-shenkong clients --server host:7000 --token SECRET
+//!   yuanqi-shenkong ls --server host:7000 --token SECRET /some/dir
+//!   yuanqi-shenkong download --server host:7000 --token SECRET remote.txt
+//!   yuanqi-shenkong upload --server host:7000 --token SECRET local.txt
+//!
+//! The client opens one persistent control connection to the server.
+//! The server multiplexes many proxied connections over it, so a machine
+//! inside a LAN can expose local services on the server's public ports.
+//! The same control connection also carries remote control: an operator
+//! (shell / ls / download / upload) authenticates with the same token,
+//! picks a connected client, and the server routes the request to it.
+//! No Cloudflare, no third-party service, no other tunnel program.
+
+mod client;
+mod config;
+mod operator;
+mod protocol;
+mod server;
+
+use anyhow::{Context, Result};
+use clap::{Parser, Subcommand};
+use config::{FileConfig, Forward};
+use std::net::{IpAddr, SocketAddr};
+use std::path::PathBuf;
+
+/// 元启深空 — self-contained intranet penetration (tunnel).
+#[derive(Parser)]
+#[command(name = "yuanqi-shenkong", version, about)]
+struct Cli {
+    /// Path to a TOML config file. CLI flags always win over the file.
+    #[arg(long, global = true)]
+    config: Option<PathBuf>,
+
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Run as the public server: accept clients and expose their forwards.
+    Server {
+        /// Address to listen on for client control connections.
+        #[arg(long)]
+        listen: Option<String>,
+        /// Shared secret token; clients must present the same token.
+        #[arg(long)]
+        token: Option<String>,
+        /// Address the forwarded public ports bind on (default 0.0.0.0).
+        #[arg(long)]
+        bind: Option<String>,
+    },
+    /// Run as the client inside the LAN: connect out and forward ports.
+    Client {
+        /// Server address, host:port (e.g. example.com:7000).
+        #[arg(long)]
+        server: Option<String>,
+        /// Shared secret token; must match the server's token.
+        #[arg(long)]
+        token: Option<String>,
+        /// Forward spec, repeatable: remote-port:local-host:local-port
+        /// (or remote-port:local-port, local host defaults to 127.0.0.1).
+        #[arg(long)]
+        forward: Vec<String>,
+        /// Display name this client announces to operators (default "client").
+        #[arg(long)]
+        name: Option<String>,
+        /// File root for remote file access (default ".").
+        #[arg(long)]
+        file_root: Option<String>,
+    },
+    /// Run a command on a connected client and stream its output back.
+    Shell {
+        /// Server address, host:port.
+        #[arg(long)]
+        server: Option<String>,
+        /// Shared secret token.
+        #[arg(long)]
+        token: Option<String>,
+        /// Which client to run on: name, id, or peer address (default: first).
+        #[arg(long)]
+        client: Option<String>,
+        /// Shell to use on the client: auto, sh, cmd, powershell (default auto).
+        #[arg(long, default_value = "auto")]
+        shell: String,
+        /// Timeout in seconds for the whole run (default 60).
+        #[arg(long, default_value_t = 60)]
+        timeout: u32,
+        /// The command to run (everything after `--`).
+        #[arg(last = true)]
+        command: Vec<String>,
+    },
+    /// List clients currently connected to the server.
+    Clients {
+        /// Server address, host:port.
+        #[arg(long)]
+        server: Option<String>,
+        /// Shared secret token.
+        #[arg(long)]
+        token: Option<String>,
+    },
+    /// List a directory on a connected client.
+    Ls {
+        /// Server address, host:port.
+        #[arg(long)]
+        server: Option<String>,
+        /// Shared secret token.
+        #[arg(long)]
+        token: Option<String>,
+        /// Which client: name, id, or peer address (default: first).
+        #[arg(long)]
+        client: Option<String>,
+        /// Remote path, relative to the client's file root (default ".").
+        path: Option<String>,
+    },
+    /// Download a file from a connected client.
+    Download {
+        /// Server address, host:port.
+        #[arg(long)]
+        server: Option<String>,
+        /// Shared secret token.
+        #[arg(long)]
+        token: Option<String>,
+        /// Which client: name, id, or peer address (default: first).
+        #[arg(long)]
+        client: Option<String>,
+        /// Remote path on the client.
+        remote: String,
+        /// Local path to write (default: the remote file name).
+        local: Option<String>,
+    },
+    /// Upload a file to a connected client.
+    Upload {
+        /// Server address, host:port.
+        #[arg(long)]
+        server: Option<String>,
+        /// Shared secret token.
+        #[arg(long)]
+        token: Option<String>,
+        /// Which client: name, id, or peer address (default: first).
+        #[arg(long)]
+        client: Option<String>,
+        /// Local file to send.
+        local: String,
+        /// Remote path on the client (default: the local file name).
+        remote: Option<String>,
+    },
+}
+
+fn init_logging() {
+    use tracing_subscriber::{fmt, EnvFilter};
+    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
+    fmt().with_env_filter(filter).init();
+}
+
+fn missing(what: &str) -> anyhow::Error {
+    anyhow::anyhow!(
+        "missing required option --{} (pass it on the command line or set it in the config file)",
+        what
+    )
+}
+
+/// Server + token for an operator subcommand (CLI flags win over the
+/// [operator] config section).
+fn operator_auth(
+    file_cfg: &Option<FileConfig>,
+    server: Option<String>,
+    token: Option<String>,
+) -> Result<(String, String)> {
+    let op = file_cfg.as_ref().and_then(|c| c.operator.as_ref());
+    let server = server
+        .or_else(|| op.and_then(|o| o.server.clone()))
+        .ok_or_else(|| missing("server"))?;
+    let token = token
+        .or_else(|| op.and_then(|o| o.token.clone()))
+        .ok_or_else(|| missing("token"))?;
+    Ok((server, token))
+}
+
+/// Map a remote shell exit code to this process's exit code: pass 0-255
+/// through, anything else (e.g. -1 = killed/timed out) becomes 1.
+fn shell_exit_code(code: i32) -> i32 {
+    if (0..=255).contains(&code) {
+        code
+    } else {
+        1
+    }
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    init_logging();
+    let cli = Cli::parse();
+
+    // Load the config file if one was given.
+    let file_cfg = match &cli.config {
+        Some(path) => Some(FileConfig::load(path)?),
+        None => None,
+    };
+
+    match cli.command {
+        Command::Server {
+            listen,
+            token,
+            bind,
+        } => {
+            let srv = file_cfg.as_ref().and_then(|c| c.server.as_ref());
+            let listen = listen
+                .or_else(|| srv.and_then(|s| s.listen.clone()))
+                .ok_or_else(|| missing("listen"))?;
+            let token = token
+                .or_else(|| srv.and_then(|s| s.token.clone()))
+                .ok_or_else(|| missing("token"))?;
+            let bind = bind
+                .or_else(|| srv.and_then(|s| s.bind.clone()))
+                .unwrap_or_else(|| "0.0.0.0".to_string());
+            let listen_addr: SocketAddr = config::parse_socket_addr(&listen)?;
+            let bind_host: IpAddr = bind
+                .parse()
+                .with_context(|| format!("bad bind address {:?}", bind))?;
+            tracing::info!("元启深空 server starting");
+            server::run_server(listen_addr, token, bind_host).await
+        }
+        Command::Client {
+            server,
+            token,
+            forward,
+            name,
+            file_root,
+        } => {
+            let cli_cfg = file_cfg.as_ref().and_then(|c| c.client.as_ref());
+            let server = server
+                .or_else(|| cli_cfg.and_then(|c| c.server.clone()))
+                .ok_or_else(|| missing("server"))?;
+            let token = token
+                .or_else(|| cli_cfg.and_then(|c| c.token.clone()))
+                .ok_or_else(|| missing("token"))?;
+            let mut specs = forward;
+            if specs.is_empty() {
+                if let Some(f) = cli_cfg.and_then(|c| c.forward.clone()) {
+                    specs = f;
+                }
+            }
+            let mut forwards = Vec::new();
+            for spec in &specs {
+                forwards.push(Forward::parse(spec)?);
+            }
+            let name = name
+                .or_else(|| cli_cfg.and_then(|c| c.name.clone()))
+                .unwrap_or_else(|| "client".to_string());
+            let file_root = file_root
+                .or_else(|| cli_cfg.and_then(|c| c.file_root.clone()))
+                .unwrap_or_else(|| ".".to_string());
+            tracing::info!("元启深空 client starting");
+            client::run_client(server, token, forwards, name, PathBuf::from(file_root)).await
+        }
+        Command::Shell {
+            server,
+            token,
+            client,
+            shell,
+            timeout,
+            command,
+        } => {
+            let (server, token) = operator_auth(&file_cfg, server, token)?;
+            let code =
+                operator::run_shell_cmd(&server, &token, &client, &shell, timeout, &command)
+                    .await?;
+            std::process::exit(shell_exit_code(code));
+        }
+        Command::Clients { server, token } => {
+            let (server, token) = operator_auth(&file_cfg, server, token)?;
+            operator::run_list_clients(&server, &token).await
+        }
+        Command::Ls {
+            server,
+            token,
+            client,
+            path,
+        } => {
+            let (server, token) = operator_auth(&file_cfg, server, token)?;
+            let path = path.as_deref().unwrap_or(".");
+            operator::run_ls(&server, &token, &client, path).await
+        }
+        Command::Download {
+            server,
+            token,
+            client,
+            remote,
+            local,
+        } => {
+            let (server, token) = operator_auth(&file_cfg, server, token)?;
+            operator::run_download(&server, &token, &client, &remote, local.as_deref()).await
+        }
+        Command::Upload {
+            server,
+            token,
+            client,
+            local,
+            remote,
+        } => {
+            let (server, token) = operator_auth(&file_cfg, server, token)?;
+            operator::run_upload(&server, &token, &client, &local, remote.as_deref()).await
+        }
+    }
+}
