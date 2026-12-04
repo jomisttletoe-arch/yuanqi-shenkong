@@ -1,0 +1,518 @@
+// 元启深空 (yuanqi-shenkong) — Android client: wire protocol.
+//
+// Original code written for this project. It implements the frame protocol
+// documented in the Rust core's src/protocol.rs (length-prefixed frames:
+// u32 big-endian length, u8 frame type, payload). Field order and integer
+// sizes below mirror the Rust encoder/decoder exactly, so frames produced
+// here are byte-identical to frames produced by the Rust core.
+//
+// This file has no Android dependency: it compiles on a plain JVM, which
+// is how it is tested (see android/README.md).
+
+package dev.yuanqi.core
+
+import java.io.DataInputStream
+import java.io.EOFException
+import java.io.IOException
+import java.io.InputStream
+import java.io.OutputStream
+import java.nio.charset.StandardCharsets
+
+/** Maximum allowed frame payload (type byte + payload), in bytes. */
+const val MAX_FRAME_SIZE = 16 * 1024 * 1024
+
+/** How many bytes of stream data go into a single StreamData frame. */
+const val DATA_CHUNK_SIZE = 32 * 1024
+
+// Frame types: 0x01-0x0F tunnel + auth, 0x10-0x1F remote shell,
+// 0x20-0x2F file access, 0x30-0x3F remote desktop.
+const val FRAME_AUTH_REQUEST = 0x01
+const val FRAME_AUTH_RESPONSE = 0x02
+const val FRAME_REGISTER_FORWARD = 0x03
+const val FRAME_FORWARD_ACK = 0x04
+const val FRAME_OPEN_STREAM = 0x05
+const val FRAME_STREAM_DATA = 0x06
+const val FRAME_STREAM_CLOSE = 0x07
+const val FRAME_PING = 0x08
+const val FRAME_PONG = 0x09
+const val FRAME_CLIENT_HELLO = 0x0A
+const val FRAME_OPERATOR_HELLO = 0x0B
+const val FRAME_LIST_CLIENTS = 0x0C
+const val FRAME_CLIENTS_LIST = 0x0D
+const val FRAME_SHELL_RUN = 0x10
+const val FRAME_SHELL_OUTPUT = 0x11
+const val FRAME_SHELL_EXIT = 0x12
+const val FRAME_FILE_LIST = 0x20
+const val FRAME_FILE_LIST_RESULT = 0x21
+const val FRAME_FILE_GET = 0x22
+const val FRAME_FILE_GET_META = 0x23
+const val FRAME_FILE_DATA = 0x24
+const val FRAME_FILE_DATA_END = 0x25
+const val FRAME_FILE_PUT = 0x26
+const val FRAME_FILE_PUT_ACK = 0x27
+const val FRAME_FILE_RESULT = 0x28
+const val FRAME_DESKTOP_START = 0x30
+const val FRAME_DESKTOP_START_ACK = 0x31
+const val FRAME_DESKTOP_FRAME = 0x32
+const val FRAME_DESKTOP_INPUT = 0x33
+const val FRAME_DESKTOP_STOP = 0x34
+
+/** Desktop frame image format byte: 0 = PNG, 1 = JPEG. */
+const val DESKTOP_FORMAT_PNG = 0
+const val DESKTOP_FORMAT_JPEG = 1
+
+/** Desktop input event kinds. */
+const val DESKTOP_INPUT_MOUSE_MOVE = 0
+const val DESKTOP_INPUT_MOUSE_BUTTON = 1
+const val DESKTOP_INPUT_KEY = 2
+
+/** One connected tunnel client, as shown to an operator. */
+data class ClientInfo(val id: Int, val name: String, val peer: String)
+
+/** One directory entry returned by a file listing. */
+data class FileEntry(
+    val name: String,
+    val isDir: Boolean,
+    val size: Long,
+    /** Last-modified time, seconds since the Unix epoch (0 if unknown). */
+    val modified: Long
+)
+
+/** A single protocol frame. Mirrors the Rust `Frame` enum field for field. */
+sealed class Frame {
+    data class AuthRequest(val token: String) : Frame()
+    data class AuthResponse(val ok: Boolean, val message: String) : Frame()
+    data class RegisterForward(val remotePort: Int, val localHost: String, val localPort: Int) : Frame()
+    data class ForwardAck(val remotePort: Int, val ok: Boolean, val message: String) : Frame()
+    data class OpenStream(val streamId: Int, val remotePort: Int) : Frame()
+    data class StreamData(val streamId: Int, val data: ByteArray) : Frame()
+    data class StreamClose(val streamId: Int) : Frame()
+    object Ping : Frame()
+    object Pong : Frame()
+    data class ClientHello(val name: String) : Frame()
+    object OperatorHello : Frame()
+    object ListClients : Frame()
+    data class ClientsList(val clients: List<ClientInfo>) : Frame()
+    data class ShellRun(val sessionId: Int, val clientId: Int, val shell: String, val command: String, val timeoutSecs: Int) : Frame()
+    data class ShellOutput(val sessionId: Int, val stream: Int, val data: ByteArray) : Frame()
+    data class ShellExit(val sessionId: Int, val code: Int, val message: String) : Frame()
+    data class FileList(val requestId: Int, val clientId: Int, val path: String) : Frame()
+    data class FileListResult(val requestId: Int, val ok: Boolean, val message: String, val entries: List<FileEntry>) : Frame()
+    data class FileGet(val requestId: Int, val clientId: Int, val path: String) : Frame()
+    data class FileGetMeta(val requestId: Int, val ok: Boolean, val message: String, val size: Long, val sha256: ByteArray) : Frame()
+    data class FileData(val requestId: Int, val data: ByteArray) : Frame()
+    data class FileDataEnd(val requestId: Int) : Frame()
+    data class FilePut(val requestId: Int, val clientId: Int, val path: String, val size: Long, val sha256: ByteArray) : Frame()
+    data class FilePutAck(val requestId: Int, val ok: Boolean, val message: String) : Frame()
+    data class FileResult(val requestId: Int, val ok: Boolean, val message: String) : Frame()
+    data class DesktopStart(val sessionId: Int, val clientId: Int, val fps: Int, val quality: Int, val format: Int) : Frame()
+    data class DesktopStartAck(val sessionId: Int, val ok: Boolean, val message: String, val width: Int, val height: Int) : Frame()
+    data class DesktopFrame(val sessionId: Int, val seq: Int, val width: Int, val height: Int, val format: Int, val data: ByteArray) : Frame()
+    data class DesktopInput(val sessionId: Int, val kind: Int, val x: Int, val y: Int, val key: Int, val pressed: Int) : Frame()
+    data class DesktopStop(val sessionId: Int) : Frame()
+    /** A frame type this build does not know yet; kept, not an error. */
+    data class Unknown(val type: Int, val payload: ByteArray) : Frame()
+}
+
+/** Length-prefixed frame codec. All integers big-endian, as in the Rust core. */
+object FrameCodec {
+
+    /** Serialize one frame (without the 4-byte length prefix). */
+    fun encode(frame: Frame): ByteArray {
+        val out = FrameWriter()
+        when (frame) {
+            is Frame.AuthRequest -> {
+                out.u8(FRAME_AUTH_REQUEST)
+                out.raw(frame.token.toByteArray(StandardCharsets.UTF_8))
+            }
+            is Frame.AuthResponse -> {
+                out.u8(FRAME_AUTH_RESPONSE)
+                out.u8(if (frame.ok) 1 else 0)
+                out.raw(frame.message.toByteArray(StandardCharsets.UTF_8))
+            }
+            is Frame.RegisterForward -> {
+                out.u8(FRAME_REGISTER_FORWARD)
+                out.u16(frame.remotePort)
+                out.u16(frame.localPort)
+                out.raw(frame.localHost.toByteArray(StandardCharsets.UTF_8))
+            }
+            is Frame.ForwardAck -> {
+                out.u8(FRAME_FORWARD_ACK)
+                out.u16(frame.remotePort)
+                out.u8(if (frame.ok) 1 else 0)
+                out.raw(frame.message.toByteArray(StandardCharsets.UTF_8))
+            }
+            is Frame.OpenStream -> {
+                out.u8(FRAME_OPEN_STREAM)
+                out.u32(frame.streamId)
+                out.u16(frame.remotePort)
+            }
+            is Frame.StreamData -> {
+                out.u8(FRAME_STREAM_DATA)
+                out.u32(frame.streamId)
+                out.raw(frame.data)
+            }
+            is Frame.StreamClose -> {
+                out.u8(FRAME_STREAM_CLOSE)
+                out.u32(frame.streamId)
+            }
+            is Frame.Ping -> out.u8(FRAME_PING)
+            is Frame.Pong -> out.u8(FRAME_PONG)
+            is Frame.ClientHello -> {
+                out.u8(FRAME_CLIENT_HELLO)
+                out.str(frame.name)
+            }
+            is Frame.OperatorHello -> out.u8(FRAME_OPERATOR_HELLO)
+            is Frame.ListClients -> out.u8(FRAME_LIST_CLIENTS)
+            is Frame.ClientsList -> {
+                out.u8(FRAME_CLIENTS_LIST)
+                out.u32(frame.clients.size)
+                for (c in frame.clients) {
+                    out.u32(c.id)
+                    out.str(c.name)
+                    out.str(c.peer)
+                }
+            }
+            is Frame.ShellRun -> {
+                out.u8(FRAME_SHELL_RUN)
+                out.u32(frame.sessionId)
+                out.u32(frame.clientId)
+                out.str(frame.shell)
+                out.str(frame.command)
+                out.u32(frame.timeoutSecs)
+            }
+            is Frame.ShellOutput -> {
+                out.u8(FRAME_SHELL_OUTPUT)
+                out.u32(frame.sessionId)
+                out.u8(frame.stream)
+                out.raw(frame.data)
+            }
+            is Frame.ShellExit -> {
+                out.u8(FRAME_SHELL_EXIT)
+                out.u32(frame.sessionId)
+                out.i32(frame.code)
+                out.raw(frame.message.toByteArray(StandardCharsets.UTF_8))
+            }
+            is Frame.FileList -> {
+                out.u8(FRAME_FILE_LIST)
+                out.u32(frame.requestId)
+                out.u32(frame.clientId)
+                out.str(frame.path)
+            }
+            is Frame.FileListResult -> {
+                out.u8(FRAME_FILE_LIST_RESULT)
+                out.u32(frame.requestId)
+                out.u8(if (frame.ok) 1 else 0)
+                out.str(frame.message)
+                out.u32(frame.entries.size)
+                for (e in frame.entries) {
+                    out.str(e.name)
+                    out.u8(if (e.isDir) 1 else 0)
+                    out.u64(e.size)
+                    out.u64(e.modified)
+                }
+            }
+            is Frame.FileGet -> {
+                out.u8(FRAME_FILE_GET)
+                out.u32(frame.requestId)
+                out.u32(frame.clientId)
+                out.str(frame.path)
+            }
+            is Frame.FileGetMeta -> {
+                out.u8(FRAME_FILE_GET_META)
+                out.u32(frame.requestId)
+                out.u8(if (frame.ok) 1 else 0)
+                out.str(frame.message)
+                out.u64(frame.size)
+                out.raw(frame.sha256)
+            }
+            is Frame.FileData -> {
+                out.u8(FRAME_FILE_DATA)
+                out.u32(frame.requestId)
+                out.raw(frame.data)
+            }
+            is Frame.FileDataEnd -> {
+                out.u8(FRAME_FILE_DATA_END)
+                out.u32(frame.requestId)
+            }
+            is Frame.FilePut -> {
+                out.u8(FRAME_FILE_PUT)
+                out.u32(frame.requestId)
+                out.u32(frame.clientId)
+                out.str(frame.path)
+                out.u64(frame.size)
+                out.raw(frame.sha256)
+            }
+            is Frame.FilePutAck -> {
+                out.u8(FRAME_FILE_PUT_ACK)
+                out.u32(frame.requestId)
+                out.u8(if (frame.ok) 1 else 0)
+                out.raw(frame.message.toByteArray(StandardCharsets.UTF_8))
+            }
+            is Frame.FileResult -> {
+                out.u8(FRAME_FILE_RESULT)
+                out.u32(frame.requestId)
+                out.u8(if (frame.ok) 1 else 0)
+                out.raw(frame.message.toByteArray(StandardCharsets.UTF_8))
+            }
+            is Frame.DesktopStart -> {
+                out.u8(FRAME_DESKTOP_START)
+                out.u32(frame.sessionId)
+                out.u32(frame.clientId)
+                out.u8(frame.fps)
+                out.u8(frame.quality)
+                out.u8(frame.format)
+            }
+            is Frame.DesktopStartAck -> {
+                out.u8(FRAME_DESKTOP_START_ACK)
+                out.u32(frame.sessionId)
+                out.u8(if (frame.ok) 1 else 0)
+                out.str(frame.message)
+                out.u32(frame.width)
+                out.u32(frame.height)
+            }
+            is Frame.DesktopFrame -> {
+                out.u8(FRAME_DESKTOP_FRAME)
+                out.u32(frame.sessionId)
+                out.u32(frame.seq)
+                out.u16(frame.width)
+                out.u16(frame.height)
+                out.u8(frame.format)
+                out.raw(frame.data)
+            }
+            is Frame.DesktopInput -> {
+                out.u8(FRAME_DESKTOP_INPUT)
+                out.u32(frame.sessionId)
+                out.u8(frame.kind)
+                out.u16(frame.x)
+                out.u16(frame.y)
+                out.u32(frame.key)
+                out.u8(frame.pressed)
+            }
+            is Frame.DesktopStop -> {
+                out.u8(FRAME_DESKTOP_STOP)
+                out.u32(frame.sessionId)
+            }
+            is Frame.Unknown -> {
+                out.u8(frame.type)
+                out.raw(frame.payload)
+            }
+        }
+        return out.toByteArray()
+    }
+
+    /** Parse one frame from its payload (type byte + fields). */
+    @Throws(IOException::class)
+    fun decode(payload: ByteArray): Frame {
+        if (payload.isEmpty()) throw IOException("empty frame")
+        val r = FrameReader(payload)
+        val ty = r.u8()
+        return when (ty) {
+            FRAME_AUTH_REQUEST -> Frame.AuthRequest(r.restString())
+            FRAME_AUTH_RESPONSE -> {
+                val ok = r.u8() != 0
+                Frame.AuthResponse(ok, r.restString())
+            }
+            FRAME_REGISTER_FORWARD -> {
+                val remotePort = r.u16()
+                val localPort = r.u16()
+                Frame.RegisterForward(remotePort, r.restString(), localPort)
+            }
+            FRAME_FORWARD_ACK -> {
+                val remotePort = r.u16()
+                val ok = r.u8() != 0
+                Frame.ForwardAck(remotePort, ok, r.restString())
+            }
+            FRAME_OPEN_STREAM -> Frame.OpenStream(r.u32(), r.u16())
+            FRAME_STREAM_DATA -> {
+                val id = r.u32()
+                Frame.StreamData(id, r.restBytes())
+            }
+            FRAME_STREAM_CLOSE -> Frame.StreamClose(r.u32())
+            FRAME_PING -> Frame.Ping
+            FRAME_PONG -> Frame.Pong
+            FRAME_CLIENT_HELLO -> Frame.ClientHello(r.str())
+            FRAME_OPERATOR_HELLO -> Frame.OperatorHello
+            FRAME_LIST_CLIENTS -> Frame.ListClients
+            FRAME_CLIENTS_LIST -> {
+                val count = r.u32()
+                val clients = ArrayList<ClientInfo>()
+                repeat(count) {
+                    clients.add(ClientInfo(r.u32(), r.str(), r.str()))
+                }
+                Frame.ClientsList(clients)
+            }
+            FRAME_SHELL_RUN -> Frame.ShellRun(r.u32(), r.u32(), r.str(), r.str(), r.u32())
+            FRAME_SHELL_OUTPUT -> {
+                val sessionId = r.u32()
+                val stream = r.u8()
+                Frame.ShellOutput(sessionId, stream, r.restBytes())
+            }
+            FRAME_SHELL_EXIT -> {
+                val sessionId = r.u32()
+                val code = r.i32()
+                Frame.ShellExit(sessionId, code, r.restString())
+            }
+            FRAME_FILE_LIST -> Frame.FileList(r.u32(), r.u32(), r.str())
+            FRAME_FILE_LIST_RESULT -> {
+                val requestId = r.u32()
+                val ok = r.u8() != 0
+                val message = r.str()
+                val count = r.u32()
+                val entries = ArrayList<FileEntry>()
+                repeat(count) {
+                    entries.add(FileEntry(r.str(), r.u8() != 0, r.u64(), r.u64()))
+                }
+                Frame.FileListResult(requestId, ok, message, entries)
+            }
+            FRAME_FILE_GET -> Frame.FileGet(r.u32(), r.u32(), r.str())
+            FRAME_FILE_GET_META -> {
+                val requestId = r.u32()
+                val ok = r.u8() != 0
+                val message = r.str()
+                val size = r.u64()
+                val sha256 = r.bytes(32)
+                Frame.FileGetMeta(requestId, ok, message, size, sha256)
+            }
+            FRAME_FILE_DATA -> Frame.FileData(r.u32(), r.restBytes())
+            FRAME_FILE_DATA_END -> Frame.FileDataEnd(r.u32())
+            FRAME_FILE_PUT -> {
+                val requestId = r.u32()
+                val clientId = r.u32()
+                val path = r.str()
+                val size = r.u64()
+                val sha256 = r.bytes(32)
+                Frame.FilePut(requestId, clientId, path, size, sha256)
+            }
+            FRAME_FILE_PUT_ACK -> {
+                val requestId = r.u32()
+                val ok = r.u8() != 0
+                Frame.FilePutAck(requestId, ok, r.restString())
+            }
+            FRAME_FILE_RESULT -> {
+                val requestId = r.u32()
+                val ok = r.u8() != 0
+                Frame.FileResult(requestId, ok, r.restString())
+            }
+            FRAME_DESKTOP_START -> Frame.DesktopStart(r.u32(), r.u32(), r.u8(), r.u8(), r.u8())
+            FRAME_DESKTOP_START_ACK -> {
+                val sessionId = r.u32()
+                val ok = r.u8() != 0
+                val message = r.str()
+                Frame.DesktopStartAck(sessionId, ok, message, r.u32(), r.u32())
+            }
+            FRAME_DESKTOP_FRAME -> {
+                val sessionId = r.u32()
+                val seq = r.u32()
+                val width = r.u16()
+                val height = r.u16()
+                val format = r.u8()
+                Frame.DesktopFrame(sessionId, seq, width, height, format, r.restBytes())
+            }
+            FRAME_DESKTOP_INPUT -> Frame.DesktopInput(r.u32(), r.u8(), r.u16(), r.u16(), r.u32(), r.u8())
+            FRAME_DESKTOP_STOP -> Frame.DesktopStop(r.u32())
+            else -> Frame.Unknown(ty, r.restBytes())
+        }
+    }
+
+    /**
+     * Write one frame to [out] with its 4-byte big-endian length prefix.
+     * Callers must synchronize writes if several threads share one stream.
+     */
+    @Throws(IOException::class)
+    fun writeFrame(out: OutputStream, frame: Frame) {
+        val payload = encode(frame)
+        if (payload.size > MAX_FRAME_SIZE) throw IOException("frame too large")
+        val len = payload.size
+        out.write((len ushr 24) and 0xFF)
+        out.write((len ushr 16) and 0xFF)
+        out.write((len ushr 8) and 0xFF)
+        out.write(len and 0xFF)
+        out.write(payload)
+        out.flush()
+    }
+
+    /**
+     * Read one frame from [input]. Returns null on a clean EOF before any
+     * byte of a frame. Any other failure (short read, oversize frame, bad
+     * payload) throws IOException.
+     */
+    @Throws(IOException::class)
+    fun readFrame(input: DataInputStream): Frame? {
+        val lenBuf = ByteArray(4)
+        try {
+            input.readFully(lenBuf)
+        } catch (e: EOFException) {
+            return null
+        }
+        val len = ((lenBuf[0].toInt() and 0xFF) shl 24) or
+            ((lenBuf[1].toInt() and 0xFF) shl 16) or
+            ((lenBuf[2].toInt() and 0xFF) shl 8) or
+            (lenBuf[3].toInt() and 0xFF)
+        if (len == 0 || len > MAX_FRAME_SIZE) {
+            throw IOException("invalid frame length $len")
+        }
+        val payload = ByteArray(len)
+        input.readFully(payload)
+        return decode(payload)
+    }
+}
+
+/** Big-endian frame field writer (grows a byte array). */
+private class FrameWriter {
+    private val buf = java.io.ByteArrayOutputStream()
+    fun u8(v: Int) { buf.write(v and 0xFF) }
+    fun u16(v: Int) { buf.write((v ushr 8) and 0xFF); buf.write(v and 0xFF) }
+    fun u32(v: Int) {
+        buf.write((v ushr 24) and 0xFF)
+        buf.write((v ushr 16) and 0xFF)
+        buf.write((v ushr 8) and 0xFF)
+        buf.write(v and 0xFF)
+    }
+    fun i32(v: Int) = u32(v)
+    fun u64(v: Long) {
+        for (shift in 56 downTo 0 step 8) buf.write(((v ushr shift) and 0xFF).toInt())
+    }
+    /** Length-prefixed string (u16 length + UTF-8 bytes). */
+    fun str(s: String) {
+        val bytes = s.toByteArray(StandardCharsets.UTF_8)
+        u16(bytes.size)
+        buf.write(bytes)
+    }
+    fun raw(bytes: ByteArray) { buf.write(bytes) }
+    fun toByteArray(): ByteArray = buf.toByteArray()
+}
+
+/** Big-endian frame field reader over a byte array. */
+private class FrameReader(private val src: ByteArray) {
+    private var pos = 0
+    private fun need(n: Int) {
+        if (src.size < pos + n) throw IOException("short frame field")
+    }
+    fun u8(): Int { need(1); return src[pos++].toInt() and 0xFF }
+    fun u16(): Int { need(2); val v = ((src[pos].toInt() and 0xFF) shl 8) or (src[pos + 1].toInt() and 0xFF); pos += 2; return v }
+    fun u32(): Int {
+        need(4)
+        val v = ((src[pos].toInt() and 0xFF) shl 24) or
+            ((src[pos + 1].toInt() and 0xFF) shl 16) or
+            ((src[pos + 2].toInt() and 0xFF) shl 8) or
+            (src[pos + 3].toInt() and 0xFF)
+        pos += 4
+        return v
+    }
+    fun i32(): Int = u32()
+    fun u64(): Long {
+        need(8)
+        var v = 0L
+        repeat(8) { v = (v shl 8) or (src[pos++].toLong() and 0xFF) }
+        return v
+    }
+    /** Length-prefixed string (u16 length + UTF-8 bytes). */
+    fun str(): String {
+        val len = u16()
+        return String(bytes(len), StandardCharsets.UTF_8)
+    }
+    fun bytes(n: Int): ByteArray { need(n); val b = src.copyOfRange(pos, pos + n); pos += n; return b }
+    fun restBytes(): ByteArray { val b = src.copyOfRange(pos, src.size); pos = src.size; return b }
+    fun restString(): String = String(restBytes(), StandardCharsets.UTF_8)
+}

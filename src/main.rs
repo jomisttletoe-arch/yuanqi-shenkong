@@ -8,6 +8,9 @@
 //!   yuanqi-shenkong ls --server host:7000 --token SECRET /some/dir
 //!   yuanqi-shenkong download --server host:7000 --token SECRET remote.txt
 //!   yuanqi-shenkong upload --server host:7000 --token SECRET local.txt
+//!   yuanqi-shenkong desktop --server host:7000 --token SECRET --frames 10
+//!     (client needs --desktop to share its screen; frames land in
+//!     ./desktop-frames/ as image files)
 //!
 //! The client opens one persistent control connection to the server.
 //! The server multiplexes many proxied connections over it, so a machine
@@ -17,15 +20,11 @@
 //! picks a connected client, and the server routes the request to it.
 //! No Cloudflare, no third-party service, no other tunnel program.
 
-mod client;
-mod config;
-mod operator;
-mod protocol;
-mod server;
+use yuanqi_shenkong::{client, config, desktop, operator, server};
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
-use config::{FileConfig, Forward};
+use yuanqi_shenkong::config::{FileConfig, Forward};
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 
@@ -73,6 +72,21 @@ enum Command {
         /// File root for remote file access (default ".").
         #[arg(long)]
         file_root: Option<String>,
+        /// Enable remote desktop sharing: the client captures its
+        /// screen and streams frames to an operator that asks for
+        /// them. Off by default; a token holder cannot watch a screen
+        /// the client never agreed to share.
+        #[arg(long)]
+        desktop: bool,
+        /// Desktop capture rate in frames per second (1-30, default 5).
+        #[arg(long)]
+        desktop_fps: Option<u8>,
+        /// Desktop JPEG quality 1-100 (default 70; ignored for PNG).
+        #[arg(long)]
+        desktop_quality: Option<u8>,
+        /// Desktop frame format: jpeg or png (default jpeg).
+        #[arg(long)]
+        desktop_format: Option<String>,
     },
     /// Run a command on a connected client and stream its output back.
     Shell {
@@ -149,6 +163,48 @@ enum Command {
         local: String,
         /// Remote path on the client (default: the local file name).
         remote: Option<String>,
+    },
+    /// Watch a connected client's screen: save its frames as image
+    /// files and optionally send scripted input events. No viewer
+    /// window in this phase — frames land in the output directory,
+    /// one file per frame, so the stream is verifiably real.
+    Desktop {
+        /// Server address, host:port.
+        #[arg(long)]
+        server: Option<String>,
+        /// Shared secret token.
+        #[arg(long)]
+        token: Option<String>,
+        /// Which client: name, id, or peer address (default: first).
+        #[arg(long)]
+        client: Option<String>,
+        /// Frames per second to request (1-30, default 5).
+        #[arg(long, default_value_t = 5)]
+        fps: u8,
+        /// JPEG quality 1-100 (default 70; ignored for PNG).
+        #[arg(long, default_value_t = 70)]
+        quality: u8,
+        /// Frame format to request: jpeg or png (default jpeg).
+        #[arg(long, default_value = "jpeg")]
+        format: String,
+        /// How many frames to save, then stop (0 = no frame limit).
+        #[arg(long, default_value_t = 10)]
+        frames: u32,
+        /// How many seconds to watch, then stop (0 = no time limit).
+        /// At least one of --frames / --duration must be non-zero.
+        #[arg(long, default_value_t = 0)]
+        duration: u64,
+        /// Directory to save frames into (default "desktop-frames").
+        #[arg(long, default_value = "desktop-frames")]
+        out_dir: String,
+        /// Scripted input to send after the first frame arrives,
+        /// repeatable, in order: move:x,y — click:x,y — key:Name
+        /// (e.g. --input move:100,200 --input click:100,200
+        /// --input key:Return). Key names are X11 keysyms: Return,
+        /// Escape, Tab, space, BackSpace, Delete, Left/Right/Up/Down,
+        /// F1-F12, Shift_L, Control_L, Alt_L, or a single character.
+        #[arg(long)]
+        input: Vec<String>,
     },
 }
 
@@ -232,6 +288,10 @@ async fn main() -> Result<()> {
             forward,
             name,
             file_root,
+            desktop,
+            desktop_fps,
+            desktop_quality,
+            desktop_format,
         } => {
             let cli_cfg = file_cfg.as_ref().and_then(|c| c.client.as_ref());
             let server = server
@@ -256,8 +316,33 @@ async fn main() -> Result<()> {
             let file_root = file_root
                 .or_else(|| cli_cfg.and_then(|c| c.file_root.clone()))
                 .unwrap_or_else(|| ".".to_string());
+            let desktop_enabled = desktop || cli_cfg.and_then(|c| c.desktop).unwrap_or(false);
+            let desktop_cfg = if desktop_enabled {
+                let fps = desktop_fps
+                    .or_else(|| cli_cfg.and_then(|c| c.desktop_fps))
+                    .unwrap_or(5);
+                let quality = desktop_quality
+                    .or_else(|| cli_cfg.and_then(|c| c.desktop_quality))
+                    .unwrap_or(70);
+                let fmt = desktop_format
+                    .or_else(|| cli_cfg.and_then(|c| c.desktop_format.clone()))
+                    .unwrap_or_else(|| "jpeg".to_string());
+                let format = desktop::DesktopFormat::parse(&fmt)
+                    .ok_or_else(|| anyhow::anyhow!("bad --desktop-format {:?}: use jpeg or png", fmt))?;
+                Some(desktop::DesktopConfig::new(fps, quality, format))
+            } else {
+                None
+            };
             tracing::info!("元启深空 client starting");
-            client::run_client(server, token, forwards, name, PathBuf::from(file_root)).await
+            client::run_client(
+                server,
+                token,
+                forwards,
+                name,
+                PathBuf::from(file_root),
+                desktop_cfg,
+            )
+            .await
         }
         Command::Shell {
             server,
@@ -306,6 +391,37 @@ async fn main() -> Result<()> {
         } => {
             let (server, token) = operator_auth(&file_cfg, server, token)?;
             operator::run_upload(&server, &token, &client, &local, remote.as_deref()).await
+        }
+        Command::Desktop {
+            server,
+            token,
+            client,
+            fps,
+            quality,
+            format,
+            frames,
+            duration,
+            out_dir,
+            input,
+        } => {
+            let (server, token) = operator_auth(&file_cfg, server, token)?;
+            let format = desktop::DesktopFormat::parse(&format)
+                .ok_or_else(|| anyhow::anyhow!("bad --format {:?}: use jpeg or png", format))?;
+            let saved = operator::run_desktop(
+                &server,
+                &token,
+                &client,
+                fps,
+                quality,
+                format,
+                frames,
+                duration,
+                &out_dir,
+                &input,
+            )
+            .await?;
+            println!("saved {} frame(s)", saved);
+            Ok(())
         }
     }
 }

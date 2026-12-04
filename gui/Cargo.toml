@@ -1,0 +1,25 @@
+[package]
+name = "yuanqi-gui"
+version = "0.1.0"
+edition = "2021"
+description = "Desktop GUI for 元启深空 (Yuanqi Shenkong): connect as a tunnel client, list clients, run remote shell commands, browse files, and watch a remote desktop."
+license = "MIT OR Apache-2.0"
+
+[[bin]]
+name = "yuanqi-gui"
+path = "src/main.rs"
+
+[dependencies]
+yuanqi-shenkong = { path = ".." }
+eframe = "0.31"
+egui = "0.31"
+tokio = { version = "1", features = ["full"] }
+anyhow = "1"
+serde = { version = "1", features = ["derive"] }
+toml = "0.8"
+# JPEG/PNG decoding for remote desktop frames (pure Rust).
+image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
+# Native file picker dialogs (open/save).
+rfd = "0.15"
+# OS config directory for the GUI settings file.
+dirs = "6"

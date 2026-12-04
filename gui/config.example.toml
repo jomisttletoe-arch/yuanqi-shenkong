@@ -1,0 +1,18 @@
+# GUI settings — example
+#
+# Copy to the OS config directory and fill in your own values:
+#   Linux:   ~/.config/yuanqi-shenkong/gui.toml
+#   Windows: %APPDATA%\yuanqi-shenkong\gui.toml
+# The GUI also writes this file itself when you change settings.
+# Never commit the real file — it contains your token.
+
+server = "127.0.0.1:7000"
+token = "change-me"
+client_name = "gui-client"
+file_root = "."
+forwards = ["8080:127.0.0.1:80"]
+desktop_enabled = false
+desktop_fps = 5
+desktop_quality = 70
+desktop_format = "jpeg"
+shell = "auto"
