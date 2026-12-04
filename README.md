@@ -19,14 +19,16 @@ For the detailed usage guide, see [USAGE.md](USAGE.md) (Chinese + English): setu
 - **服务端**运行在有公网地址的机器上，监听客户端的控制连接，并对外开放转发端口。
 - **客户端**运行在局域网内的机器上，与服务端保持一条持久控制连接，并注册自己的端口转发。
 - 到达公网转发端口的每个连接，都会以编号流的形式复用在所属客户端的控制连接上；客户端拨通本地服务，双向转发字节。
-- 客户端与服务端共享一个密钥 token，token 不对的客户端会被服务端拒绝。控制连接断开后，客户端会按退避策略重连并重新注册转发。
-- **远程控制**走同一条控制连接：操作端（`shell` / `clients` / `ls` / `download` / `upload`）用同一个 token 连接服务端，按名称、id 或对端地址选中一台已连接的客户端，服务端把请求路由给该客户端并把应答传回。见下文。
+- 凭证是分开的：客户端用**客户端 token**（服务端 `--token`），操作端用**操作端 token**（服务端 `--operator-token`），两个 token 必须不同。角色由出示的是哪个 token 决定——拿客户端 token 以操作端身份连接会被拒绝，反之亦然。服务端没配置操作端 token 时，操作端一律连不上（安全默认）。控制连接断开后，客户端会按退避策略重连并重新注册转发。
+- **远程控制**走同一条控制连接：操作端（`shell` / `clients` / `ls` / `download` / `upload` / `desktop`）用操作端 token 连接服务端，按名称、id 或对端地址选中一台已连接的客户端，服务端把请求路由给该客户端并把应答传回。只有一台客户端在线时可以省略 `--client`；多于一台时必须显式写 `--client`，否则命令会报错并列出在线客户端。见下文。
+- 客户端的远程 shell、文件访问、远程桌面默认全部关闭，分别用 `--enable-shell`、`--enable-files`、`--desktop` 显式开启。没开启的功能被请求时，客户端会立即明确拒绝并说明原因，操作端不会干等。
 
 - **Server** runs on a machine with a public address. It listens for client control connections and exposes forwarded ports.
 - **Client** runs on a machine inside a LAN. It opens one persistent control connection to the server and registers its port forwards.
 - Every connection that arrives on a public forwarded port is multiplexed over the owning client's control connection as a numbered stream; the client dials the local service and pipes bytes both ways.
-- Client and server share a secret token. The server rejects any client with the wrong token. If the control connection drops, the client reconnects with backoff and re-registers its forwards.
-- **Remote control** rides the same control connection: an operator (`shell` / `clients` / `ls` / `download` / `upload`) connects to the server with the same token, picks a connected client by name, id, or peer address, and the server routes the request to that client and relays the answer back. See below.
+- Credentials are split: clients present the **client token** (server `--token`), operators present the **operator token** (server `--operator-token`), and the two must differ. The role is bound to which token matched — connecting as an operator with the client token is rejected, and vice versa. If the server has no operator token configured, operators cannot connect at all (the secure default). If the control connection drops, the client reconnects with backoff and re-registers its forwards.
+- **Remote control** rides the same control connection: an operator (`shell` / `clients` / `ls` / `download` / `upload` / `desktop`) connects to the server with the operator token, picks a connected client by name, id, or peer address, and the server routes the request to that client and relays the answer back. `--client` may be omitted only when exactly one client is connected; with more than one, it is required and the command otherwise fails listing the connected clients. See below.
+- Remote shell, file access, and remote desktop on the client are all off by default and are opted into separately with `--enable-shell`, `--enable-files`, and `--desktop`. A request for a disabled feature is refused immediately with a reason; the operator never hangs waiting.
 
 ## 快速开始 · Quick Start
 
@@ -44,8 +46,21 @@ cargo build --release
 Run a server (public machine):
 
 ```sh
-yuanqi-shenkong server --listen 0.0.0.0:7000 --token YOUR-SECRET-TOKEN
+yuanqi-shenkong server --listen 0.0.0.0:7000 \
+  --token YOUR-SECRET-TOKEN --operator-token YOUR-OPERATOR-TOKEN
 ```
+
+两个 token 都至少 32 个字符，且必须互不相同；空的或太短的 token 会让程序在启动时直接拒绝运行并说明原因（客户端、操作端、图形界面同样如此）。生成随机 token 的例子（每个 token 各生成一次，不要复用）：
+
+Both tokens must be at least 32 characters and different from each other; an empty or short token makes the program refuse to start with a clear error (the same rule applies to the client, the operator, and the GUI). To generate a random token (run it once per token; never reuse one value for both):
+
+```sh
+openssl rand -hex 24
+```
+
+只想做端口转发、不需要远程控制时，可以不给服务端配置 `--operator-token`，这时任何操作端都连不上。
+
+If you only want port forwarding and no remote control, leave `--operator-token` unset on the server; no operator can connect then.
 
 在局域网内的机器上运行客户端，把本地 Web 服务暴露出去：
 
@@ -56,9 +71,13 @@ yuanqi-shenkong client --server YOUR-SERVER:7000 --token YOUR-SECRET-TOKEN \
   --forward 8080:127.0.0.1:80
 ```
 
-现在访问 `http://YOUR-SERVER:8080/` 就能到达本地 80 端口的服务。`--forward` 可以重复使用：`remote-port:local-host:local-port`（或 `remote-port:local-port`，本地主机默认为 127.0.0.1）。
+现在访问 `http://YOUR-SERVER:8080/` 就能到达本地 80 端口的服务。`--forward` 可以重复使用：`remote-port:local-host:local-port`（或 `remote-port:local-port`，本地主机默认为 127.0.0.1）。远程端口写 0 会被拒绝；小于 1024 的特权端口默认也被拒绝，除非服务端启动时加了 `--allow-privileged-ports`。上面这条客户端命令只做转发——远程 shell、文件、桌面都没开，操作端请求这些功能会被明确拒绝；需要时在客户端加 `--enable-shell` / `--enable-files` / `--desktop`。
 
-Now `http://YOUR-SERVER:8080/` reaches the local service on port 80. `--forward` is repeatable: `remote-port:local-host:local-port` (or `remote-port:local-port`, which forwards to 127.0.0.1).
+Now `http://YOUR-SERVER:8080/` reaches the local service on port 80. `--forward` is repeatable: `remote-port:local-host:local-port` (or `remote-port:local-port`, which forwards to 127.0.0.1). A remote port of 0 is always rejected, and privileged remote ports below 1024 are rejected unless the server was started with `--allow-privileged-ports`. The client command above only forwards ports — shell, files, and desktop are all off, and operator requests for them are refused with a reason; add `--enable-shell` / `--enable-files` / `--desktop` on the client when you want them.
+
+token 也可以用环境变量传，避免出现在命令行里：`YUANQI_TOKEN` 是当前模式的 token（服务端/客户端模式下是客户端 token，操作端模式下是操作端 token），`YUANQI_OPERATOR_TOKEN` 是服务端的操作端 token（在操作端模式下它也会覆盖操作端 token）。取值顺序是：命令行参数 > 环境变量 > 配置文件。
+
+Tokens can also come from the environment instead of the command line: `YUANQI_TOKEN` is the token for the mode being run (the client token in server/client mode, the operator token in operator mode), and `YUANQI_OPERATOR_TOKEN` is the server's operator token (in operator mode it also overrides the operator token). Resolution order is: CLI flag > environment > config file.
 
 配置文件（可选，TOML 格式；命令行参数优先）：
 
@@ -74,8 +93,10 @@ yuanqi-shenkong --config operator.toml shell -- echo hello
 # server.toml
 [server]
 listen = "0.0.0.0:7000"
-token = "YOUR-SECRET-TOKEN"
+token = "YOUR-SECRET-TOKEN"            # client token, at least 32 chars
+operator_token = "YOUR-OPERATOR-TOKEN" # operator token; omit = no operators
 bind = "0.0.0.0"          # address forwarded public ports bind on
+allow_privileged_ports = false  # true allows remote ports below 1024
 
 # client.toml
 [client]
@@ -84,51 +105,101 @@ token = "YOUR-SECRET-TOKEN"
 forward = ["8080:127.0.0.1:80", "2222:127.0.0.1:22"]
 name = "my-laptop"        # announced to operators (default "client")
 file_root = "/srv/files"  # remote file access is confined here (default ".")
+enable_shell = false      # remote shell opt-in (default off)
+enable_files = false      # remote file access opt-in (default off)
 
 # operator.toml
 [operator]
 server = "YOUR-SERVER:7000"
-token = "YOUR-SECRET-TOKEN"
+operator_token = "YOUR-OPERATOR-TOKEN"
 ```
 
-日志每行记录一个事件（连接建立/关闭、鉴权、转发状态）。需要更详细的信息可设置 `RUST_LOG=debug`。
+配置文件里有 token：在 Unix 上，如果配置文件能被组或其他用户读到，程序会大声警告；请把权限收紧到仅本人可读（`chmod 600 server.toml`）。
 
-Logs are one line per event (connection open/close, auth, forward status). Set `RUST_LOG=debug` for more detail.
+Config files hold tokens: on Unix the program warns loudly if the config file is group- or world-readable; tighten it to owner-only (`chmod 600 server.toml`).
+
+服务端还可以给每台客户端发独立 token，并限定每台客户端能注册的远程端口：
+
+The server can also issue a separate token per client and restrict which remote ports each client may register:
+
+```toml
+# server.toml (optional per-client credentials and port allowlists)
+[server]
+listen = "0.0.0.0:7000"
+operator_token = "YOUR-OPERATOR-TOKEN"
+
+[server.client_tokens]
+my-laptop = "YOUR-LAPTOP-TOKEN"   # at least 32 chars each
+office-pc = "YOUR-OFFICE-TOKEN"
+
+[server.client_ports]
+my-laptop = [8080, 2222]          # this client may register only these
+```
+
+配了 `[server.client_tokens]` 后，共享的客户端 token 就不再能让客户端登录：每台客户端必须出示自己那条 token，且 `--name` 必须与配置里的名字一致。配了 `[server.client_ports]` 条目的客户端只能注册列出的远程端口。
+
+Once `[server.client_tokens]` is configured, the shared client token no longer authenticates clients: each client must present its own token from the map, and its `--name` must equal that entry's name. A client with a `[server.client_ports]` entry may register only the listed remote ports.
+
+### 从旧版单 token 迁移 · Migrating from the old single token
+
+旧版客户端和操作端共用一个 token。新版请这样迁：
+
+Older versions used one token for both clients and operators. To migrate:
+
+1. 生成两个不同的、至少 32 字符的随机 token（见上文 `openssl rand -hex 24`）。旧 token 如果不到 32 字符，必须换掉；即使够长，也建议两个都换新，因为旧 token 曾经同时具备两种角色的权限。
+2. 服务端：`--token` 填客户端 token，再加 `--operator-token` 填操作端 token（或在配置里写 `token` / `operator_token`）。两个 token 相同服务端会拒绝启动。
+3. 每台客户端：`--token` 填客户端 token。需要远程 shell / 文件的客户端，启动时加上 `--enable-shell` / `--enable-files`（默认关；桌面仍是 `--desktop`）。
+4. 操作端：改用 `--operator-token YOUR-OPERATOR-TOKEN`。旧写法 `--token` 在操作端命令上仍可作别名使用，但填的必须是操作端 token，且已不推荐；配置文件 `[operator]` 段改写 `operator_token`（旧的 `token` 键仍可作回退）。
+5. 图形界面：Client token 填客户端 token，Operator token 填操作端 token，并按需勾选 shell / files 两个开关。
+6. 如果转发用了小于 1024 的远程端口，要么换到 1024 以上，要么给服务端加 `--allow-privileged-ports`。
+7. 安卓应用只填一个 token：填操作端 token 才能用操作端功能，填客户端 token 才能作为隧道客户端连接，按当前用途填对应的那个。
+
+1. Generate two different random tokens of at least 32 characters (see `openssl rand -hex 24` above). If the old token is shorter than 32 characters it must be replaced; even if it is long enough, rotating both is recommended, because the old token once carried both roles' privileges.
+2. Server: put the client token in `--token` and add `--operator-token` with the operator token (or `token` / `operator_token` in the config). The server refuses to start if the two are equal.
+3. Each client: `--token` takes the client token. Clients that should offer remote shell / files need `--enable-shell` / `--enable-files` at startup (off by default; desktop is still `--desktop`).
+4. Operators: switch to `--operator-token YOUR-OPERATOR-TOKEN`. The old `--token` spelling still works as a deprecated alias on operator commands, but the value must now be the operator token; in the config file, write `operator_token` in `[operator]` (the old `token` key remains as a fallback).
+5. GUI: fill Client token with the client token and Operator token with the operator token, and tick the shell / files checkboxes as needed.
+6. If a forward uses a remote port below 1024, either move it to 1024 or above, or start the server with `--allow-privileged-ports`.
+7. The Android app takes a single token: enter the operator token for operator features, or the client token to connect as a tunnel client — whichever role you are using it as.
+
+日志每行记录一个事件（连接建立/关闭、鉴权、转发状态）。日志不记录 token、shell 命令文本、文件内容或桌面帧内容。需要更详细的信息可设置 `RUST_LOG=debug`。
+
+Logs are one line per event (connection open/close, auth, forward status). Logs never contain tokens, shell command text, file contents, or desktop frame contents. Set `RUST_LOG=debug` for more detail.
 
 ## 远程控制（第二阶段）· Remote Control (Phase 2)
 
-所有操作命令都用同一个 token 与服务端通信，并用 `--client` 选中客户端（名称、数字 id 或对端地址；默认选中第一台已连接的客户端）。`clients` 命令可以查看当前已连接的客户端。
+所有操作命令都用**操作端 token**（`--operator-token`；`--token` 是已不推荐的别名，填的也必须是操作端 token）与服务端通信，并用 `--client` 选中客户端（名称、数字 id 或对端地址）。只有一台客户端在线时可以省略 `--client`；多于一台时必须显式指定，否则命令报错并列出在线客户端，绝不替你猜目标。`clients` 命令可以查看当前已连接的客户端。目标客户端必须已开启对应功能（`--enable-shell` / `--enable-files` / `--desktop`），没开启会被立即拒绝并说明原因。
 
-All operator commands talk to the server with the same token and pick a client with `--client` (name, numeric id, or peer address; default: the first connected client). `clients` shows who is connected.
+All operator commands talk to the server with the **operator token** (`--operator-token`; `--token` remains as a deprecated alias and must also carry the operator token) and pick a client with `--client` (name, numeric id, or peer address). `--client` may be omitted only when exactly one client is connected; with more than one it is required — the command fails and lists the connected clients rather than guessing a target. `clients` shows who is connected. The target client must have the matching feature enabled (`--enable-shell` / `--enable-files` / `--desktop`); a disabled feature is refused immediately with a reason.
 
 ```sh
 # Who is connected? / 当前连接了哪些客户端？
-yuanqi-shenkong clients --server YOUR-SERVER:7000 --token YOUR-SECRET-TOKEN
+yuanqi-shenkong clients --server YOUR-SERVER:7000 --operator-token YOUR-OPERATOR-TOKEN
 
 # Run a command on a client; its stdout/stderr stream back untouched.
 # The exit code is passed through (timeout/kill => exit 1).
 # 在客户端上执行命令，stdout/stderr 原样传回，退出码透传（超时/被杀 => 退出码 1）。
-yuanqi-shenkong shell --server YOUR-SERVER:7000 --token YOUR-SECRET-TOKEN \
+yuanqi-shenkong shell --server YOUR-SERVER:7000 --operator-token YOUR-OPERATOR-TOKEN \
   --client my-laptop -- echo hello from the LAN
-yuanqi-shenkong shell --server YOUR-SERVER:7000 --token YOUR-SECRET-TOKEN \
+yuanqi-shenkong shell --server YOUR-SERVER:7000 --operator-token YOUR-OPERATOR-TOKEN \
   --client my-laptop --shell powershell -- Get-Process | Select-Object -First 5
 # --shell: auto (default; sh on Unix, cmd on Windows), sh, cmd, powershell
-# --timeout N: kill the command after N seconds (default 60)
-# --timeout N：N 秒后杀掉命令（默认 60）
+# --timeout N: kill the command after N seconds (default 60, capped at 3600)
+# --timeout N：N 秒后杀掉命令（默认 60，最长 3600）
 
 # List a directory on the client (relative to its file root)
 # 列出客户端上的目录（相对于其文件根目录）
-yuanqi-shenkong ls --server YOUR-SERVER:7000 --token YOUR-SECRET-TOKEN \
+yuanqi-shenkong ls --server YOUR-SERVER:7000 --operator-token YOUR-OPERATOR-TOKEN \
   --client my-laptop /some/dir
 
 # Download a file (verified with size + SHA-256; a bad transfer is deleted)
 # 下载文件（按大小 + SHA-256 校验，传坏了就删除）
-yuanqi-shenkong download --server YOUR-SERVER:7000 --token YOUR-SECRET-TOKEN \
+yuanqi-shenkong download --server YOUR-SERVER:7000 --operator-token YOUR-OPERATOR-TOKEN \
   --client my-laptop remote/path/file.txt [local/path]
 
 # Upload a file (verified on the client before it lands)
 # 上传文件（在客户端校验通过后才落盘）
-yuanqi-shenkong upload --server YOUR-SERVER:7000 --token YOUR-SECRET-TOKEN \
+yuanqi-shenkong upload --server YOUR-SERVER:7000 --operator-token YOUR-OPERATOR-TOKEN \
   --client my-laptop local/file.txt [remote/path]
 ```
 
@@ -136,15 +207,17 @@ yuanqi-shenkong upload --server YOUR-SERVER:7000 --token YOUR-SECRET-TOKEN \
 
 Limits, all enforced on the client:
 
-- Shell 执行：默认 60 秒超时（用 `--timeout` 修改），stdout+stderr 合计上限 10 MiB；超过任一上限，命令会被杀掉，操作端收到退出码 -1 和原因说明。
-- 文件传输：单个文件上限 100 MiB，32 KiB 分块，全程 SHA-256 校验。上传先落在临时文件，只有大小和哈希都校验通过才改名落盘；超过 10 分钟没有数据块的上传会被放弃并删除临时文件。
-- 文件访问限定在客户端的文件根目录（`--file-root`，默认当前工作目录）。路径会规范化并必须留在根目录内——`..` 和符号链接都逃不出去。上传目标的父目录必须已存在。
-- 每次 shell 执行和文件传输都会记录在客户端日志中。
+- Shell 与文件默认关闭：客户端没加 `--enable-shell` 时，shell 请求会被拒绝，操作端看到拒绝原因，命令以非零状态退出（退出码 1）；没加 `--enable-files` 时，列目录/下载/上传会被拒绝并说明原因。两者都不会让操作端挂起等待。
+- Shell 执行：默认 60 秒超时（用 `--timeout` 修改，最长 3600 秒，超过会被钳到 3600），stdout+stderr 合计上限 10 MiB；超过任一上限，命令连同它启动的整个进程树一起被杀掉，操作端收到原因说明，命令以非零状态退出（退出码 1）。命令的工作目录是客户端的文件根目录，标准输入是关闭的（读 stdin 的命令会立刻读到 EOF，不会卡住）。
+- 文件传输：单个文件上限 100 MiB，32 KiB 分块，全程 SHA-256 校验。上传和下载都先落在目标目录的临时文件里，只有大小和哈希都校验通过才改名落盘——校验失败或中途断开只删临时文件，原有同名文件不会被提前截断或毁掉；收到的数据超过宣布的大小会立即中止。超过 10 分钟没有数据块的上传会被放弃并删除临时文件。
+- 文件访问限定在客户端的文件根目录（`--file-root`，默认当前工作目录）。路径会规范化并必须留在根目录内——`..` 和符号链接都逃不出去。上传目标的父目录必须已存在。给操作端的错误信息只含相对路径，不泄漏客户端的绝对路径。
+- 每次 shell 执行和文件传输都会记录在客户端日志中（只记会话、客户端和退出码等元信息，不记命令文本）。
 
-- Shell runs: 60-second timeout by default (`--timeout` to change), 10 MiB combined stdout+stderr cap — past either, the command is killed and the operator gets exit code -1 with a reason.
-- File transfers: 100 MiB max per file, 32 KiB chunks, SHA-256 verified end to end. Uploads land in a temp file first and are only renamed into place after size + hash check out; a stalled upload is abandoned after 10 minutes without chunks and its temp file deleted.
-- File access is confined to the client's file root (`--file-root`, default the working directory). Paths are canonicalized and must stay inside the root — `..` and symlinks cannot escape it. The parent directory of an upload target must already exist.
-- Every shell run and file transfer is logged on the client.
+- Shell and files are off by default: without `--enable-shell` on the client, a shell request is refused and the operator sees the reason and the command exits non-zero (exit code 1); without `--enable-files`, list/download/upload are refused with a reason. Neither makes the operator hang.
+- Shell runs: 60-second timeout by default (`--timeout` to change, capped at 3600 seconds), 10 MiB combined stdout+stderr cap — past either, the command and its whole process tree are killed and the operator gets the reason and the command exits non-zero (exit code 1). The command's working directory is the client's file root and its stdin is closed (a command reading stdin gets EOF immediately instead of hanging).
+- File transfers: 100 MiB max per file, 32 KiB chunks, SHA-256 verified end to end. Uploads and downloads both land in a temp file in the target directory first and are only renamed into place after size + hash check out — a failed or interrupted transfer deletes only the temp file, and an existing file of the same name is never truncated or destroyed before verification; receiving more bytes than the announced size aborts immediately. A stalled upload is abandoned after 10 minutes without chunks and its temp file deleted.
+- File access is confined to the client's file root (`--file-root`, default the working directory). Paths are canonicalized and must stay inside the root — `..` and symlinks cannot escape it. The parent directory of an upload target must already exist. Error messages to the operator contain relative paths only, never the client's absolute paths.
+- Every shell run and file transfer is logged on the client (session, client, and exit code only — never the command text).
 
 ## 远程桌面（第三阶段）· Remote Desktop (Phase 3)
 
@@ -166,7 +239,7 @@ yuanqi-shenkong client --server YOUR-SERVER:7000 --token YOUR-SECRET-TOKEN \
 
 # Operator: watch the screen, save frames as image files.
 # 操作端：看屏幕，把帧存成图片文件。
-yuanqi-shenkong desktop --server YOUR-SERVER:7000 --token YOUR-SECRET-TOKEN \
+yuanqi-shenkong desktop --server YOUR-SERVER:7000 --operator-token YOUR-OPERATOR-TOKEN \
   --client my-laptop --frames 10 --out-dir ./desktop-frames
 # --frames N:     save N frames, then stop (default 10)
 # --duration S:   watch S seconds, then stop (0 = no time limit)
@@ -181,7 +254,7 @@ yuanqi-shenkong desktop --server YOUR-SERVER:7000 --token YOUR-SECRET-TOKEN \
 
 # Operator: send input after the first frame arrives (repeatable, in order).
 # 操作端：第一帧到达后发送输入（可重复，按顺序执行）。
-yuanqi-shenkong desktop --server YOUR-SERVER:7000 --token YOUR-SECRET-TOKEN \
+yuanqi-shenkong desktop --server YOUR-SERVER:7000 --operator-token YOUR-OPERATOR-TOKEN \
   --client my-laptop --frames 10 \
   --input move:100,200 --input click:100,200 --input key:Return
 # move:x,y — move the pointer; click:x,y — move + press + release button 1;
@@ -196,13 +269,13 @@ yuanqi-shenkong desktop --server YOUR-SERVER:7000 --token YOUR-SECRET-TOKEN \
 
 Limits, all enforced on the client:
 
-- 桌面共享必须由客户端显式开启（`--desktop`）；没开的客户端会拒绝会话并说明原因，token 持有者看不到没同意共享的屏幕。
-- 帧率与 JPEG 质量会被钳制进合理范围（帧率 1-30，质量 1-100）；帧超过 16 MiB 会被跳过而不是拆断连接。
+- 桌面共享必须由客户端显式开启（`--desktop`）；没开的客户端会拒绝会话并说明原因，操作端 token 持有者看不到没同意共享的屏幕。
+- 帧率与 JPEG 质量会被钳制进合理范围（帧率 1-30，质量 1-100），且实际值取客户端主人设置与操作端请求两者中较小的一个，操作端调高也越不过主人的上限；帧超过 16 MiB 会被跳过而不是拆断连接。
 - 输入坐标按客户端最后一次采集到的屏幕尺寸校验，超出屏幕的输入会被丢弃（不做钳制，不执行）；键盘事件不带坐标。按键在 Linux 上是 X11 keysym，在 Windows 上是虚拟键码。
 - 命令行操作端没有实时查看窗口：帧存成图片文件，供核查与调试；实时查看窗口由桌面端图形界面（`yuanqi-gui`）提供。
 
-- Desktop sharing must be explicitly enabled on the client (`--desktop`); a client without it refuses the session with a reason, so a token holder cannot watch a screen the owner never agreed to share.
-- FPS and JPEG quality are clamped into sane ranges (fps 1-30, quality 1-100); a frame over 16 MiB is skipped instead of breaking the connection.
+- Desktop sharing must be explicitly enabled on the client (`--desktop`); a client without it refuses the session with a reason, so an operator-token holder cannot watch a screen the owner never agreed to share.
+- FPS and JPEG quality are clamped into sane ranges (fps 1-30, quality 1-100), and the effective value is the smaller of the client owner's setting and the operator's request — the operator cannot raise it past the owner's cap. A frame over 16 MiB is skipped instead of breaking the connection.
 - Input coordinates are validated against the screen size the client last captured; out-of-range input is dropped (never clamped, never executed); key events carry no coordinates. Keys are X11 keysyms on Linux and virtual-key codes on Windows.
 - The CLI operator has no live viewer window: frames are saved as image files for verification and debugging; the live viewer is in the desktop GUI (`yuanqi-gui`).
 
@@ -217,7 +290,7 @@ On Linux, remote desktop needs X11 and libXtst (present on most desktop systems;
 | Linux x86_64 | 已构建并通过端到端测试（含桌面端图形界面 `yuanqi-gui`）/ built and end-to-end tested (desktop GUI `yuanqi-gui` included) |
 | Windows x86_64 | 已交叉编译通过（`x86_64-pc-windows-gnu`，MinGW 链接器；CLI 与 GUI 均已编出），尚未在 Windows 上实测运行 / cross-compiled (`x86_64-pc-windows-gnu`, MinGW linker; CLI and GUI both built), not yet run-tested on Windows |
 | macOS | 计划中（交叉编译需要 macOS SDK / osxcross）/ planned (needs macOS SDK / osxcross for cross builds) |
-| Android (aarch64) | 计划中（需要 Android NDK）/ planned (needs Android NDK) |
+| Android (aarch64) | 源码在 `android/`，APK 尚未发布、未真机验证；应用只填一个 token，按角色填客户端 token 或操作端 token（见 USAGE.md）/ source in `android/`, no APK published or device-verified yet; the app takes a single token — enter the client or operator token for the role in use (see USAGE.md) |
 
 ## 安装包 · Packages
 
@@ -227,13 +300,13 @@ Build from source as above; release packages are produced by the scripts in `pac
 
 | 包 Package | 内容 Contents | 安装与运行 Install & run |
 | ---------- | ------------- | ------------------------ |
-| `yuanqi-shenkong-linux-x86_64.tar.gz` | CLI `yuanqi-shenkong` + 桌面端图形界面 `yuanqi-gui` + README / CLI + desktop GUI `yuanqi-gui` + README | 解压后直接运行 / unpack and run: `tar xzf yuanqi-shenkong-linux-x86_64.tar.gz && ./yuanqi-shenkong-linux-x86_64/yuanqi-shenkong server --listen 0.0.0.0:7000 --token YOUR-SECRET-TOKEN` |
+| `yuanqi-shenkong-linux-x86_64.tar.gz` | CLI `yuanqi-shenkong` + 桌面端图形界面 `yuanqi-gui` + README / CLI + desktop GUI `yuanqi-gui` + README | 解压后直接运行 / unpack and run: `tar xzf yuanqi-shenkong-linux-x86_64.tar.gz && ./yuanqi-shenkong-linux-x86_64/yuanqi-shenkong server --listen 0.0.0.0:7000 --token YOUR-SECRET-TOKEN --operator-token YOUR-OPERATOR-TOKEN` |
 | `yuanqi-shenkong_<version>_amd64.deb` | 仅 CLI：`/usr/bin/yuanqi-shenkong` + README / CLI only: `/usr/bin/yuanqi-shenkong` + README | `sudo dpkg -i yuanqi-shenkong_0.1.0_amd64.deb`（或 `sudo apt install ./yuanqi-shenkong_0.1.0_amd64.deb`），然后直接运行 `yuanqi-shenkong` / install, then just run `yuanqi-shenkong` |
 | `yuanqi-shenkong-windows-x86_64.zip` | `yuanqi-shenkong.exe` + `yuanqi-gui.exe` + README | 解压后双击 `yuanqi-gui.exe` 打开图形界面，或在命令行运行 `yuanqi-shenkong.exe` / unzip, then double-click `yuanqi-gui.exe` for the GUI, or run `yuanqi-shenkong.exe` from a command prompt |
 
-图形界面 `yuanqi-gui` 提供与命令行相同的能力（隧道客户端、远程 shell、文件浏览、远程桌面查看），无需记命令。Linux 上远程桌面需要 X11 与 libXtst（见上文）。
+图形界面 `yuanqi-gui` 提供与命令行相同的能力（隧道客户端、远程 shell、文件浏览、远程桌面查看），无需记命令。界面上有分开的 **Client token** 与 **Operator token** 两个字段（都至少 32 字符），以及 shell / files / desktop 三个默认关闭的勾选框，与命令行的 `--enable-shell` / `--enable-files` / `--desktop` 对应。Linux 上远程桌面需要 X11 与 libXtst（见上文）。
 
-The GUI `yuanqi-gui` offers the same capabilities as the CLI (tunnel client, remote shell, file browsing, remote desktop viewing) without memorizing commands. On Linux, remote desktop needs X11 and libXtst (see above).
+The GUI `yuanqi-gui` offers the same capabilities as the CLI (tunnel client, remote shell, file browsing, remote desktop viewing) without memorizing commands. It has separate **Client token** and **Operator token** fields (both at least 32 characters) and shell / files / desktop checkboxes, all off by default, matching the CLI's `--enable-shell` / `--enable-files` / `--desktop`. On Linux, remote desktop needs X11 and libXtst (see above).
 
 ## 协议 · Protocol
 
@@ -249,30 +322,60 @@ The control channel carries length-prefixed frames (`u32 BE length`, `u8 type`, 
 | `0x30-0x3F` | 远程桌面（屏幕、键盘、鼠标）/ remote desktop (screen, keyboard, mouse) | 3 |
 | `0xF0-0xFF` | 保留 / reserved | — |
 
+转发流支持 TCP 半关闭：发送方关掉写端后仍能读到回复（HTTP/1.0 风格、管道式工具都靠这个），流在两个方向都结束后才关闭。
+
+Forwarded streams support TCP half-close: a sender that shuts down its write side can still read the reply (HTTP/1.0-style exchanges and piped tools rely on this); a stream closes only after both directions finish.
+
+## 连接与资源上限 · Connection and Resource Limits
+
+这些上限是内置的，用户能感知到的行为如下：
+
+These limits are built in; the behaviour you may notice:
+
+- 鉴权失败按来源 IP 限速：失败响应会被延迟（指数退避，最长 30 秒），反复失败会触发该 IP 的临时封禁（10 分钟内失败 10 次，封 10 分钟）。token 写错时连接会越来越慢、然后暂时连不上——先核对 token，别反复重试。
+- 并发连接上限：服务端全局 1024 条、每个来源 IP 32 条，超出的连接会被拒绝。
+- 空闲超时：服务端 60 秒没收到任何帧就断开连接；客户端 45 秒没收到任何帧（包括 Pong）就结束会话并自动重连。正常连接有 20 秒一次的 Ping 保活，不会误断。
+- 每台客户端的资源上限：转发 64 条、并发流 512 条、并发 shell 8 个、并发文件传输 8 个、桌面会话 4 个；超出的请求会被拒绝并说明原因。待处理的操作请求 120 秒过期。
+- 背压：慢消费者不会让内存无限增长。转发/文件/shell 数据在队列满时暂停读取来源；中继路径队列满时关闭那一条流或传输并记日志，控制通道本身不受影响；桌面只保留最新一帧，旧帧直接丢弃。
+- 同名客户端重复连接时，新连接会顶掉旧会话（日志里有警告）；配了每客户端 token 时，名字与凭证绑定，冒充不了。
+
+- Auth failures are rate-limited per source IP: failure responses are delayed (exponential backoff, up to 30 seconds), and repeated failures trigger a temporary ban of that IP (10 failures within 10 minutes bans it for 10 minutes). With a wrong token, connects get slower and then stop working for a while — check the token instead of retrying.
+- Concurrent connection caps: 1024 globally on the server, 32 per source IP; connections beyond that are refused.
+- Idle timeouts: the server drops a connection after 60 seconds without any frame; the client ends the session and reconnects after 45 seconds without any frame (Pong included). Healthy connections are kept alive by a Ping every 20 seconds and are not dropped.
+- Per-client resource caps: 64 forwards, 512 concurrent streams, 8 concurrent shell runs, 8 concurrent file transfers, 4 desktop sessions; requests beyond a cap are refused with a reason. Pending operator requests expire after 120 seconds.
+- Backpressure: a slow consumer cannot grow memory without bound. Forward/file/shell producers pause reading their source when the queue is full; on relay paths a full queue closes that one stream or transfer and logs it, leaving the control channel unaffected; desktop keeps only the latest frame and drops stale ones.
+- If a client reconnects under a name that is already connected, the new connection replaces the old session (logged as a warning); with per-client tokens the name is bound to the credential and cannot be impersonated.
+
 ## 路线图 · Roadmap
 
 - **第一阶段（已完成）：**TCP 端口转发、token 鉴权、自动重连、多转发、并发连接。
-- **第二阶段（已完成）：**远程 shell（Windows：cmd / PowerShell；Linux / macOS：sh）与文件访问（列目录 / 下载 / 上传），走同一条控制连接，带超时、输出上限、SHA-256 校验和受限文件根目录。
+- **第二阶段（已完成）：**远程 shell（Windows：cmd / PowerShell；Linux / macOS：sh）与文件访问（列目录 / 下载 / 上传），走同一条控制连接，带超时、输出上限、SHA-256 校验和受限文件根目录；两者在客户端默认关闭，分别用 `--enable-shell` / `--enable-files` 开启。
 - **第三阶段（已完成）：**远程桌面——看屏幕加键盘鼠标（见上文）。
 
 - **Phase 1 (done):** TCP port forwarding, token auth, auto-reconnect, multiple forwards, concurrent connections.
-- **Phase 2 (done):** remote shell (Windows: cmd / PowerShell; Linux / macOS: sh) and file access (list / download / upload) over the same control channel, with timeouts, output caps, SHA-256 verification, and a confined file root.
+- **Phase 2 (done):** remote shell (Windows: cmd / PowerShell; Linux / macOS: sh) and file access (list / download / upload) over the same control channel, with timeouts, output caps, SHA-256 verification, and a confined file root; both are off by default on the client and opted into with `--enable-shell` / `--enable-files`.
 - **Phase 3 (done):** remote desktop — screen viewing plus keyboard and mouse (see above).
 
 ## 安全说明 · Security Notes
 
-- **远程 shell 权限很大：拿到 token 的人可以在每一台已连接的客户端上执行命令、移动文件。**把 token 当 root 密码对待：够长、随机、不分享、不提交、泄露就轮换。服务端会记录每次操作请求。
-- 控制通道是明文 TCP。不要在没有防火墙的情况下把控制端口暴露到公网；把服务端放在你自己的访问控制之后，并使用足够长、随机的 token。
-- 控制通道的 TLS 还在计划中；在此之前，请把 token 当作共享密钥，而不是加密。
-- 绝不要把真实的 token、密钥或服务器地址提交到本仓库。放在本地配置文件中（见 `.gitignore`）或用命令行参数传入。
-- 文件访问限定在客户端的文件根目录内，但 shell 以客户端自身的权限运行——只把客户端连接到你信任的服务端，只把 token 交给信任这台机器的人。
+- **操作端 token 权限很大：拿到它的人可以在每一台已连接且开启了对应功能的客户端上执行命令、移动文件、看屏幕。**把两个 token 都当 root 密码对待：至少 32 字符、随机生成、互不相同、不分享、不提交、泄露就轮换。客户端 token 只够让一台机器作为隧道客户端连上来，不能拿来当操作端用；只转发端口的客户端如果没开 `--enable-shell` / `--enable-files` / `--desktop`，操作端对它什么远程功能都用不了。
+- 服务端没配置操作端 token 时操作端连不上；不需要远程控制就别配。需要更细的隔离时，用 `[server.client_tokens]` 给每台客户端独立 token（共享客户端 token 随之失效），用 `[server.client_ports]` 限定每台客户端能注册的远程端口；特权远程端口（小于 1024）默认拒绝。
+- 鉴权失败有限速和临时 IP 封禁，连接数有上限，但这只是减速带，不是替代强 token 的理由。
+- 控制通道是明文 TCP，TLS 还在计划中。不要在没有防火墙的情况下把控制端口暴露到公网；把服务端放在你自己的访问控制之后。token 只是鉴权凭证，不是加密——能截获流量的人能看到内容。
+- token 优先用环境变量（`YUANQI_TOKEN` / `YUANQI_OPERATOR_TOKEN`）或配置文件传，少写在命令行里（命令行参数对同机其他用户可能可见）。配置文件在 Unix 上请设为仅本人可读（`chmod 600`），组/其他用户可读时程序会警告。绝不要把真实的 token、密钥或服务器地址提交到本仓库。
+- 日志不记录 token、shell 命令文本、文件内容或桌面帧内容；客户端名、文件名进日志前会清洗控制字符。
+- 文件访问限定在客户端的文件根目录内，但 shell 以客户端自身的权限运行，工作目录就是文件根目录——只把客户端连接到你信任的服务端，只把操作端 token 交给信任这些机器的人。
 
-- **Remote shell is powerful: anyone holding the token can run commands and move files on every connected client.** Treat the token like a root password: long, random, never shared, never committed, rotated when it leaks. The server logs every operator request.
-- The control channel is plain TCP. Do not expose the control port to the open internet without a firewall; put the server behind your own access controls, and use a long random token.
-- TLS on the control channel is planned; until then, treat the token as a shared secret, not as encryption.
-- Never commit a real token, key, or server address to this repository. Keep them in a local config file (see `.gitignore`) or pass them as CLI flags.
-- File access is confined to the client's file root, but the shell runs with the client's own privileges — only connect a client to a server you trust, and only hand the token to people you trust with that machine.
+- **The operator token is powerful: anyone holding it can run commands, move files, and watch the screen on every connected client that has the matching feature enabled.** Treat both tokens like root passwords: at least 32 characters, randomly generated, different from each other, never shared, never committed, rotated when they leak. The client token only lets a machine connect as a tunnel client; it cannot be used as an operator credential. A forwarding-only client that never enabled `--enable-shell` / `--enable-files` / `--desktop` exposes no remote-control surface to operators at all.
+- With no operator token configured on the server, operators cannot connect; do not configure one if you do not need remote control. For finer isolation, give each client its own token via `[server.client_tokens]` (the shared client token then stops working) and restrict registerable remote ports via `[server.client_ports]`; privileged remote ports (below 1024) are refused by default.
+- Auth failures are rate-limited with temporary IP bans and connection counts are capped, but that is a speed bump, not a substitute for strong tokens.
+- The control channel is plain TCP; TLS is planned. Do not expose the control port to the open internet without a firewall; put the server behind your own access controls. A token is an auth credential, not encryption — anyone who can capture the traffic can read it.
+- Prefer passing tokens via the environment (`YUANQI_TOKEN` / `YUANQI_OPERATOR_TOKEN`) or a config file rather than the command line (command-line arguments may be visible to other users on the same machine). On Unix, keep config files owner-only (`chmod 600`); the program warns if they are group- or world-readable. Never commit a real token, key, or server address to this repository.
+- Logs never contain tokens, shell command text, file contents, or desktop frame contents; client names and file names are sanitized of control characters before logging.
+- File access is confined to the client's file root, but the shell runs with the client's own privileges, with the file root as its working directory — only connect a client to a server you trust, and only hand the operator token to people you trust with those machines.
 
 ## 许可证 · License
 
-MIT OR Apache-2.0.
+本软件按 PolyForm Noncommercial License 1.0.0 授权，仅限非商用；商用须事先取得微信公众号「元启深空」作者的书面同意。完整条款见仓库根目录的 LICENSE 文件。
+
+This software is licensed under the PolyForm Noncommercial License 1.0.0, for noncommercial use only. Commercial use requires prior written consent from the author of the WeChat Official Account 元启深空. See the LICENSE file in the repository root for the full terms.
