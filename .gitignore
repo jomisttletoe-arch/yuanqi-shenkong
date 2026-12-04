@@ -10,6 +10,14 @@ android/local.properties
 # Local config files may contain real tokens / server addresses — never commit them
 *.toml
 !Cargo.toml
+
+# TLS identity + trust material — generated certs/keys and pinned
+# fingerprints are per-deployment, never commit them
+yuanqi-server-cert.pem
+yuanqi-server-key.pem
+known_hosts.toml
+*.key
+*-key.pem
 .env
 *.env
 

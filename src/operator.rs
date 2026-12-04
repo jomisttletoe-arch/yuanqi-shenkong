@@ -1,6 +1,7 @@
 //! Operator side of 元启深空 (CLI commands).
 //!
-//! An operator connects to the server's control port, authenticates
+//! An operator connects to the server's TLS control port (see
+//! [`crate::tls`] for the trust rules), authenticates
 //! with the operator token, announces itself with OperatorHello, and
 //! then routes requests to a chosen tunnel client: run a shell
 //! command, list a directory, download a file, upload a file, watch
@@ -16,14 +17,13 @@
 //! more than one client connected, `--client` is required (audit
 //! H8): a command must never silently land on the wrong machine.
 
-use crate::client::{check_download_chunk, connect_any, random_suffix, IdGen, MAX_FILE_SIZE};
+use crate::client::{check_download_chunk, random_suffix, IdGen, MAX_FILE_SIZE};
 use crate::config::{sanitize_for_log, validate_token};
 use crate::desktop::{parse_keyspec, DesktopFormat};
-use crate::protocol::{
-    read_frame_counted, read_frame_limited_counted, ClientInfo, Frame, DATA_CHUNK_SIZE,
-};
-use crate::sink::{spawn_writer_with_stats, FrameSink};
+use crate::protocol::{read_frame, read_frame_limited, ClientInfo, Frame, DATA_CHUNK_SIZE};
+use crate::sink::{spawn_writer, FrameSink};
 use crate::stats::TrafficCounters;
+use crate::tls::{connect_tls, ClientReadHalf, ClientTlsOptions};
 use std::sync::Arc;
 use anyhow::{Context, Result};
 use sha2::{Digest, Sha256};
@@ -42,19 +42,36 @@ const MAX_DESKTOP_TOTAL_BYTES: u64 = 512 * 1024 * 1024;
 
 /// A live operator connection.
 struct OperatorConn {
-    reader: tokio::net::tcp::OwnedReadHalf,
+    reader: ClientReadHalf,
     sink: FrameSink,
     ids: IdGen,
-    /// Wire bytes up/down on this connection (logged at debug).
+    /// TLS ciphertext bytes up/down on this connection.
     stats: Arc<TrafficCounters>,
 }
 
-async fn connect_operator(server: &str, token: &str) -> Result<OperatorConn> {
+impl Drop for OperatorConn {
+    fn drop(&mut self) {
+        let snap = self.stats.snapshot();
+        tracing::debug!(
+            "operator connection closed: {} bytes up, {} bytes down (TLS ciphertext)",
+            snap.up_bytes,
+            snap.down_bytes
+        );
+    }
+}
+
+async fn connect_operator(
+    server: &str,
+    token: &str,
+    tls: &ClientTlsOptions,
+) -> Result<OperatorConn> {
     validate_token(token, "operator token")?;
-    let stream = connect_any(server).await?;
-    let (mut reader, writer) = stream.into_split();
     let stats = TrafficCounters::new();
-    let (sink, _writer_task) = spawn_writer_with_stats(writer, Some(stats.clone()));
+    // TLS + trust verification complete before the token is sent.
+    let (stream, _peer, tls_info) = connect_tls(server, tls, Some(stats.clone())).await?;
+    tracing::info!("connected to {} over {}", server, tls_info);
+    let (mut reader, writer) = tokio::io::split(stream);
+    let (sink, _writer_task) = spawn_writer(writer);
     sink.send_control(Frame::AuthRequest {
         token: token.to_string(),
     })
@@ -62,16 +79,13 @@ async fn connect_operator(server: &str, token: &str) -> Result<OperatorConn> {
     .map_err(|_| anyhow::anyhow!("control writer gone"))?;
     let auth = timeout(
         Duration::from_secs(10),
-        read_frame_limited_counted(&mut reader, 64 * 1024),
+        read_frame_limited(&mut reader, 64 * 1024),
     )
     .await
     .context("timed out waiting for auth response")??;
-    if let Some((_frame, bytes)) = &auth {
-        stats.add_down(*bytes as u64);
-    }
     match auth {
-        Some((Frame::AuthResponse { ok: true, .. }, _)) => {}
-        Some((Frame::AuthResponse { ok: false, message }, _)) => {
+        Some(Frame::AuthResponse { ok: true, .. }) => {}
+        Some(Frame::AuthResponse { ok: false, message }) => {
             anyhow::bail!("server rejected auth: {}", sanitize_for_log(&message));
         }
         _ => anyhow::bail!("server sent an unexpected frame during auth"),
@@ -104,18 +118,15 @@ where
         if remaining.is_zero() {
             anyhow::bail!("timed out waiting for {}", what);
         }
-        let frame = timeout(remaining, read_frame_counted(&mut conn.reader))
+        let frame = timeout(remaining, read_frame(&mut conn.reader))
             .await
             .map_err(|_| anyhow::anyhow!("timed out waiting for {}", what))?
             .with_context(|| format!("failed to read {}", what))?;
-        if let Some((_frame, bytes)) = &frame {
-            conn.stats.add_down(*bytes as u64);
-        }
         match frame {
-            Some((Frame::Ping, _)) => {
+            Some(Frame::Ping) => {
                 let _ = conn.sink.send_control(Frame::Pong).await;
             }
-            Some((f, _)) if pred(&f) => return Ok(f),
+            Some(f) if pred(&f) => return Ok(f),
             Some(_) => continue, // unrelated frame; keep waiting
             None => anyhow::bail!("server closed the connection"),
         }
@@ -302,6 +313,7 @@ fn quote_cmd_arg(arg: &str) -> String {
 pub async fn run_shell_cmd(
     server: &str,
     token: &str,
+    tls: &ClientTlsOptions,
     selector: &Option<String>,
     shell: &str,
     timeout_secs: u32,
@@ -311,7 +323,7 @@ pub async fn run_shell_cmd(
         anyhow::bail!("no command given (put it after `--`)");
     }
     let command = quote_argv(shell, command);
-    let mut conn = connect_operator(server, token).await?;
+    let mut conn = connect_operator(server, token, tls).await?;
     let client_id = resolve_client(&mut conn, selector).await?;
     let session_id = conn.ids.next_id();
     conn.sink
@@ -367,8 +379,12 @@ pub async fn run_shell_cmd(
 }
 
 /// List the clients currently connected to the server.
-pub async fn run_list_clients(server: &str, token: &str) -> Result<()> {
-    let mut conn = connect_operator(server, token).await?;
+pub async fn run_list_clients(
+    server: &str,
+    token: &str,
+    tls: &ClientTlsOptions,
+) -> Result<()> {
+    let mut conn = connect_operator(server, token, tls).await?;
     conn.sink
         .send_control(Frame::ListClients)
         .await
@@ -404,10 +420,11 @@ pub async fn run_list_clients(server: &str, token: &str) -> Result<()> {
 pub async fn run_ls(
     server: &str,
     token: &str,
+    tls: &ClientTlsOptions,
     selector: &Option<String>,
     path: &str,
 ) -> Result<()> {
-    let mut conn = connect_operator(server, token).await?;
+    let mut conn = connect_operator(server, token, tls).await?;
     let client_id = resolve_client(&mut conn, selector).await?;
     let request_id = conn.ids.next_id();
     conn.sink
@@ -516,6 +533,7 @@ pub(crate) async fn rename_replace(temp: &Path, local: &Path) -> Result<()> {
 pub async fn run_download(
     server: &str,
     token: &str,
+    tls: &ClientTlsOptions,
     selector: &Option<String>,
     remote: &str,
     local: Option<&str>,
@@ -528,7 +546,7 @@ pub async fn run_download(
                 .ok_or_else(|| anyhow::anyhow!("bad remote path {:?}", remote))?,
         ),
     };
-    let mut conn = connect_operator(server, token).await?;
+    let mut conn = connect_operator(server, token, tls).await?;
     let client_id = resolve_client(&mut conn, selector).await?;
     let request_id = conn.ids.next_id();
     let (temp_path, temp_file) = create_temp_file(&local_path).await?;
@@ -643,6 +661,7 @@ async fn download_inner(
 pub async fn run_upload(
     server: &str,
     token: &str,
+    tls: &ClientTlsOptions,
     selector: &Option<String>,
     local: &str,
     remote: Option<&str>,
@@ -678,7 +697,7 @@ pub async fn run_upload(
     let mut sha256 = [0u8; 32];
     sha256.copy_from_slice(hasher.finalize().as_slice());
 
-    let mut conn = connect_operator(server, token).await?;
+    let mut conn = connect_operator(server, token, tls).await?;
     let client_id = resolve_client(&mut conn, selector).await?;
     let request_id = conn.ids.next_id();
     let deadline = Instant::now() + TRANSFER_DEADLINE;
@@ -827,6 +846,7 @@ fn seq_is_newer(seq: u32, last: u32) -> bool {
 pub async fn run_desktop(
     server: &str,
     token: &str,
+    tls: &ClientTlsOptions,
     selector: &Option<String>,
     fps: u8,
     quality: u8,
@@ -844,7 +864,7 @@ pub async fn run_desktop(
         .map(|s| parse_scripted_input(s))
         .collect::<Result<Vec<_>>>()?;
 
-    let mut conn = connect_operator(server, token).await?;
+    let mut conn = connect_operator(server, token, tls).await?;
     let client_id = resolve_client(&mut conn, selector).await?;
     let session_id = conn.ids.next_id();
     conn.sink

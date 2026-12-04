@@ -2,7 +2,7 @@
 name = "yuanqi-shenkong"
 version = "0.1.0"
 edition = "2021"
-description = "元启深空 (Yuanqi Shenkong): a self-contained intranet penetration (tunnel) tool. One binary, server and client modes, plain TCP control channel with multiplexed data streams."
+description = "元启深空 (Yuanqi Shenkong): a self-contained intranet penetration (tunnel) tool. One binary, server and client modes, TLS control channel with multiplexed data streams."
 license = "PolyForm-Noncommercial-1.0.0"
 
 [[bin]]
@@ -41,6 +41,20 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"], optional = tr
 jpeg-encoder = "0.6"
 # TCP keepalive socket options (server/client liveness).
 socket2 = "0.6"
+# TLS for the control channel. rustls + ring: pure-Rust protocol
+# implementation, no OpenSSL/native TLS dependency, and ring
+# cross-compiles for the Windows GNU target. Default features are
+# off so the aws-lc-rs provider (and its C build) stays out.
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12", "logging"] }
+# Self-signed server identity generation (ECDSA P-256 via ring).
+rcgen = { version = "0.14", default-features = false, features = ["pem", "ring"] }
+# PEM parsing for supplied cert/key/CA files.
+rustls-pemfile = "2"
+# Mozilla root store for CA-verified server certificates.
+webpki-roots = "1"
+# OS config directory for the default known-hosts file.
+dirs = "6"
 
 [target.'cfg(unix)'.dependencies]
 # Process-group management for shell runs (setsid / killpg).

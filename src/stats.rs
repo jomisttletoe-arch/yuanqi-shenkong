@@ -1,12 +1,13 @@
 //! Traffic counters and bounded rate history.
 //!
-//! Every control connection can carry an `Arc<TrafficCounters>`:
-//! the frame writer adds the wire bytes it wrote (`up`, from this
-//! endpoint's point of view) and the read loop adds the wire bytes
-//! it read (`down`). Counting is two relaxed atomic adds per frame
-//! — no locks, no allocation, and it never touches the bounded
-//! frame channels, so the backpressure design in [`crate::sink`]
-//! is unchanged.
+//! Every control connection can carry an `Arc<TrafficCounters>`.
+//! Counting happens at the raw TCP socket, below TLS (see
+//! [`crate::tls::CountingStream`]): `up` is ciphertext bytes written
+//! to the peer and `down` is ciphertext bytes read, handshake and
+//! record overhead included, each byte counted exactly once. It is
+//! two relaxed atomic adds per socket read/write — no locks, no
+//! allocation, and it never touches the bounded frame channels, so
+//! the backpressure design in [`crate::sink`] is unchanged.
 //!
 //! A counter may have a parent: adds propagate to it. The server
 //! uses that for a process-wide total (parent) fed by one counter
@@ -24,9 +25,9 @@ use std::sync::Arc;
 /// Cumulative byte totals for one connection (or an aggregate).
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct TrafficSnapshot {
-    /// Bytes written to the peer (length prefix + payload).
+    /// Ciphertext bytes written to the peer's socket.
     pub up_bytes: u64,
-    /// Bytes read from the peer (length prefix + payload).
+    /// Ciphertext bytes read from the peer's socket.
     pub down_bytes: u64,
 }
 

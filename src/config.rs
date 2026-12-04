@@ -8,6 +8,12 @@
 //! ```toml
 //! [server]
 //! listen = "0.0.0.0:7000"
+//! # TLS identity: omit tls_cert/tls_key to load-or-generate a
+//! # persistent self-signed identity in tls_cert_dir (default ".").
+//! # tls_cert = "fullchain.pem"
+//! # tls_key = "privkey.pem"
+//! # tls_cert_dir = "."
+//! # tls_names = ["example.com"]
 //! token = "YOUR-SECRET-CLIENT-TOKEN-AT-LEAST-32-CHARS"
 //! operator_token = "YOUR-SECRET-OPERATOR-TOKEN-AT-LEAST-32"
 //! bind = "0.0.0.0"
@@ -25,6 +31,12 @@
 //!
 //! [client]
 //! server = "example.com:7000"
+//! # TLS trust: pin the server fingerprint, or confirm it on first
+//! # use (stored in tls_known_hosts), or verify against a CA file.
+//! # tls_fingerprint = "SHA256:AA:BB:..."
+//! # tls_known_hosts = "known_hosts.toml"
+//! # tls_ca_cert = "ca.pem"
+//! # tls_server_name = "example.com"
 //! token = "YOUR-SECRET-CLIENT-TOKEN-AT-LEAST-32-CHARS"
 //! forward = ["8080:127.0.0.1:80", "2222:127.0.0.1:22"]
 //! enable_shell = false
@@ -32,6 +44,8 @@
 //!
 //! [operator]
 //! server = "example.com:7000"
+//! # tls_fingerprint / tls_known_hosts / tls_ca_cert /
+//! # tls_server_name work here exactly as in [client].
 //! operator_token = "YOUR-SECRET-OPERATOR-TOKEN-AT-LEAST-32"
 //! ```
 //!
@@ -149,6 +163,16 @@ pub struct ServerSection {
     /// Per-client remote-port allowlist, name -> ports.
     #[serde(default)]
     pub client_ports: HashMap<String, Vec<u16>>,
+    /// TLS certificate chain PEM (leaf first). Must be set together
+    /// with `tls_key`; omit both for the generated identity.
+    pub tls_cert: Option<String>,
+    /// TLS private key PEM. Must be set together with `tls_cert`.
+    pub tls_key: Option<String>,
+    /// Directory holding the generated identity
+    /// (`yuanqi-server-cert.pem` / `yuanqi-server-key.pem`).
+    pub tls_cert_dir: Option<String>,
+    /// Extra SANs (DNS names or IPs) for a generated identity.
+    pub tls_names: Option<Vec<String>>,
 }
 
 #[derive(Deserialize, Default)]
@@ -167,6 +191,14 @@ pub struct ClientSection {
     pub enable_shell: Option<bool>,
     /// Opt in to serving remote file requests (default off).
     pub enable_files: Option<bool>,
+    /// Pinned server TLS fingerprint (`SHA256:AA:BB:...`).
+    pub tls_fingerprint: Option<String>,
+    /// Known-hosts file for confirmed-first-use pins.
+    pub tls_known_hosts: Option<String>,
+    /// Custom CA bundle PEM for strict chain+name verification.
+    pub tls_ca_cert: Option<String>,
+    /// Name to verify the server certificate against.
+    pub tls_server_name: Option<String>,
 }
 
 /// Shared by the operator subcommands (shell, clients, ls, download,
@@ -179,6 +211,14 @@ pub struct OperatorSection {
     pub operator_token: Option<String>,
     /// Legacy name for the operator token; `operator_token` wins.
     pub token: Option<String>,
+    /// Pinned server TLS fingerprint (`SHA256:AA:BB:...`).
+    pub tls_fingerprint: Option<String>,
+    /// Known-hosts file for confirmed-first-use pins.
+    pub tls_known_hosts: Option<String>,
+    /// Custom CA bundle PEM for strict chain+name verification.
+    pub tls_ca_cert: Option<String>,
+    /// Name to verify the server certificate against.
+    pub tls_server_name: Option<String>,
 }
 
 // Manual Debug impls: config sections hold tokens, and a stray `{:?}`
@@ -211,6 +251,10 @@ impl fmt::Debug for ServerSection {
             .field("allow_privileged_ports", &self.allow_privileged_ports)
             .field("client_tokens", &format_args!("<{} entries>", self.client_tokens.len()))
             .field("client_ports", &self.client_ports)
+            .field("tls_cert", &self.tls_cert)
+            .field("tls_key", &self.tls_key)
+            .field("tls_cert_dir", &self.tls_cert_dir)
+            .field("tls_names", &self.tls_names)
             .finish()
     }
 }
@@ -229,6 +273,10 @@ impl fmt::Debug for ClientSection {
             .field("desktop_format", &self.desktop_format)
             .field("enable_shell", &self.enable_shell)
             .field("enable_files", &self.enable_files)
+            .field("tls_fingerprint", &self.tls_fingerprint)
+            .field("tls_known_hosts", &self.tls_known_hosts)
+            .field("tls_ca_cert", &self.tls_ca_cert)
+            .field("tls_server_name", &self.tls_server_name)
             .finish()
     }
 }
@@ -239,6 +287,10 @@ impl fmt::Debug for OperatorSection {
             .field("server", &self.server)
             .field("operator_token", &redacted(self.operator_token.is_some()))
             .field("token", &redacted(self.token.is_some()))
+            .field("tls_fingerprint", &self.tls_fingerprint)
+            .field("tls_known_hosts", &self.tls_known_hosts)
+            .field("tls_ca_cert", &self.tls_ca_cert)
+            .field("tls_server_name", &self.tls_server_name)
             .finish()
     }
 }
@@ -383,15 +435,23 @@ mod tests {
     fn unknown_config_fields_rejected() {
         let bad = "[client]\nenable_shel = true\n";
         assert!(toml::from_str::<FileConfig>(bad).is_err());
-        let good = "[server]\noperator_token = \"x\"\nallow_privileged_ports = true\n\
+        let good = "[server]\ntls_cert_dir = \".\"\ntls_names = [\"example.com\"]\noperator_token = \"x\"\nallow_privileged_ports = true\n\
                     [server.client_tokens]\noffice = \"y\"\n\
                     [server.client_ports]\noffice = [8080]\n\
-                    [client]\nenable_shell = true\nenable_files = true\n\
+                    [client]\nenable_shell = true\nenable_files = true\ntls_fingerprint = \"SHA256:AA\"\ntls_server_name = \"example.com\"\n\
                     [operator]\noperator_token = \"z\"\n";
         let cfg: FileConfig = toml::from_str(good).unwrap();
         assert_eq!(cfg.server.as_ref().unwrap().client_tokens.len(), 1);
         assert_eq!(cfg.server.as_ref().unwrap().client_ports["office"], vec![8080]);
         assert_eq!(cfg.client.as_ref().unwrap().enable_shell, Some(true));
+        assert_eq!(
+            cfg.client.as_ref().unwrap().tls_server_name.as_deref(),
+            Some("example.com")
+        );
+        assert_eq!(
+            cfg.server.as_ref().unwrap().tls_names.as_deref(),
+            Some(&["example.com".to_string()][..])
+        );
     }
 
     #[test]

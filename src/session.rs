@@ -9,6 +9,11 @@
 //! (see `protocol.rs`); nothing about the wire format is duplicated
 //! or reimplemented here.
 //!
+//! The connection is TLS with the trust rules in [`crate::tls`];
+//! the caller supplies [`ClientTlsOptions`] including the first-use
+//! prompt callback (a GUI dialog), and [`SessionEvent::Connected`]
+//! reports what was verified.
+//!
 //! Usage: `connect()` returns a handle plus an event receiver. The
 //! handle's methods are fire-and-forget: they queue a request and
 //! return immediately, and the matching event (carrying the request
@@ -24,15 +29,14 @@
 //! file + rename (audit H10). Every pending request has a deadline
 //! and expires with a failure event instead of hanging forever.
 
-use crate::client::{check_download_chunk, connect_any, random_u32, IdGen, MAX_FILE_SIZE};
+use crate::client::{check_download_chunk, random_u32, IdGen, MAX_FILE_SIZE};
 use crate::config::{sanitize_for_log, validate_token};
 use crate::desktop::DesktopFormat;
 use crate::operator::{create_temp_file, rename_replace};
-use crate::protocol::{
-    read_frame_counted, read_frame_limited_counted, ClientInfo, FileEntry, Frame, DATA_CHUNK_SIZE,
-};
-use crate::sink::{spawn_writer_with_stats, FrameSink};
+use crate::protocol::{read_frame, read_frame_limited, ClientInfo, FileEntry, Frame, DATA_CHUNK_SIZE};
+use crate::sink::{spawn_writer, FrameSink};
 use crate::stats::{TrafficCounters, TrafficSnapshot};
+use crate::tls::{connect_tls, ClientTlsOptions, TlsConnectionInfo};
 use anyhow::Result;
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
@@ -54,8 +58,10 @@ const TRANSFER_DEADLINE: Duration = Duration::from_secs(600);
 /// Everything the session can report back to the GUI.
 #[derive(Debug)]
 pub enum SessionEvent {
-    /// The control connection is up and authenticated.
-    Connected,
+    /// The TLS control connection is up and authenticated.
+    /// `tls` says what was verified (fingerprint, trust method,
+    /// protocol version) for display in the UI.
+    Connected { tls: TlsConnectionInfo },
     /// The control connection is gone: `reason` says why. After this
     /// event no further events arrive on this receiver.
     Disconnected(String),
@@ -240,6 +246,7 @@ struct DesktopState {
 pub struct OperatorSession {
     cmd_tx: mpsc::Sender<SessionCmd>,
     stats: Arc<TrafficCounters>,
+    tls_info: TlsConnectionInfo,
 }
 
 impl OperatorSession {
@@ -257,8 +264,14 @@ impl OperatorSession {
         }
     }
 
-    /// Cumulative wire bytes up/down on this session's control
-    /// connection (for the GUI traffic graph).
+    /// What TLS verification established for this session
+    /// (fingerprint, trust method, protocol version).
+    pub fn tls_info(&self) -> &TlsConnectionInfo {
+        &self.tls_info
+    }
+
+    /// Cumulative TLS ciphertext bytes up/down on this session's
+    /// control connection (for the GUI traffic graph).
     pub fn traffic(&self) -> TrafficSnapshot {
         self.stats.snapshot()
     }
@@ -396,29 +409,34 @@ impl OperatorSession {
 }
 
 /// Open an operator connection to `server` and authenticate with
-/// `token` (the operator token). DNS lookup has a 10 s timeout and
-/// every resolved address is tried (audit M9/M10). Returns the
-/// session handle and the bounded event receiver.
+/// `token` (the operator token). TLS trust is verified under
+/// `tls` before the token is sent; a first-use prompt in `tls`
+/// runs before auth as well. DNS lookup has a 10 s timeout and
+/// every resolved address is tried for the TCP connect. Returns
+/// the session handle and the bounded event receiver.
 pub async fn connect(
     server: &str,
     token: &str,
+    tls: ClientTlsOptions,
 ) -> Result<(OperatorSession, mpsc::Receiver<SessionEvent>)> {
-    connect_with_stats(server, token, TrafficCounters::new()).await
+    connect_with_stats(server, token, tls, TrafficCounters::new()).await
 }
 
 /// Like [`connect`], but traffic on the control connection is
 /// counted into `stats` (the GUI passes counters it keeps across
 /// reconnects so totals and the rate graph survive a server
-/// restart).
+/// restart). Counting is TLS ciphertext at the socket.
 pub async fn connect_with_stats(
     server: &str,
     token: &str,
+    tls: ClientTlsOptions,
     stats: Arc<TrafficCounters>,
 ) -> Result<(OperatorSession, mpsc::Receiver<SessionEvent>)> {
     validate_token(token, "operator token")?;
-    let stream = connect_any(server).await?;
-    let (mut reader, writer) = stream.into_split();
-    let (sink, _writer_task) = spawn_writer_with_stats(writer, Some(stats.clone()));
+    let (stream, _peer, tls_info) = connect_tls(server, &tls, Some(stats.clone())).await?;
+    tracing::info!("operator connected to {} over {}", server, tls_info);
+    let (mut reader, writer) = tokio::io::split(stream);
+    let (sink, _writer_task) = spawn_writer(writer);
     sink.send_control(Frame::AuthRequest {
         token: token.to_string(),
     })
@@ -426,16 +444,13 @@ pub async fn connect_with_stats(
     .map_err(|_| anyhow::anyhow!("control writer gone"))?;
     let auth = timeout(
         Duration::from_secs(10),
-        read_frame_limited_counted(&mut reader, 64 * 1024),
+        read_frame_limited(&mut reader, 64 * 1024),
     )
     .await
     .map_err(|_| anyhow::anyhow!("timed out waiting for auth response"))??;
-    if let Some((_frame, bytes)) = &auth {
-        stats.add_down(*bytes as u64);
-    }
     match auth {
-        Some((Frame::AuthResponse { ok: true, .. }, _)) => {}
-        Some((Frame::AuthResponse { ok: false, message }, _)) => {
+        Some(Frame::AuthResponse { ok: true, .. }) => {}
+        Some(Frame::AuthResponse { ok: false, message }) => {
             anyhow::bail!("server rejected auth: {}", sanitize_for_log(&message));
         }
         _ => anyhow::bail!("server sent an unexpected frame during auth"),
@@ -455,17 +470,14 @@ pub async fn connect_with_stats(
     {
         let slot = desktop_slot.clone();
         let notify = desktop_notify.clone();
-        let reader_stats = stats.clone();
         tokio::spawn(async move {
             loop {
-                match read_frame_counted(&mut reader).await {
-                    Ok(Some((frame @ Frame::DesktopFrame { .. }, bytes))) => {
-                        reader_stats.add_down(bytes as u64);
+                match read_frame(&mut reader).await {
+                    Ok(Some(frame @ Frame::DesktopFrame { .. })) => {
                         *slot.lock().unwrap() = Some(frame);
                         notify.notify_one();
                     }
-                    Ok(Some((frame, bytes))) => {
-                        reader_stats.add_down(bytes as u64);
+                    Ok(Some(frame)) => {
                         if incoming_tx.send(Incoming::Frame(frame)).await.is_err() {
                             break;
                         }
@@ -491,8 +503,16 @@ pub async fn connect_with_stats(
         desktop_notify,
         sink,
         event_tx,
+        tls_info.clone(),
     ));
-    Ok((OperatorSession { cmd_tx, stats }, event_rx))
+    Ok((
+        OperatorSession {
+            cmd_tx,
+            stats,
+            tls_info,
+        },
+        event_rx,
+    ))
 }
 
 /// Send a critical event, awaiting channel capacity (bounded
@@ -524,6 +544,7 @@ async fn dispatcher(
     desktop_notify: Arc<Notify>,
     sink: FrameSink,
     event_tx: mpsc::Sender<SessionEvent>,
+    tls_info: TlsConnectionInfo,
 ) {
     let mut ids = IdGen::new();
     // session_id -> total deadline for the run's exit.
@@ -539,7 +560,7 @@ async fn dispatcher(
     let mut tick = tokio::time::interval(Duration::from_millis(250));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
-    send_event(&event_tx, SessionEvent::Connected).await;
+    send_event(&event_tx, SessionEvent::Connected { tls: tls_info }).await;
 
     'main: loop {
         // Flush a coalesced desktop frame if the GUI has room.
