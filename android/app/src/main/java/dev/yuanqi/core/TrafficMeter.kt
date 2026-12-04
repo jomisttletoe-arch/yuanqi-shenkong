@@ -2,9 +2,12 @@
 //
 // Original code written for this project. Byte counters for the live
 // traffic graph: each connection (tunnel client, operator) owns one
-// meter and wraps its socket streams, so every wire byte — frame
-// headers included — is counted exactly once, in bulk, at the stream
-// boundary. Counting is one atomic add per read/write call (frames are
+// meter and wraps its TLS socket streams, so every application byte —
+// frame headers included — is counted exactly once, in bulk, at the
+// stream boundary. Because the wrapping sits on the SSLSocket streams,
+// the counts are decrypted frame (plaintext) bytes, not TLS ciphertext:
+// handshake bytes and per-record TLS overhead are not counted.
+// Counting is one atomic add per read/write call (frames are
 // up to 32 KiB chunks), never per byte, and the counters are two longs:
 // memory use does not grow with traffic.
 //
@@ -18,7 +21,10 @@ import java.io.InputStream
 import java.io.OutputStream
 import java.util.concurrent.atomic.AtomicLong
 
-/** Cumulative uploaded/downloaded wire bytes for one connection. */
+/**
+ * Cumulative uploaded/downloaded frame bytes for one connection
+ * (decrypted plaintext over the TLS control channel, headers included).
+ */
 class TrafficMeter {
     private val up = AtomicLong(0)
     private val down = AtomicLong(0)

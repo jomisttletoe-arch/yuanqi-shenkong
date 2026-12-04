@@ -1,5 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- Connect tab: status first, then server + the two split tokens,
+<!-- Connect tab: status first, then server, the TLS card (encryption
+     status, fingerprint, optional expected fingerprint, saved pin,
+     forget action — surfaced, not buried), the two split tokens,
      forwards, the opt-in serving switches (default off), one big
      connect button, one-tap shortcuts, and the log. -->
 <ScrollView xmlns:android="http://schemas.android.com/apk/res/android"
@@ -84,6 +86,87 @@
             android:hint="example.com:7000"
             android:importantForAutofill="no"
             android:inputType="textUri" />
+
+        <TextView
+            style="@style/YsSection"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:text="TLS 加密（与服务器的连接）" />
+
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:background="@drawable/bg_card"
+            android:orientation="vertical"
+            android:padding="14dp">
+
+            <TextView
+                android:id="@+id/text_tls_status"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:text="与服务器的连接始终走 TLS 加密，没有明文模式。证书是 CA 签发的会自动验证；自签名证书首次连接时会弹窗让你核对指纹。"
+                android:textColor="@color/ys_text"
+                android:textSize="14sp" />
+
+            <TextView
+                android:id="@+id/text_tls_fingerprint"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="8dp"
+                android:fontFamily="monospace"
+                android:text="服务器指纹：尚未取得（连接后显示）"
+                android:textColor="@color/ys_cyan"
+                android:textIsSelectable="true"
+                android:textSize="12sp" />
+
+            <TextView
+                style="@style/YsLabel"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="预期指纹（可选）" />
+
+            <EditText
+                android:id="@+id/edit_expected_fingerprint"
+                style="@style/YsInput"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:fontFamily="monospace"
+                android:hint="SHA256:AA:BB:CC:…（服务器启动时打印的指纹）"
+                android:importantForAutofill="no"
+                android:inputType="text"
+                android:textSize="13sp" />
+
+            <TextView
+                style="@style/YsHint"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="填了就必须和服务器证书完全一致，对不上直接拒绝、令牌不发出。不填也可以：CA 证书自动验证，自签名证书首次连接弹窗核对、确认后保存。" />
+
+            <TextView
+                android:id="@+id/text_saved_fingerprint"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="10dp"
+                android:fontFamily="monospace"
+                android:text="已保存指纹：无"
+                android:textColor="@color/ys_text_muted"
+                android:textIsSelectable="true"
+                android:textSize="12sp" />
+
+            <Button
+                android:id="@+id/button_forget_fingerprint"
+                style="@style/YsButtonGhost"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="8dp"
+                android:text="忘记已保存指纹" />
+
+            <TextView
+                style="@style/YsHint"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="只在确认服务器换了证书时才忘记。忘记后下次连接会重新核对指纹；预期指纹一栏也会一并清空。" />
+        </LinearLayout>
 
         <TextView
             style="@style/YsLabel"

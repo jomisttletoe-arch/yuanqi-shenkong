@@ -12,13 +12,23 @@
 // to the main thread. Credentials are split: the tunnel client
 // presents the client token, the operator presents the operator
 // token, and serving shell/files from this phone is opt-in.
+//
+// Both control connections are TLS-only (core Tls.kt). This activity
+// supplies the trust plumbing: pins/expected fingerprint from
+// SessionState, the first-use fingerprint confirmation dialog (which
+// blocks the connecting background thread until the user decides, with
+// a timeout and rejection on destroy), and the fingerprint-mismatch
+// dialog (close-only: there is no connect-through button).
 
 package dev.yuanqi.app
 
+import android.graphics.Typeface
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.view.View
+import android.widget.TextView
+import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
 import androidx.fragment.app.Fragment
@@ -27,10 +37,24 @@ import dev.yuanqi.core.ConnState
 import dev.yuanqi.core.MIN_TOKEN_CHARS
 import dev.yuanqi.core.OperatorClient
 import dev.yuanqi.core.ServeOptions
+import dev.yuanqi.core.TlsException
+import dev.yuanqi.core.TlsFingerprintMismatchException
+import dev.yuanqi.core.TlsInvalidFingerprintException
+import dev.yuanqi.core.TlsOptions
+import dev.yuanqi.core.TlsPromptReason
+import dev.yuanqi.core.TlsPromptRequest
+import dev.yuanqi.core.TlsTrustMethod
+import dev.yuanqi.core.TlsTrustPrompt
 import dev.yuanqi.core.TunnelClient
+import dev.yuanqi.core.normalizeEndpoint
+import dev.yuanqi.core.parseFingerprint
 import java.io.File
 import java.io.IOException
 import java.util.Locale
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.locks.ReentrantLock
 
 class MainActivity : AppCompatActivity() {
 
@@ -39,6 +63,27 @@ class MainActivity : AppCompatActivity() {
 
     private lateinit var binding: ActivityMainBinding
     private var currentTag: String = TAB_CONNECT
+
+    // -- TLS prompt plumbing ----------------------------------------------
+    // One confirmation dialog at a time (the core already deduplicates
+    // simultaneous prompts for the same endpoint+fingerprint, so tunnel
+    // and operator never ask twice at once). The connecting background
+    // thread blocks on the latch; timeout, dismissal, and activity
+    // destruction all resolve as rejection.
+    private val tlsDialogLock = ReentrantLock()
+
+    @Volatile
+    private var pendingTlsDecision: AtomicBoolean? = null
+
+    @Volatile
+    private var pendingTlsLatch: CountDownLatch? = null
+
+    @Volatile
+    private var tlsDialog: AlertDialog? = null
+
+    /** Key of the mismatch dialog currently shown, to avoid stacking. */
+    @Volatile
+    private var mismatchDialogKey: String? = null
 
     // -- traffic sampling (1s tick, bounded history in SessionState) -----
     private val tickHandler = Handler(Looper.getMainLooper())
@@ -85,6 +130,11 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
+        // A pending first-use confirmation resolves as rejection, so
+        // the blocked connecting thread fails before sending any token.
+        rejectPendingTlsPrompt()
+        tlsDialog?.dismiss()
+        tlsDialog = null
         state.tunnel?.stop()
         state.tunnel = null
         state.operator?.disconnect()
@@ -112,6 +162,232 @@ class MainActivity : AppCompatActivity() {
         binding.tabDesktop.isSelected = tag == TAB_DESKTOP
     }
 
+    // -- TLS trust plumbing ---------------------------------------------------
+
+    /**
+     * TLS options for one role ("tunnel" / "operator") against the
+     * current server settings: pins and the expected fingerprint come
+     * from SessionState (per normalized endpoint), first-use
+     * confirmation is this activity's dialog.
+     */
+    private fun tlsOptions(role: String, host: String, port: Int): TlsOptions {
+        val endpoint = normalizeEndpoint(host, port)
+        val expected = state.expectedFingerprintFor(endpoint).trim()
+        if (expected.isNotEmpty()) {
+            try {
+                parseFingerprint(expected)
+            } catch (e: TlsInvalidFingerprintException) {
+                throw IllegalArgumentException(
+                    "预期指纹格式不对：要填服务器打印的 SHA256:AA:BB:... 形式，" +
+                        "或者清空这一栏，首次连接时在弹窗里核对"
+                )
+            }
+        }
+        return TlsOptions(
+            pinStore = state,
+            expectedFingerprint = expected.ifEmpty { null },
+            prompt = object : TlsTrustPrompt {
+                override fun confirmFirstUse(request: TlsPromptRequest): Boolean =
+                    confirmTlsFirstUse(request)
+            },
+            onTlsInfo = { info ->
+                state.tlsInfo = info
+                state.tlsRole = role
+                state.appendLog(
+                    "TLS ${info.protocol} to ${info.endpoint} " +
+                        "(${tlsMethodLabel(info.trustMethod)}, ${info.shortFingerprint()})"
+                )
+                runOnUiThread { refreshChrome() }
+            }
+        )
+    }
+
+    /** Chinese label for a trust method, shared with the Connect tab. */
+    fun tlsMethodLabel(method: TlsTrustMethod): String = when (method) {
+        TlsTrustMethod.CA -> "CA 证书已验证"
+        TlsTrustMethod.PINNED -> "已保存指纹一致"
+        TlsTrustMethod.EXPECTED_FINGERPRINT -> "与预期指纹一致"
+        TlsTrustMethod.TOFU_APPROVED -> "首次连接已确认指纹"
+    }
+
+    /**
+     * First-use confirmation, called on a connecting background thread:
+     * shows the dialog on the UI thread and blocks until the user
+     * decides. Timeout ([TLS_PROMPT_TIMEOUT_MS]), dismissal, a
+     * finishing/destroyed activity, or another dialog hogging the lock
+     * past the timeout all return false (reject, no token sent).
+     */
+    private fun confirmTlsFirstUse(request: TlsPromptRequest): Boolean {
+        if (isFinishing || isDestroyed) return false
+        val locked = try {
+            tlsDialogLock.tryLock(TLS_PROMPT_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+        } catch (e: InterruptedException) {
+            Thread.currentThread().interrupt()
+            return false
+        }
+        if (!locked) return false
+        try {
+            if (isFinishing || isDestroyed) return false
+            val latch = CountDownLatch(1)
+            val approved = AtomicBoolean(false)
+            val decision = AtomicBoolean(false)
+            pendingTlsDecision = decision
+            pendingTlsLatch = latch
+            runOnUiThread {
+                if (isFinishing || isDestroyed) {
+                    latch.countDown()
+                    return@runOnUiThread
+                }
+                val reasonText = when (request.reason) {
+                    TlsPromptReason.NOT_CA_TRUSTED ->
+                        "这个服务器的证书不是由系统信任的 CA 签发的（自签名证书就是这样，" +
+                            "不代表不安全，但需要你亲自核对指纹）。"
+                    TlsPromptReason.HOSTNAME_MISMATCH ->
+                        "这个服务器的证书是 CA 签发的，但证书上的名字和你填的服务器地址对不上，" +
+                            "需要你亲自核对指纹。"
+                }
+                val message = buildString {
+                    append("服务器：${request.endpoint}\n\n")
+                    append(reasonText).append("\n\n")
+                    append("服务器出示的证书指纹：\n${request.fingerprint}\n\n")
+                    append(
+                        "请把它和服务器启动时打印的指纹逐字对一遍。" +
+                            "完全一致才点“指纹一致，信任并连接”；对不上就不要连接，" +
+                            "可能有人在冒充你的服务器。\n\n"
+                    )
+                    append("在你确认之前，令牌不会发出去。确认后指纹会被保存，以后自动核对。")
+                }
+                val dialog = AlertDialog.Builder(this)
+                    .setTitle("首次连接：请核对服务器指纹")
+                    .setView(dialogTextView(message))
+                    .setCancelable(true)
+                    .setPositiveButton("指纹一致，信任并连接") { _, _ ->
+                        if (decision.compareAndSet(false, true)) {
+                            approved.set(true)
+                        }
+                        latch.countDown()
+                    }
+                    .setNegativeButton("不信任，断开") { _, _ ->
+                        decision.compareAndSet(false, true)
+                        latch.countDown()
+                    }
+                    .setOnCancelListener {
+                        decision.compareAndSet(false, true)
+                        latch.countDown()
+                    }
+                    .setOnDismissListener {
+                        decision.compareAndSet(false, true)
+                        latch.countDown()
+                        if (tlsDialog === it) tlsDialog = null
+                    }
+                    .create()
+                tlsDialog = dialog
+                dialog.show()
+            }
+            val decided = try {
+                latch.await(TLS_PROMPT_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+            } catch (e: InterruptedException) {
+                Thread.currentThread().interrupt()
+                false
+            }
+            if (!decided) {
+                // Timed out: close the dialog; the dismiss listener's
+                // late countDown is harmless (first decision wins, and
+                // approval can no longer be recorded).
+                decision.set(true)
+                runOnUiThread { tlsDialog?.dismiss() }
+                return false
+            }
+            return approved.get()
+        } finally {
+            pendingTlsLatch = null
+            pendingTlsDecision = null
+            tlsDialogLock.unlock()
+        }
+    }
+
+    /** Resolve any pending first-use prompt as rejection (onDestroy). */
+    private fun rejectPendingTlsPrompt() {
+        pendingTlsDecision?.set(true)
+        pendingTlsLatch?.countDown()
+    }
+
+    /**
+     * Fingerprint-mismatch dialog: explanation and guidance only.
+     * There is deliberately no trust/connect-through button — the only
+     * way forward is verifying a rotation out of band, forgetting the
+     * saved fingerprint on the Connect tab, and reconnecting.
+     */
+    fun showTlsMismatchDialog(error: TlsFingerprintMismatchException) {
+        val key = error.endpoint + "|" + error.expected + "|" + error.actual
+        if (mismatchDialogKey == key) return
+        mismatchDialogKey = key
+        runOnUiThread {
+            if (isFinishing || isDestroyed) {
+                mismatchDialogKey = null
+                return@runOnUiThread
+            }
+            val message = buildString {
+                append("服务器：${error.endpoint}\n\n")
+                append("期望的指纹：\n${error.expected}\n\n")
+                if (error.storedPin != null && error.storedPin != error.expected) {
+                    append("已保存的指纹：\n${error.storedPin}\n\n")
+                }
+                append("服务器这次出示的指纹：\n${error.actual}\n\n")
+                append(
+                    "指纹对不上，连接已被拒绝，令牌没有发出去。" +
+                        "这可能是服务器换了证书，也可能有人在冒充你的服务器。\n\n"
+                )
+                append(
+                    "请先核对服务器启动时打印的指纹。只有确认是服务器自己换了证书" +
+                        "（有意轮换）时，才到“连接”页点“忘记已保存指纹”" +
+                        "（预期指纹一栏也要改成新的或清空），然后重新连接核对。"
+                )
+            }
+            val dialog = AlertDialog.Builder(this)
+                .setTitle("服务器指纹对不上，已拒绝连接")
+                .setView(dialogTextView(message))
+                .setCancelable(true)
+                .setPositiveButton("关闭", null)
+                .setOnDismissListener {
+                    if (mismatchDialogKey == key) mismatchDialogKey = null
+                    if (tlsDialog === it) tlsDialog = null
+                }
+                .create()
+            tlsDialog = dialog
+            dialog.show()
+        }
+    }
+
+    /** Selectable monospace dialog body, so fingerprints can be copied. */
+    private fun dialogTextView(message: String): TextView {
+        val density = resources.displayMetrics.density
+        return TextView(this).apply {
+            text = message
+            setTextIsSelectable(true)
+            typeface = Typeface.MONOSPACE
+            textSize = 14f
+            val pad = (20 * density).toInt()
+            setPadding(pad, (12 * density).toInt(), pad, (4 * density).toInt())
+        }
+    }
+
+    /** Record a fatal TLS failure for the banner/log (+ mismatch dialog). */
+    private fun onTlsFailure(error: TlsException) {
+        state.lastError = when (error) {
+            is TlsFingerprintMismatchException ->
+                "服务器指纹对不上，已拒绝连接（令牌未发出）。" +
+                    "期望 ${error.expected}，实际 ${error.actual}。" +
+                    "核对服务器打印的指纹；确认是换证书后，到连接页忘记已保存指纹再重连。"
+            else -> "TLS 校验失败，已停止连接：${error.message}"
+        }
+        state.appendLog("TLS failure: ${error.message}")
+        if (error is TlsFingerprintMismatchException) {
+            showTlsMismatchDialog(error)
+        }
+        runOnUiThread { refreshChrome() }
+    }
+
     // -- tunnel client ------------------------------------------------------
 
     /**
@@ -127,6 +403,7 @@ class MainActivity : AppCompatActivity() {
             throw IllegalArgumentException("客户端令牌和操作端令牌不能相同，请分别设置")
         }
         val forwards = state.parseForwards()
+        val tls = tlsOptions("tunnel", host, port)
         val fileRoot = File(filesDir, "shared").apply { mkdirs() }
         val client = TunnelClient(
             host, port, state.clientToken, state.clientName, forwards,
@@ -135,6 +412,7 @@ class MainActivity : AppCompatActivity() {
                 enableFiles = state.enableFiles,
                 fileRoot = fileRoot
             ),
+            tls,
             object : TunnelClient.Listener {
                 override fun onStatus(text: String) {
                     state.appendLog(text)
@@ -151,7 +429,12 @@ class MainActivity : AppCompatActivity() {
                     if (next == ConnState.AUTH_FAILED) {
                         state.lastError = "服务器拒绝了客户端令牌，请检查客户端令牌和服务器配置"
                     }
+                    // TLS_FAILED keeps the detailed error onTlsFailure set.
                     runOnUiThread { refreshChrome() }
+                }
+
+                override fun onTlsFailure(error: TlsException) {
+                    this@MainActivity.onTlsFailure(error)
                 }
             }
         )
@@ -185,8 +468,16 @@ class MainActivity : AppCompatActivity() {
         if (state.clientToken.isNotEmpty() && state.clientToken == state.operatorToken) {
             throw IllegalArgumentException("操作端令牌和客户端令牌不能相同，请分别设置")
         }
-        val op = OperatorClient(host, port, state.operatorToken)
-        op.connect()
+        val op = OperatorClient(host, port, state.operatorToken, tlsOptions("operator", host, port))
+        try {
+            op.connect()
+        } catch (e: TlsException) {
+            // Clear operator-side TLS error: banner/log plus the
+            // close-only mismatch dialog; the caller still sees the
+            // exception and shows its own failure text.
+            onTlsFailure(e)
+            throw e
+        }
         state.operator = op
         runOnUiThread { refreshChrome() }
         return op
@@ -222,17 +513,19 @@ class MainActivity : AppCompatActivity() {
         val tunnelRunning = state.tunnel?.isRunning() == true
         val operatorUp = state.operator?.isConnected() == true
         val (label, colorRes) = when {
+            state.connState == ConnState.TLS_FAILED && !operatorUp ->
+                "TLS 校验失败" to R.color.ys_error
             state.connState == ConnState.AUTH_FAILED && tunnelRunning ->
                 "令牌被拒" to R.color.ys_error
             state.connState == ConnState.CONNECTED && operatorUp ->
-                "已连接 · 操作端" to R.color.ys_ok
+                "已连接 · TLS · 操作端" to R.color.ys_ok
             state.connState == ConnState.CONNECTED ->
-                "已连接" to R.color.ys_ok
+                "已连接 · TLS" to R.color.ys_ok
             state.connState == ConnState.CONNECTING && tunnelRunning ->
-                "连接中…" to R.color.ys_warn
+                "TLS 连接中…" to R.color.ys_warn
             state.connState == ConnState.RECONNECTING && tunnelRunning ->
                 "重连中…" to R.color.ys_warn
-            operatorUp -> "操作端已连接" to R.color.ys_cyan
+            operatorUp -> "操作端已连接 · TLS" to R.color.ys_cyan
             else -> "未连接" to R.color.ys_text_muted
         }
         binding.textStatusPill.text = label
@@ -241,9 +534,10 @@ class MainActivity : AppCompatActivity() {
     }
 
     /**
-     * Fold the current connections' wire-byte counters into running
-     * totals (surviving reconnects and restarts of either connection),
-     * derive this second's rates, and push one bounded sample.
+     * Fold the current connections' frame-byte counters (decrypted
+     * plaintext over TLS, headers included — see TrafficMeter) into
+     * running totals (surviving reconnects and restarts of either
+     * connection), derive this second's rates, and push one sample.
      */
     private fun sampleTraffic() {
         val tunnel = state.tunnel
@@ -287,6 +581,9 @@ class MainActivity : AppCompatActivity() {
     }
 
     companion object {
+        /** First-use fingerprint confirmation timeout; then rejection. */
+        private const val TLS_PROMPT_TIMEOUT_MS = 120_000L
+
         const val TAB_CONNECT = "connect"
         const val TAB_CLIENTS = "clients"
         const val TAB_SHELL = "shell"

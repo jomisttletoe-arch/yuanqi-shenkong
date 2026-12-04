@@ -8,6 +8,12 @@
 // Credentials are split by role (client token vs operator token, each
 // at least 32 characters, must differ), and serving shell/files from
 // this phone is opt-in, default off — matching the Rust core.
+//
+// TLS trust state also lives here: fingerprint pins and the optional
+// user-entered expected fingerprint are persisted per normalized
+// server endpoint (see core Tls.kt for the trust model), and the last
+// connection's TLS facts are kept for the status UI. Tokens are
+// unchanged by TLS and are never sent before trust is decided.
 
 package dev.yuanqi.app
 
@@ -17,13 +23,18 @@ import dev.yuanqi.core.ClientInfo
 import dev.yuanqi.core.ConnState
 import dev.yuanqi.core.ForwardSpec
 import dev.yuanqi.core.OperatorClient
+import dev.yuanqi.core.TlsInfo
+import dev.yuanqi.core.TlsPinStore
 import dev.yuanqi.core.TunnelClient
+import dev.yuanqi.core.canonicalFingerprint
+import dev.yuanqi.core.normalizeEndpoint
+import dev.yuanqi.core.normalizeHost
 
 /** One traffic sample: upload/download rates in bytes per second. */
 data class TrafficSample(val upRate: Long, val downRate: Long)
 
 /** Everything the tabs share: settings, live connections, selection. */
-class SessionState(context: Context) {
+class SessionState(context: Context) : TlsPinStore {
 
     private val prefs: SharedPreferences =
         context.getSharedPreferences("ys_settings", Context.MODE_PRIVATE)
@@ -113,18 +124,57 @@ class SessionState(context: Context) {
         return out
     }
 
-    /** Split "host:port" into a host and a port; throws on bad input. */
-    fun parseServer(): Pair<String, Int> {
-        val raw = server.trim()
-        val idx = raw.lastIndexOf(':')
-        if (idx <= 0 || idx == raw.length - 1) {
-            throw IllegalArgumentException("服务器地址要写成 host:port，例如 example.com:7000")
+    /**
+     * Split the saved server text into a normalized host and a port;
+     * throws on bad input. Accepts "host:port" and "[ipv6]:port".
+     */
+    fun parseServer(): Pair<String, Int> = parseServerText(server)
+
+    /** Normalized pin-storage endpoint for the saved server, or null. */
+    fun currentEndpoint(): String? = try {
+        val (host, port) = parseServer()
+        normalizeEndpoint(host, port)
+    } catch (e: Exception) {
+        null
+    }
+
+    // -- TLS pins / expected fingerprint (per normalized endpoint) -------
+
+    override fun pinFor(endpoint: String): String? =
+        prefs.getString("tls_pin_$endpoint", null)?.takeIf { it.isNotBlank() }
+
+    override fun storePin(endpoint: String, fingerprint: String) {
+        prefs.edit()
+            .putString("tls_pin_$endpoint", canonicalFingerprint(fingerprint))
+            .apply()
+    }
+
+    /**
+     * Forget the saved pin for [endpoint] (deliberate certificate
+     * rotation path). Returns true when a pin existed. The next
+     * connection to this endpoint goes through CA verification or the
+     * first-use fingerprint confirmation again.
+     */
+    fun forgetPin(endpoint: String): Boolean {
+        val existed = pinFor(endpoint) != null
+        prefs.edit().remove("tls_pin_$endpoint").apply()
+        return existed
+    }
+
+    /** User-entered expected fingerprint for [endpoint], or "". */
+    fun expectedFingerprintFor(endpoint: String): String =
+        prefs.getString("tls_expected_$endpoint", "") ?: ""
+
+    /** Persist (or, when blank, clear) the expected fingerprint. */
+    fun setExpectedFingerprint(endpoint: String, value: String) {
+        val trimmed = value.trim()
+        val edit = prefs.edit()
+        if (trimmed.isEmpty()) {
+            edit.remove("tls_expected_$endpoint")
+        } else {
+            edit.putString("tls_expected_$endpoint", trimmed)
         }
-        val host = raw.substring(0, idx)
-        val port = raw.substring(idx + 1).toIntOrNull()
-            ?: throw IllegalArgumentException("服务器端口不对：\"$raw\"")
-        if (port !in 1..65535) throw IllegalArgumentException("服务器端口要在 1-65535 之间")
-        return host to port
+        edit.apply()
     }
 
     /** The tunnel client (this phone as a client), when started. */
@@ -150,6 +200,14 @@ class SessionState(context: Context) {
     /** Last user-visible error (auth failure, bad settings, ...). */
     @Volatile
     var lastError: String? = null
+
+    /** TLS facts of the most recent control connection, if any. */
+    @Volatile
+    var tlsInfo: TlsInfo? = null
+
+    /** Which role [tlsInfo] belongs to: "tunnel" or "operator". */
+    @Volatile
+    var tlsRole: String? = null
 
     // -- bounded status log (survives tab switches) -----------------------
 
@@ -183,5 +241,54 @@ class SessionState(context: Context) {
     companion object {
         private const val MAX_LOG_LINES = 200
         const val MAX_TRAFFIC_SAMPLES = 120
+
+        /**
+         * Split "host:port" (or "[ipv6]:port") into a normalized host
+         * and a port; throws IllegalArgumentException with a
+         * user-facing Chinese message on bad input.
+         */
+        fun parseServerText(rawText: String): Pair<String, Int> {
+            val raw = rawText.trim()
+            val hostText: String
+            val portText: String
+            if (raw.startsWith("[")) {
+                val close = raw.indexOf(']')
+                if (close <= 1 || close + 1 >= raw.length || raw[close + 1] != ':') {
+                    throw IllegalArgumentException(
+                        "服务器地址要写成 host:port，IPv6 要写成 [地址]:port，例如 example.com:7000"
+                    )
+                }
+                hostText = raw.substring(1, close)
+                portText = raw.substring(close + 2)
+            } else {
+                val idx = raw.lastIndexOf(':')
+                if (idx <= 0 || idx == raw.length - 1 || raw.indexOf(':') != idx) {
+                    throw IllegalArgumentException(
+                        "服务器地址要写成 host:port，IPv6 要写成 [地址]:port，例如 example.com:7000"
+                    )
+                }
+                hostText = raw.substring(0, idx)
+                portText = raw.substring(idx + 1)
+            }
+            val port = portText.toIntOrNull()
+                ?: throw IllegalArgumentException("服务器端口不对：\"$raw\"")
+            if (port !in 1..65535) {
+                throw IllegalArgumentException("服务器端口要在 1-65535 之间")
+            }
+            val host = try {
+                normalizeHost(hostText)
+            } catch (e: IllegalArgumentException) {
+                throw IllegalArgumentException("服务器地址不对：\"$raw\"（${e.message}）")
+            }
+            return host to port
+        }
+
+        /** Normalized endpoint for raw server text, or null if invalid. */
+        fun endpointForText(rawText: String): String? = try {
+            val (host, port) = parseServerText(rawText)
+            normalizeEndpoint(host, port)
+        } catch (e: Exception) {
+            null
+        }
     }
 }

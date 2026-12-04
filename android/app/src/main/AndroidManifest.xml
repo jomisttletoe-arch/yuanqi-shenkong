@@ -1,8 +1,9 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
 
-    <!-- The tunnel is plain TCP; all traffic goes over raw sockets.
-         This is the app's only permission. -->
+    <!-- The server control connection is always TLS (see core Tls.kt);
+         local forwarded-service sockets are plain local TCP to LAN
+         services. This is the app's only permission. -->
     <uses-permission android:name="android.permission.INTERNET" />
 
     <application
@@ -10,7 +11,15 @@
         android:icon="@mipmap/ic_launcher"
         android:roundIcon="@mipmap/ic_launcher_round"
         android:label="@string/app_name"
-        android:theme="@style/AppTheme">
+        android:theme="@style/AppTheme"
+        android:usesCleartextTraffic="false">
+        <!-- usesCleartextTraffic=false forbids cleartext HTTP in the
+             platform HTTP stacks (HttpURLConnection, WebView, ...),
+             which this app does not use. It does not govern raw
+             java.net.Socket connections, so local forwarded-service
+             TCP to LAN services keeps working exactly as before; the
+             server leg of every forward is inside the TLS control
+             channel. -->
         <activity
             android:name=".MainActivity"
             android:exported="true"
