@@ -1,0 +1,19 @@
+# Rust build output
+/target/
+
+# Local config files may contain real tokens / server addresses — never commit them
+*.toml
+!Cargo.toml
+.env
+*.env
+
+# Editor / OS leftovers
+.vscode/
+.idea/
+*.swp
+*~
+.DS_Store
+Thumbs.db
+
+# Test / scratch output
+/tmp/
