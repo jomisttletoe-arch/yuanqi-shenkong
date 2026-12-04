@@ -10,6 +10,10 @@ A self-contained intranet penetration (tunnel) and remote control tool, written 
 > From the WeChat Official Account 元启深空.
 > Self-developed by the 元启深空 team. Phase 1 is the tunnel; phase 2 is remote control (remote shell + file access); phase 3 is remote desktop. All three phases are done.
 
+详细使用说明见 [USAGE.md](USAGE.md)（中英双语）：搭建、客户端、操作端、图形界面、安卓应用、安全说明与故障排查。
+
+For the detailed usage guide, see [USAGE.md](USAGE.md) (Chinese + English): setup, client, operator, GUI, Android app, security notes, and troubleshooting.
+
 ## 工作原理 · How It Works
 
 - **服务端**运行在有公网地址的机器上，监听客户端的控制连接，并对外开放转发端口。
