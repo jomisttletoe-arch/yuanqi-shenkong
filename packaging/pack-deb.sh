@@ -5,9 +5,11 @@
 # /usr/share/doc/yuanqi-shenkong/README.md, plus a minimal DEBIAN/control.
 # Output: yuanqi-shenkong_<version>_amd64.deb
 #
-# The GUI is NOT in this package: the .deb ships the CLI only, so a
-# server install stays small. The GUI ships in the .tar.gz instead.
-# Override inputs with env vars: CLI_BIN, README, OUT_DIR, VERSION.
+# When the GUI binary has been built it is included too, with a
+# desktop entry (/usr/share/applications/yuanqi-shenkong.desktop)
+# and hicolor icons derived from assets/logo.png; without a GUI
+# binary the package stays CLI-only (small server install).
+# Override inputs with env vars: CLI_BIN, GUI_BIN, README, OUT_DIR, VERSION.
 #
 # Only needs: dpkg-deb, sha256sum. No network, no third-party service.
 
@@ -15,6 +17,7 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 CLI_BIN="${CLI_BIN:-$ROOT/target/release/yuanqi-shenkong}"
+GUI_BIN="${GUI_BIN:-$ROOT/target/release/yuanqi-gui}"
 README="${README:-$ROOT/README.md}"
 OUT_DIR="${OUT_DIR:-$ROOT/dist}"
 VERSION="${VERSION:-$(sed -n 's/^version = "\(.*\)"/\1/p' "$ROOT/Cargo.toml" | head -n 1)}"
@@ -69,6 +72,29 @@ EOF
 
 cp "$CLI_BIN" "$STAGING/usr/bin/yuanqi-shenkong"
 chmod 755 "$STAGING/usr/bin/yuanqi-shenkong"
+
+if [ -x "$GUI_BIN" ]; then
+    cp "$GUI_BIN" "$STAGING/usr/bin/yuanqi-gui"
+    chmod 755 "$STAGING/usr/bin/yuanqi-gui"
+    mkdir -p "$STAGING/usr/share/applications"
+    chmod 755 "$STAGING/usr/share/applications"
+    cp "$ROOT/packaging/yuanqi-shenkong.desktop" \
+        "$STAGING/usr/share/applications/yuanqi-shenkong.desktop"
+    chmod 644 "$STAGING/usr/share/applications/yuanqi-shenkong.desktop"
+    for size in 16 24 32 48 64 128 256 512; do
+        icon="$ROOT/assets/icons/icon-$size.png"
+        if [ -f "$icon" ]; then
+            dir="$STAGING/usr/share/icons/hicolor/${size}x${size}/apps"
+            mkdir -p "$dir"
+            cp "$icon" "$dir/yuanqi-shenkong.png"
+            chmod 644 "$dir/yuanqi-shenkong.png"
+        fi
+    done
+    chmod -R a+rX "$STAGING/usr/share/icons" "$STAGING/usr/share/applications"
+    echo "including GUI binary + desktop entry + icons"
+else
+    echo "warning: GUI binary not found at $GUI_BIN — CLI-only package"
+fi
 cp "$README" "$STAGING/usr/share/doc/yuanqi-shenkong/README.md"
 chmod 644 "$STAGING/usr/share/doc/yuanqi-shenkong/README.md"
 cp "$ROOT/LICENSE" "$STAGING/usr/share/doc/yuanqi-shenkong/copyright"

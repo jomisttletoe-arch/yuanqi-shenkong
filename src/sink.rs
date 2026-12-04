@@ -35,7 +35,8 @@
 //! before shutting the socket down. Callers that cannot wait should
 //! await the writer handle with a timeout and then abort it.
 
-use crate::protocol::{write_frame, Frame};
+use crate::protocol::{write_frame_counted, Frame};
+use crate::stats::TrafficCounters;
 use std::collections::HashMap;
 use std::fmt;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -265,6 +266,18 @@ impl FrameSink {
 /// sink plus the task handle. Await the handle (with a timeout, then
 /// abort) during teardown.
 pub fn spawn_writer(w: OwnedWriteHalf) -> (FrameSink, JoinHandle<()>) {
+    spawn_writer_with_stats(w, None)
+}
+
+/// Like [`spawn_writer`], but every frame the writer puts on the
+/// wire is added to `stats` as upload bytes. Counting happens in
+/// the writer task after a successful write, so queued-but-unsent
+/// frames (including overwritten desktop frames) never count and
+/// the bounded-channel backpressure is untouched.
+pub fn spawn_writer_with_stats(
+    w: OwnedWriteHalf,
+    stats: Option<Arc<TrafficCounters>>,
+) -> (FrameSink, JoinHandle<()>) {
     let (control_tx, control_rx) = mpsc::channel(CONTROL_CAPACITY);
     let (data_tx, data_rx) = mpsc::channel(DATA_CAPACITY);
     let mailbox = Arc::new(Mailbox::new());
@@ -275,8 +288,28 @@ pub fn spawn_writer(w: OwnedWriteHalf) -> (FrameSink, JoinHandle<()>) {
         mailbox.clone(),
         close_state.clone(),
     );
-    let handle = tokio::spawn(writer_loop(w, control_rx, data_rx, mailbox, close_state));
+    let handle = tokio::spawn(writer_loop(
+        w,
+        control_rx,
+        data_rx,
+        mailbox,
+        close_state,
+        stats,
+    ));
     (sink, handle)
+}
+
+/// Write one frame, accounting its wire bytes as upload traffic.
+async fn write_counted(
+    writer: &mut OwnedWriteHalf,
+    frame: &Frame,
+    stats: &Option<Arc<TrafficCounters>>,
+) -> std::io::Result<()> {
+    let bytes = write_frame_counted(writer, frame).await?;
+    if let Some(stats) = stats {
+        stats.add_up(bytes as u64);
+    }
+    Ok(())
 }
 
 async fn writer_loop(
@@ -285,6 +318,7 @@ async fn writer_loop(
     mut data_rx: mpsc::Receiver<Frame>,
     mailbox: Arc<Mailbox>,
     close_state: Arc<CloseState>,
+    stats: Option<Arc<TrafficCounters>>,
 ) {
     let mut control_open = true;
     let mut data_open = true;
@@ -293,7 +327,7 @@ async fn writer_loop(
         // one desktop frame, without parking.
         match control_rx.try_recv() {
             Ok(frame) => {
-                if write_frame(&mut writer, &frame).await.is_err() {
+                if write_counted(&mut writer, &frame, &stats).await.is_err() {
                     break 'outer;
                 }
                 continue 'outer;
@@ -303,7 +337,7 @@ async fn writer_loop(
         }
         match data_rx.try_recv() {
             Ok(frame) => {
-                if write_frame(&mut writer, &frame).await.is_err() {
+                if write_counted(&mut writer, &frame, &stats).await.is_err() {
                     break 'outer;
                 }
                 continue 'outer;
@@ -320,7 +354,7 @@ async fn writer_loop(
             // All sink clones dropped: flush one last desktop frame
             // batch, then finish.
             if let Some(frame) = mailbox.take_one() {
-                if write_frame(&mut writer, &frame).await.is_err() {
+                if write_counted(&mut writer, &frame, &stats).await.is_err() {
                     break 'outer;
                 }
                 continue 'outer;
@@ -329,7 +363,7 @@ async fn writer_loop(
         }
         if !mailbox.is_empty() {
             if let Some(frame) = mailbox.take_one() {
-                if write_frame(&mut writer, &frame).await.is_err() {
+                if write_counted(&mut writer, &frame, &stats).await.is_err() {
                     break 'outer;
                 }
                 continue 'outer;
@@ -347,7 +381,7 @@ async fn writer_loop(
             frame = control_rx.recv(), if control_open => {
                 match frame {
                     Some(frame) => {
-                        if write_frame(&mut writer, &frame).await.is_err() {
+                        if write_counted(&mut writer, &frame, &stats).await.is_err() {
                             break 'outer;
                         }
                     }
@@ -357,7 +391,7 @@ async fn writer_loop(
             frame = data_rx.recv(), if data_open => {
                 match frame {
                     Some(frame) => {
-                        if write_frame(&mut writer, &frame).await.is_err() {
+                        if write_counted(&mut writer, &frame, &stats).await.is_err() {
                             break 'outer;
                         }
                     }
@@ -505,6 +539,45 @@ mod tests {
         let frame = read_frame(&mut client_r).await.unwrap().expect("flushed pong");
         assert!(matches!(frame, Frame::Pong));
         assert!(read_frame(&mut client_r).await.unwrap().is_none());
+        tokio::time::timeout(std::time::Duration::from_secs(5), writer_task)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn writer_counts_wire_bytes_as_upload() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let client = TcpStream::connect(addr).await.unwrap();
+        let (server_side, _) = listener.accept().await.unwrap();
+        let (_r, w) = server_side.into_split();
+        let stats = TrafficCounters::new();
+        let (sink, writer_task) = spawn_writer_with_stats(w, Some(stats.clone()));
+        let (mut client_r, _client_w) = client.into_split();
+
+        sink.send_data(Frame::StreamData {
+            stream_id: 1,
+            data: vec![7u8; 100],
+        })
+        .await
+        .unwrap();
+        sink.send_control(Frame::Ping).await.unwrap();
+        // Read both frames off the wire; each read reports its
+        // wire length, and the upload counter must match the sum.
+        let mut wire = 0usize;
+        for _ in 0..2 {
+            let (_frame, bytes) =
+                crate::protocol::read_frame_counted(&mut client_r)
+                    .await
+                    .unwrap()
+                    .expect("frame");
+            wire += bytes;
+        }
+        assert!(wire > 100, "wire bytes include framing: {}", wire);
+        assert_eq!(stats.snapshot().up_bytes, wire as u64);
+        assert_eq!(stats.snapshot().down_bytes, 0);
+        sink.close();
         tokio::time::timeout(std::time::Duration::from_secs(5), writer_task)
             .await
             .unwrap()

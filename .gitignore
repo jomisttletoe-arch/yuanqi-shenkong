@@ -23,3 +23,6 @@ Thumbs.db
 
 # Test / scratch output
 /tmp/
+
+# Original logo photo; only the derived logo.png + icons are tracked
+assets/logo.jpg

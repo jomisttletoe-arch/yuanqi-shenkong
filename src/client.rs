@@ -27,8 +27,11 @@
 
 use crate::config::{sanitize_for_log, validate_token, Forward};
 use crate::desktop::{DesktopConfig, DesktopFormat, DesktopService};
-use crate::protocol::{read_frame, read_frame_limited, FileEntry, Frame, DATA_CHUNK_SIZE};
-use crate::sink::{spawn_writer, FrameSink};
+use crate::protocol::{
+    read_frame_counted, read_frame_limited_counted, FileEntry, Frame, DATA_CHUNK_SIZE,
+};
+use crate::sink::{spawn_writer_with_stats, FrameSink};
+use crate::stats::TrafficCounters;
 use anyhow::{Context, Result};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
@@ -206,6 +209,11 @@ pub struct ClientOptions {
     pub desktop: Option<DesktopConfig>,
     pub enable_shell: bool,
     pub enable_files: bool,
+    /// Optional traffic counters for the control connection
+    /// (wire bytes up/down, cumulative across reconnects). The
+    /// GUI passes its own so it can draw a live traffic graph;
+    /// the CLI leaves this `None`.
+    pub stats: Option<Arc<TrafficCounters>>,
 }
 
 /// Status events a client session reports, for the GUI (the CLI just
@@ -754,7 +762,7 @@ async fn run_session(
     );
     tracing::info!("connected to server {}", peer);
     let (mut reader, writer) = stream.into_split();
-    let (sink, writer_task) = spawn_writer(writer);
+    let (sink, writer_task) = spawn_writer_with_stats(writer, opts.stats.clone());
 
     // Authenticate.
     if let Err(e) = send_ctrl(
@@ -771,12 +779,17 @@ async fn run_session(
     }
     let auth = timeout(
         Duration::from_secs(10),
-        read_frame_limited(&mut reader, 64 * 1024),
+        read_frame_limited_counted(&mut reader, 64 * 1024),
     )
     .await;
+    if let Ok(Ok(Some((_frame, bytes)))) = &auth {
+        if let Some(stats) = &opts.stats {
+            stats.add_down(*bytes as u64);
+        }
+    }
     let authenticated = match auth {
-        Ok(Ok(Some(Frame::AuthResponse { ok: true, .. }))) => true,
-        Ok(Ok(Some(Frame::AuthResponse { ok: false, message }))) => {
+        Ok(Ok(Some((Frame::AuthResponse { ok: true, .. }, _)))) => true,
+        Ok(Ok(Some((Frame::AuthResponse { ok: false, message }, _)))) => {
             sink.close();
             let _ = timeout(Duration::from_secs(2), writer_task).await;
             return SessionOutcome {
@@ -977,8 +990,13 @@ async fn dispatch_loop(
                 FRAME_DEADLINE
             ));
         }
-        let frame = match timeout(remaining, read_frame(reader)).await {
-            Ok(Ok(Some(f))) => f,
+        let frame = match timeout(remaining, read_frame_counted(reader)).await {
+            Ok(Ok(Some((f, bytes)))) => {
+                if let Some(stats) = &opts.stats {
+                    stats.add_down(bytes as u64);
+                }
+                f
+            }
             Ok(Ok(None)) => return None,
             Ok(Err(e)) => return Some(format!("control read error: {}", e)),
             Err(_) => {

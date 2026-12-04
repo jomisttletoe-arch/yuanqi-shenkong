@@ -54,6 +54,14 @@ else
     echo "warning: GUI binary not found at $GUI_BIN — skipping it (not built yet)"
 fi
 
+# Icons + desktop entry (derived from assets/logo.png).
+if [ -d "$ROOT/assets/icons" ]; then
+    mkdir -p "$STAGING/$NAME/icons"
+    cp "$ROOT"/assets/icons/icon-*.png "$STAGING/$NAME/icons/"
+    cp "$ROOT/packaging/yuanqi-shenkong.desktop" "$STAGING/$NAME/"
+    echo "including icons + desktop entry"
+fi
+
 cp "$README" "$STAGING/$NAME/README.md"
 # License terms must accompany distribution (PolyForm Noncommercial).
 cp "$ROOT/LICENSE" "$STAGING/$NAME/LICENSE"

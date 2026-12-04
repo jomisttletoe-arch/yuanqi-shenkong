@@ -1317,6 +1317,15 @@ pub async fn write_frame<W>(writer: &mut W, frame: &Frame) -> io::Result<()>
 where
     W: AsyncWrite + Unpin,
 {
+    write_frame_counted(writer, frame).await.map(|_| ())
+}
+
+/// Like [`write_frame`], but returns the wire bytes written
+/// (4-byte length prefix + payload) for traffic accounting.
+pub async fn write_frame_counted<W>(writer: &mut W, frame: &Frame) -> io::Result<usize>
+where
+    W: AsyncWrite + Unpin,
+{
     let payload = frame.encode_payload()?;
     if payload.len() > max_frame_size_for(frame.frame_type()) {
         return Err(io::Error::new(
@@ -1328,7 +1337,7 @@ where
     writer.write_all(&len.to_be_bytes()).await?;
     writer.write_all(&payload).await?;
     writer.flush().await?;
-    Ok(())
+    Ok(4 + payload.len())
 }
 
 /// Read one frame from `reader`.
@@ -1345,10 +1354,33 @@ where
     read_frame_limited(reader, MAX_FRAME_SIZE).await
 }
 
+/// Like [`read_frame`], but also returns the wire bytes read
+/// (4-byte length prefix + payload) for traffic accounting.
+pub async fn read_frame_counted<R>(reader: &mut R) -> io::Result<Option<(Frame, usize)>>
+where
+    R: AsyncRead + Unpin,
+{
+    read_frame_limited_counted(reader, MAX_FRAME_SIZE).await
+}
+
 /// Like [`read_frame`], but the whole frame (type byte + payload)
 /// must fit within `max_total` bytes. Used before authentication,
 /// where legitimate frames are tiny.
 pub async fn read_frame_limited<R>(reader: &mut R, max_total: usize) -> io::Result<Option<Frame>>
+where
+    R: AsyncRead + Unpin,
+{
+    Ok(read_frame_limited_counted(reader, max_total)
+        .await?
+        .map(|(frame, _bytes)| frame))
+}
+
+/// Like [`read_frame_limited`], but also returns the wire bytes
+/// read (4-byte length prefix + payload) for traffic accounting.
+pub async fn read_frame_limited_counted<R>(
+    reader: &mut R,
+    max_total: usize,
+) -> io::Result<Option<(Frame, usize)>>
 where
     R: AsyncRead + Unpin,
 {
@@ -1387,7 +1419,7 @@ where
         payload.extend_from_slice(&chunk[..want]);
         remaining -= want;
     }
-    Ok(Some(Frame::decode_payload(&payload)?))
+    Ok(Some((Frame::decode_payload(&payload)?, 4 + len)))
 }
 
 #[cfg(test)]

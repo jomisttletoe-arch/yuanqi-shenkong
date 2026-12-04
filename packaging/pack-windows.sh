@@ -52,6 +52,12 @@ else
     echo "warning: GUI exe not found at $GUI_EXE — skipping it (not built yet)"
 fi
 
+# Windows icon (multi-size .ico derived from assets/logo.png).
+if [ -f "$ROOT/assets/icons/yuanqi-shenkong.ico" ]; then
+    cp "$ROOT/assets/icons/yuanqi-shenkong.ico" "$STAGING/$NAME/"
+    echo "including yuanqi-shenkong.ico"
+fi
+
 cp "$README" "$STAGING/$NAME/README.md"
 # License terms must accompany distribution (PolyForm Noncommercial).
 cp "$ROOT/LICENSE" "$STAGING/$NAME/LICENSE"

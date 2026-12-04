@@ -448,6 +448,7 @@ async fn main() -> Result<()> {
                 desktop: desktop_cfg,
                 enable_shell,
                 enable_files,
+                stats: None,
             })
             .await
         }

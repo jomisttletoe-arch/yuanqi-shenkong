@@ -29,9 +29,10 @@ use crate::config::{sanitize_for_log, validate_token};
 use crate::desktop::DesktopFormat;
 use crate::operator::{create_temp_file, rename_replace};
 use crate::protocol::{
-    read_frame, read_frame_limited, ClientInfo, FileEntry, Frame, DATA_CHUNK_SIZE,
+    read_frame_counted, read_frame_limited_counted, ClientInfo, FileEntry, Frame, DATA_CHUNK_SIZE,
 };
-use crate::sink::{spawn_writer, FrameSink};
+use crate::sink::{spawn_writer_with_stats, FrameSink};
+use crate::stats::{TrafficCounters, TrafficSnapshot};
 use anyhow::Result;
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
@@ -238,6 +239,7 @@ struct DesktopState {
 #[derive(Clone)]
 pub struct OperatorSession {
     cmd_tx: mpsc::Sender<SessionCmd>,
+    stats: Arc<TrafficCounters>,
 }
 
 impl OperatorSession {
@@ -253,6 +255,17 @@ impl OperatorSession {
                 anyhow::bail!("operator session is closed")
             }
         }
+    }
+
+    /// Cumulative wire bytes up/down on this session's control
+    /// connection (for the GUI traffic graph).
+    pub fn traffic(&self) -> TrafficSnapshot {
+        self.stats.snapshot()
+    }
+
+    /// The shared counters behind [`OperatorSession::traffic`].
+    pub fn stats(&self) -> Arc<TrafficCounters> {
+        self.stats.clone()
     }
 
     /// Ask the server for its connected clients.
@@ -390,10 +403,22 @@ pub async fn connect(
     server: &str,
     token: &str,
 ) -> Result<(OperatorSession, mpsc::Receiver<SessionEvent>)> {
+    connect_with_stats(server, token, TrafficCounters::new()).await
+}
+
+/// Like [`connect`], but traffic on the control connection is
+/// counted into `stats` (the GUI passes counters it keeps across
+/// reconnects so totals and the rate graph survive a server
+/// restart).
+pub async fn connect_with_stats(
+    server: &str,
+    token: &str,
+    stats: Arc<TrafficCounters>,
+) -> Result<(OperatorSession, mpsc::Receiver<SessionEvent>)> {
     validate_token(token, "operator token")?;
     let stream = connect_any(server).await?;
     let (mut reader, writer) = stream.into_split();
-    let (sink, _writer_task) = spawn_writer(writer);
+    let (sink, _writer_task) = spawn_writer_with_stats(writer, Some(stats.clone()));
     sink.send_control(Frame::AuthRequest {
         token: token.to_string(),
     })
@@ -401,13 +426,16 @@ pub async fn connect(
     .map_err(|_| anyhow::anyhow!("control writer gone"))?;
     let auth = timeout(
         Duration::from_secs(10),
-        read_frame_limited(&mut reader, 64 * 1024),
+        read_frame_limited_counted(&mut reader, 64 * 1024),
     )
     .await
     .map_err(|_| anyhow::anyhow!("timed out waiting for auth response"))??;
+    if let Some((_frame, bytes)) = &auth {
+        stats.add_down(*bytes as u64);
+    }
     match auth {
-        Some(Frame::AuthResponse { ok: true, .. }) => {}
-        Some(Frame::AuthResponse { ok: false, message }) => {
+        Some((Frame::AuthResponse { ok: true, .. }, _)) => {}
+        Some((Frame::AuthResponse { ok: false, message }, _)) => {
             anyhow::bail!("server rejected auth: {}", sanitize_for_log(&message));
         }
         _ => anyhow::bail!("server sent an unexpected frame during auth"),
@@ -427,14 +455,17 @@ pub async fn connect(
     {
         let slot = desktop_slot.clone();
         let notify = desktop_notify.clone();
+        let reader_stats = stats.clone();
         tokio::spawn(async move {
             loop {
-                match read_frame(&mut reader).await {
-                    Ok(Some(frame @ Frame::DesktopFrame { .. })) => {
+                match read_frame_counted(&mut reader).await {
+                    Ok(Some((frame @ Frame::DesktopFrame { .. }, bytes))) => {
+                        reader_stats.add_down(bytes as u64);
                         *slot.lock().unwrap() = Some(frame);
                         notify.notify_one();
                     }
-                    Ok(Some(frame)) => {
+                    Ok(Some((frame, bytes))) => {
+                        reader_stats.add_down(bytes as u64);
                         if incoming_tx.send(Incoming::Frame(frame)).await.is_err() {
                             break;
                         }
@@ -461,7 +492,7 @@ pub async fn connect(
         sink,
         event_tx,
     ));
-    Ok((OperatorSession { cmd_tx }, event_rx))
+    Ok((OperatorSession { cmd_tx, stats }, event_rx))
 }
 
 /// Send a critical event, awaiting channel capacity (bounded
