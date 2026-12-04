@@ -19,5 +19,5 @@
     <color name="ys_error">#FF7A7A</color>
     <color name="ys_error_bg">#4A1E2E</color>
     <color name="ys_on_gold">#241A02</color>
-    <color name="ic_launcher_background">#18123E</color>
+    <color name="ic_launcher_background">#00000000</color>
 </resources>

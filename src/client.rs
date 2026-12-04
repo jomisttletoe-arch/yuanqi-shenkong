@@ -1,7 +1,8 @@
 //! Client side of 元启深空.
 //!
-//! The client keeps one control connection to the server, registers its
-//! forwards, and dials the local service whenever the server asks for a
+//! The client keeps one TLS control connection to the server (see
+//! [`crate::tls`] for the trust rules; there is no plaintext mode),
+//! registers its forwards, and dials the local service whenever the server asks for a
 //! new stream. If the control connection drops, it reconnects with
 //! jittered backoff and re-registers everything.
 //!
@@ -27,11 +28,10 @@
 
 use crate::config::{sanitize_for_log, validate_token, Forward};
 use crate::desktop::{DesktopConfig, DesktopFormat, DesktopService};
-use crate::protocol::{
-    read_frame_counted, read_frame_limited_counted, FileEntry, Frame, DATA_CHUNK_SIZE,
-};
-use crate::sink::{spawn_writer_with_stats, FrameSink};
+use crate::protocol::{read_frame, read_frame_limited, FileEntry, Frame, DATA_CHUNK_SIZE};
+use crate::sink::{spawn_writer, FrameSink};
 use crate::stats::TrafficCounters;
+use crate::tls::{connect_tls, ClientReadHalf, ClientTlsOptions, TlsConnectionInfo, TlsError};
 use anyhow::{Context, Result};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
@@ -42,7 +42,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 use tokio::fs;
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
-use tokio::net::{lookup_host, TcpStream};
+use tokio::net::TcpStream;
 use tokio::process::Command;
 use tokio::sync::{mpsc, Semaphore};
 use tokio::task::{AbortHandle, JoinSet};
@@ -154,30 +154,6 @@ pub(crate) fn check_download_chunk(received_after: u64, total: u64) -> Result<()
     }
 }
 
-/// Resolve `server` (10 s lookup timeout) and try every resolved
-/// address in order (audit M9/M10), 5 s per connect attempt.
-pub(crate) async fn connect_any(server: &str) -> Result<TcpStream> {
-    let addrs: Vec<std::net::SocketAddr> = timeout(Duration::from_secs(10), lookup_host(server))
-        .await
-        .map_err(|_| anyhow::anyhow!("DNS lookup for {:?} timed out", server))?
-        .with_context(|| format!("cannot resolve server address {:?}", server))?
-        .collect();
-    if addrs.is_empty() {
-        anyhow::bail!("cannot resolve server address {:?}", server);
-    }
-    let mut last_err: Option<anyhow::Error> = None;
-    for addr in addrs {
-        match timeout(Duration::from_secs(5), TcpStream::connect(addr)).await {
-            Ok(Ok(stream)) => return Ok(stream),
-            Ok(Err(e)) => last_err = Some(e.into()),
-            Err(_) => {
-                last_err = Some(anyhow::anyhow!("connect to {} timed out", addr));
-            }
-        }
-    }
-    Err(last_err.unwrap_or_else(|| anyhow::anyhow!("cannot connect to {:?}", server)))
-}
-
 /// Send a control frame with a bounded wait, so a wedged writer can
 /// never stall the dispatch loop forever.
 async fn send_ctrl(sink: &FrameSink, frame: Frame) -> Result<(), String> {
@@ -210,10 +186,14 @@ pub struct ClientOptions {
     pub enable_shell: bool,
     pub enable_files: bool,
     /// Optional traffic counters for the control connection
-    /// (wire bytes up/down, cumulative across reconnects). The
-    /// GUI passes its own so it can draw a live traffic graph;
-    /// the CLI leaves this `None`.
+    /// (TLS ciphertext bytes up/down at the socket, cumulative
+    /// across reconnects). The GUI passes its own so it can draw a
+    /// live traffic graph; the CLI leaves this `None`.
     pub stats: Option<Arc<TrafficCounters>>,
+    /// TLS trust settings: pin, known-hosts, custom CA, server
+    /// name, and the first-use prompt callback. Default is
+    /// public-CA verification else confirmed-first-use.
+    pub tls: ClientTlsOptions,
 }
 
 /// Status events a client session reports, for the GUI (the CLI just
@@ -223,8 +203,12 @@ pub struct ClientOptions {
 pub enum ClientEvent {
     /// Resolved `server` to an address and started connecting.
     Connecting { addr: String },
-    /// TCP connected to the server.
-    Connected { peer: String },
+    /// TLS connected to the server (auth not yet done). Carries
+    /// what was verified: fingerprint, trust method, version.
+    Connected {
+        peer: String,
+        tls: TlsConnectionInfo,
+    },
     /// The server accepted our token.
     Authenticated,
     /// A session ended with an error; the client will reconnect.
@@ -332,6 +316,19 @@ pub async fn run_client_with_status(
     let max_delay = Duration::from_secs(30);
     loop {
         let outcome = run_session(&opts, &file_root, &status).await;
+        if let Some(tls_error) = outcome.fatal_tls {
+            // Pin mismatch / rejected prompt / invalid TLS config:
+            // retrying would fail identically (or worse, train the
+            // user to ignore it). Report and stop.
+            tracing::error!("fatal TLS trust failure: {}", tls_error);
+            report_status(
+                &status,
+                ClientEvent::SessionError {
+                    message: tls_error.to_string(),
+                },
+            );
+            return Err(tls_error.into());
+        }
         let wait = if outcome.auth_rejected {
             let message = outcome
                 .error
@@ -396,6 +393,9 @@ struct SessionOutcome {
     auth_rejected: bool,
     duration: Duration,
     error: Option<String>,
+    /// Fatal TLS/trust failure: reconnecting cannot fix it, so
+    /// `run_client` returns this instead of retrying forever.
+    fatal_tls: Option<TlsError>,
 }
 
 impl SessionOutcome {
@@ -405,6 +405,7 @@ impl SessionOutcome {
             auth_rejected: false,
             duration: started.elapsed(),
             error: Some(error),
+            fatal_tls: None,
         }
     }
 }
@@ -746,23 +747,30 @@ async fn run_session(
             addr: opts.server.clone(),
         },
     );
-    let stream = match connect_any(&opts.server).await {
-        Ok(s) => s,
-        Err(e) => return SessionOutcome::failed(started, false, e.to_string()),
-    };
-    let peer = match stream.peer_addr() {
-        Ok(p) => p,
-        Err(e) => return SessionOutcome::failed(started, false, e.to_string()),
-    };
+    let (stream, peer, tls_info) =
+        match connect_tls(&opts.server, &opts.tls, opts.stats.clone()).await {
+            Ok(v) => v,
+            Err(e) if e.is_fatal() => {
+                return SessionOutcome {
+                    authenticated: false,
+                    auth_rejected: false,
+                    duration: started.elapsed(),
+                    error: Some(e.to_string()),
+                    fatal_tls: Some(e),
+                };
+            }
+            Err(e) => return SessionOutcome::failed(started, false, e.to_string()),
+        };
     report_status(
         status,
         ClientEvent::Connected {
             peer: peer.to_string(),
+            tls: tls_info.clone(),
         },
     );
-    tracing::info!("connected to server {}", peer);
-    let (mut reader, writer) = stream.into_split();
-    let (sink, writer_task) = spawn_writer_with_stats(writer, opts.stats.clone());
+    tracing::info!("connected to server {} over {}", peer, tls_info);
+    let (mut reader, writer) = tokio::io::split(stream);
+    let (sink, writer_task) = spawn_writer(writer);
 
     // Authenticate.
     if let Err(e) = send_ctrl(
@@ -779,17 +787,12 @@ async fn run_session(
     }
     let auth = timeout(
         Duration::from_secs(10),
-        read_frame_limited_counted(&mut reader, 64 * 1024),
+        read_frame_limited(&mut reader, 64 * 1024),
     )
     .await;
-    if let Ok(Ok(Some((_frame, bytes)))) = &auth {
-        if let Some(stats) = &opts.stats {
-            stats.add_down(*bytes as u64);
-        }
-    }
     let authenticated = match auth {
-        Ok(Ok(Some((Frame::AuthResponse { ok: true, .. }, _)))) => true,
-        Ok(Ok(Some((Frame::AuthResponse { ok: false, message }, _)))) => {
+        Ok(Ok(Some(Frame::AuthResponse { ok: true, .. }))) => true,
+        Ok(Ok(Some(Frame::AuthResponse { ok: false, message }))) => {
             sink.close();
             let _ = timeout(Duration::from_secs(2), writer_task).await;
             return SessionOutcome {
@@ -797,6 +800,7 @@ async fn run_session(
                 auth_rejected: true,
                 duration: started.elapsed(),
                 error: Some(format!("server rejected auth: {}", message)),
+                fatal_tls: None,
             };
         }
         Ok(Ok(Some(_))) => {
@@ -959,6 +963,7 @@ async fn run_session(
         auth_rejected: false,
         duration: started.elapsed(),
         error: fatal,
+        fatal_tls: None,
     }
 }
 
@@ -969,7 +974,7 @@ async fn dispatch_loop(
     opts: &ClientOptions,
     file_root: &Path,
     status: &Option<mpsc::Sender<ClientEvent>>,
-    reader: &mut tokio::net::tcp::OwnedReadHalf,
+    reader: &mut ClientReadHalf,
     sink: &FrameSink,
     tasks: &Arc<TaskSet>,
     registry: &StreamRegistry,
@@ -990,13 +995,8 @@ async fn dispatch_loop(
                 FRAME_DEADLINE
             ));
         }
-        let frame = match timeout(remaining, read_frame_counted(reader)).await {
-            Ok(Ok(Some((f, bytes)))) => {
-                if let Some(stats) = &opts.stats {
-                    stats.add_down(bytes as u64);
-                }
-                f
-            }
+        let frame = match timeout(remaining, read_frame(reader)).await {
+            Ok(Ok(Some(f))) => f,
             Ok(Ok(None)) => return None,
             Ok(Err(e)) => return Some(format!("control read error: {}", e)),
             Err(_) => {

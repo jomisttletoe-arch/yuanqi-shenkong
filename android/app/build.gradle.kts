@@ -106,7 +106,7 @@ val generateLauncherIcons by tasks.registering {
         }
 
         for ((folder, size) in mipmapSizes) {
-            write(scaled(size, BufferedImage.TYPE_INT_RGB), "$folder/ic_launcher.png")
+            write(scaled(size, BufferedImage.TYPE_INT_ARGB), "$folder/ic_launcher.png")
             val round = scaled(size, BufferedImage.TYPE_INT_ARGB)
             val g = round.createGraphics()
             g.composite = AlphaComposite.DstIn
@@ -115,9 +115,9 @@ val generateLauncherIcons by tasks.registering {
             write(round, "$folder/ic_launcher_round.png")
         }
         // In-app branding image.
-        write(scaled(256, BufferedImage.TYPE_INT_RGB), "drawable-nodpi/logo.png")
+        write(scaled(256, BufferedImage.TYPE_INT_ARGB), "drawable-nodpi/logo.png")
         // Adaptive-icon foreground: logo at 340x340 centred on a
-        // transparent 432x432 canvas (background is a colour resource).
+        // transparent 432x432 canvas; adaptive background is transparent too.
         val foreground = BufferedImage(432, 432, BufferedImage.TYPE_INT_ARGB)
         val g = foreground.createGraphics()
         g.setRenderingHint(
@@ -130,8 +130,32 @@ val generateLauncherIcons by tasks.registering {
     }
 }
 
-tasks.named("preBuild") { dependsOn(generateLauncherIcons) }
+// ---------------------------------------------------------------------------
+// Animated in-app logo, same route: the master is tracked as text in
+// ../../assets/logo-anim.gif.b64 (1000x1000 transparent GIF, base64) and
+// decoded into res/raw/logo_anim.gif before resource processing. The
+// generated GIF is gitignored. Only the in-app logo areas play it
+// (AnimatedLogo.kt); the launcher/round/adaptive program icons above
+// stay static.
+val animatedLogoSource = layout.projectDirectory.file("../../assets/logo-anim.gif.b64")
+
+val generateAnimatedLogo by tasks.registering {
+    description = "Decode assets/logo-anim.gif.b64 into res/raw/logo_anim.gif"
+    inputs.file(animatedLogoSource)
+    outputs.file(resDir.file("raw/logo_anim.gif"))
+    doLast {
+        val gif = Base64.getMimeDecoder().decode(animatedLogoSource.asFile.readText())
+        check(gif.size > 6 && gif.decodeToString(0, 4) == "GIF8") {
+            "decoded animated logo is not a GIF: ${animatedLogoSource.asFile}"
+        }
+        val out = resDir.file("raw/logo_anim.gif").asFile
+        out.parentFile.mkdirs()
+        out.writeBytes(gif)
+    }
+}
+
+tasks.named("preBuild") { dependsOn(generateLauncherIcons, generateAnimatedLogo) }
 tasks.matching {
     (it.name.startsWith("merge") || it.name.startsWith("process")) &&
         it.name.endsWith("Resources")
-}.configureEach { dependsOn(generateLauncherIcons) }
+}.configureEach { dependsOn(generateLauncherIcons, generateAnimatedLogo) }

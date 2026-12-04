@@ -16,9 +16,13 @@
 //! by bytes, and long lists render virtualised.
 
 use crate::backend::{BackendCmd, BackendEvent, BackendHandle};
+use crate::config::{parse_tls_fingerprint, GuiConfig, LoadedConfig};
 use crate::theme;
+use crate::tls_ui::{
+    effective_known_hosts_path, forget_saved_pin, parse_mismatch, saved_pin, short_fingerprint,
+    trust_method_label, MismatchInfo, MismatchKind, Role, TrustPromptInfo, TRUST_PROMPT_TIMEOUT,
+};
 use crate::traffic::TrafficView;
-use crate::config::{GuiConfig, LoadedConfig};
 use std::collections::{HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::mpsc as std_mpsc;
@@ -28,6 +32,7 @@ use yuanqi_shenkong::config::{validate_token, Forward};
 use yuanqi_shenkong::desktop::{DesktopConfig, DesktopFormat};
 use yuanqi_shenkong::protocol::{ClientInfo, FileEntry};
 use yuanqi_shenkong::session::SessionEvent;
+use yuanqi_shenkong::tls::{Fingerprint, TlsConnectionInfo};
 
 const SHELL_TEXT_CAP: usize = 1024 * 1024; // 1 MiB retained shell output
 const SHELL_LINE_CAP: usize = 2048; // chars per retained line
@@ -62,6 +67,18 @@ enum ClientState {
     Stopping {
         since: Instant,
     },
+    /// Task ended with an error (e.g. a fatal TLS trust failure).
+    /// Distinct from Stopped so a refused connection never looks
+    /// like it is still reconnecting; Start works from here.
+    Failed,
+}
+
+/// Fingerprint-mismatch explanation modal contents. There is no
+/// "connect anyway" action by design; the only button is close.
+struct MismatchModal {
+    role: Role,
+    server: String,
+    info: MismatchInfo,
 }
 
 struct PendingShell {
@@ -114,6 +131,8 @@ enum DialogRequest {
         client_id: u32,
         dir: String,
     },
+    /// Pick a custom CA bundle PEM for the TLS settings.
+    CaCert,
 }
 
 pub struct GuiApp {
@@ -133,6 +152,31 @@ pub struct GuiApp {
     operator_status: String,
     client_state: ClientState,
     client_status: String,
+    /// TLS details of the live operator / client connection.
+    operator_tls: Option<TlsConnectionInfo>,
+    client_tls: Option<TlsConnectionInfo>,
+    /// Server snapshots taken at Connect / Start click time, so
+    /// modals name the server that was actually contacted even if
+    /// the field is edited afterwards.
+    operator_server: String,
+    client_server: String,
+    /// Presented first-use trust prompt (modal), if any.
+    trust_prompt: Option<TrustPromptInfo>,
+    trust_prompt_shown_at: Option<Instant>,
+    /// Highest prompt id already closed; stale refresh events for
+    /// it (or older) are ignored.
+    trust_prompt_closed_max: u64,
+    mismatch_modal: Option<MismatchModal>,
+    forget_confirm: bool,
+    /// Saved known-hosts pin for the current server field, and the
+    /// (server, known-hosts field) it was read for.
+    saved_pin: Option<Result<Option<Fingerprint>, String>>,
+    saved_pin_key: Option<(String, String)>,
+    tls_status: String,
+    tls_status_error: bool,
+    /// Which modal already had keyboard focus cleared once, so
+    /// Enter can never land on a default trust button.
+    focus_cleared_modal: String,
 
     new_forward: String,
     clients: Vec<ClientInfo>,
@@ -186,8 +230,11 @@ pub struct GuiApp {
     log: VecDeque<String>,
     log_bytes: usize,
 
-    /// Branding texture decoded from the embedded logo.
+    /// Static branding texture (window icon artwork), also the
+    /// fallback when the animated logo cannot be decoded.
     logo_texture: Option<egui::TextureHandle>,
+    /// Looping animated logo for the top bar, when it decoded.
+    logo_anim: Option<AnimatedLogo>,
     /// Live traffic graph state (fed by 1 Hz backend samples).
     traffic: TrafficView,
 }
@@ -197,6 +244,7 @@ impl GuiApp {
         install_cjk_font(&cc.egui_ctx);
         theme::apply(&cc.egui_ctx);
         let logo_texture = load_logo_texture(&cc.egui_ctx);
+        let logo_anim = load_animated_logo(&cc.egui_ctx);
         let cfg = loaded.config;
         GuiApp {
             backend: crate::backend::spawn_backend(),
@@ -214,6 +262,20 @@ impl GuiApp {
             operator_status: "not connected".to_string(),
             client_state: ClientState::Stopped,
             client_status: "client not running".to_string(),
+            operator_tls: None,
+            client_tls: None,
+            operator_server: String::new(),
+            client_server: String::new(),
+            trust_prompt: None,
+            trust_prompt_shown_at: None,
+            trust_prompt_closed_max: 0,
+            mismatch_modal: None,
+            forget_confirm: false,
+            saved_pin: None,
+            saved_pin_key: None,
+            tls_status: String::new(),
+            tls_status_error: false,
+            focus_cleared_modal: String::new(),
             new_forward: String::new(),
             clients: Vec::new(),
             selected_client: None,
@@ -257,6 +319,7 @@ impl GuiApp {
             log: VecDeque::new(),
             log_bytes: 0,
             logo_texture,
+            logo_anim,
             traffic: TrafficView::default(),
         }
     }
@@ -320,6 +383,10 @@ impl GuiApp {
         self.operator_status = "backend died".to_string();
         self.client_state = ClientState::Stopped;
         self.client_status = "backend died".to_string();
+        self.operator_tls = None;
+        self.client_tls = None;
+        self.trust_prompt = None;
+        self.trust_prompt_shown_at = None;
         self.reset_target_state(false);
         self.clients.clear();
         self.selected_client = None;
@@ -447,11 +514,21 @@ impl GuiApp {
             self.operator_status = e.to_string();
             return;
         }
+        let tls = match self.cfg.tls_settings() {
+            Ok(tls) => tls,
+            Err(e) => {
+                self.operator_status = e;
+                return;
+            }
+        };
         self.save_now();
+        self.operator_tls = None;
+        self.operator_server = self.cfg.server.trim().to_string();
         self.operator_status = format!("connecting to {} …", self.cfg.server.trim());
         if self.send(BackendCmd::ConnectOperator {
             server: self.cfg.server.trim().to_string(),
             token,
+            tls,
         }) {
             self.operator_state = OperatorState::Connecting {
                 since: Instant::now(),
@@ -462,6 +539,8 @@ impl GuiApp {
     }
 
     fn disconnect_operator(&mut self) {
+        self.drop_role_from_prompt(Role::Operator);
+        self.operator_tls = None;
         match self.operator_state {
             OperatorState::Connecting { .. } => {
                 self.send(BackendCmd::DisconnectOperator);
@@ -479,7 +558,7 @@ impl GuiApp {
     }
 
     fn start_client(&mut self) {
-        if self.client_state != ClientState::Stopped {
+        if !matches!(self.client_state, ClientState::Stopped | ClientState::Failed) {
             return;
         }
         if let Err(e) = validate_server_addr(self.cfg.server.trim()) {
@@ -531,7 +610,16 @@ impl GuiApp {
         } else {
             None
         };
+        let tls = match self.cfg.tls_settings() {
+            Ok(tls) => tls,
+            Err(e) => {
+                self.client_status = e;
+                return;
+            }
+        };
         self.save_now();
+        self.client_tls = None;
+        self.client_server = self.cfg.server.trim().to_string();
         self.client_status = format!("starting client → {} …", self.cfg.server.trim());
         if self.send(BackendCmd::StartClient {
             server: self.cfg.server.trim().to_string(),
@@ -542,6 +630,7 @@ impl GuiApp {
             desktop,
             enable_shell: self.cfg.shell_enabled,
             enable_files: self.cfg.files_enabled,
+            tls,
         }) {
             self.client_state = ClientState::Starting;
         } else {
@@ -550,14 +639,191 @@ impl GuiApp {
     }
 
     fn stop_client(&mut self) {
-        if self.client_state == ClientState::Stopped {
+        if matches!(self.client_state, ClientState::Stopped | ClientState::Failed) {
             return;
         }
+        self.drop_role_from_prompt(Role::Client);
+        self.client_tls = None;
         self.client_state = ClientState::Stopping {
             since: Instant::now(),
         };
         self.client_status = "stopping client …".to_string();
         self.send(BackendCmd::StopClient);
+    }
+
+    // -- TLS trust prompt / saved pin --------------------------------
+
+    /// Locally remove one role from the open trust modal when its
+    /// connection is cancelled; the backend registry does the
+    /// authoritative reject and confirms with an event.
+    fn drop_role_from_prompt(&mut self, role: Role) {
+        if let Some(info) = &mut self.trust_prompt {
+            if info.roles.contains(&role) {
+                info.roles.retain(|r| *r != role);
+                if info.roles.is_empty() {
+                    self.trust_prompt_closed_max =
+                        self.trust_prompt_closed_max.max(info.id);
+                    self.trust_prompt = None;
+                    self.trust_prompt_shown_at = None;
+                }
+            }
+        }
+    }
+
+    /// Answer the presented trust modal. The modal only closes
+    /// once the decision is really queued to the backend.
+    fn decide_trust_prompt(&mut self, trust: bool) {
+        let Some(info) = self.trust_prompt.clone() else {
+            return;
+        };
+        if self.send(BackendCmd::TrustDecision {
+            id: info.id,
+            trust,
+        }) {
+            self.trust_prompt_closed_max = self.trust_prompt_closed_max.max(info.id);
+            self.trust_prompt = None;
+            self.trust_prompt_shown_at = None;
+            for role in &info.roles {
+                match role {
+                    Role::Operator => {
+                        self.operator_status = if trust {
+                            "已信任服务器指纹，正在连接…".to_string()
+                        } else {
+                            "已取消信任，连接已拒绝（未发送 token）".to_string()
+                        };
+                    }
+                    Role::Client => {
+                        self.client_status = if trust {
+                            "已信任服务器指纹，正在连接…".to_string()
+                        } else {
+                            "已取消信任，连接已拒绝（未发送 token）".to_string()
+                        };
+                    }
+                }
+            }
+            self.push_log(if trust {
+                format!("TLS fingerprint trusted for {}", info.server)
+            } else {
+                format!("TLS fingerprint rejected for {}", info.server)
+            });
+            // A trusted pin is stored by the core before it
+            // reconnects; re-read the saved pin once connected
+            // (and right away, in case it already landed).
+            self.saved_pin_key = None;
+        }
+    }
+
+    /// Show the mismatch explanation modal (deduplicated: the
+    /// client path reports the same failure twice, as a session
+    /// error and then as the task ending).
+    fn show_mismatch(&mut self, role: Role, server: &str, message: &str) {
+        let Some(info) = parse_mismatch(message) else {
+            return;
+        };
+        if let Some(existing) = &self.mismatch_modal {
+            if existing.role == role && existing.info == info {
+                return;
+            }
+        }
+        self.mismatch_modal = Some(MismatchModal {
+            role,
+            server: if server.is_empty() {
+                self.cfg.server.trim().to_string()
+            } else {
+                server.to_string()
+            },
+            info,
+        });
+        self.push_log(format!(
+            "TLS fingerprint mismatch for {} ({}): connection refused, no token sent",
+            server,
+            role.label_en()
+        ));
+    }
+
+    /// Re-read the saved known-hosts pin for the server field when
+    /// it (or the known-hosts path field) changed, debounced while
+    /// typing, or immediately when `force` (connect / disconnect /
+    /// forget / prompt decided).
+    fn refresh_saved_pin(&mut self, force: bool) {
+        let key = (
+            self.cfg.server.trim().to_string(),
+            self.cfg.tls_known_hosts.trim().to_string(),
+        );
+        if !force && self.saved_pin_key.as_ref() == Some(&key) {
+            return;
+        }
+        if !force {
+            if let Some(edited) = self.cfg_last_edit {
+                if edited.elapsed() < Duration::from_millis(400) {
+                    return; // still typing; retry on a later frame
+                }
+            }
+        }
+        self.saved_pin = Some(if validate_server_addr(&key.0).is_err() {
+            Err("服务器地址填完整（host:port）后，这里会显示已保存的指纹".to_string())
+        } else {
+            let path = if key.1.is_empty() {
+                None
+            } else {
+                Some(std::path::Path::new(&key.1))
+            };
+            saved_pin(&key.0, path)
+        });
+        self.saved_pin_key = Some(key);
+    }
+
+    /// Forget the saved pin exactly as displayed (server and
+    /// known-hosts path from when it was read), via the core
+    /// helper. Errors are shown, never swallowed.
+    fn forget_saved_pin_now(&mut self) {
+        self.forget_confirm = false;
+        let Some((server, known_hosts)) = self.saved_pin_key.clone() else {
+            return;
+        };
+        let path = if known_hosts.is_empty() {
+            None
+        } else {
+            Some(std::path::Path::new(&known_hosts))
+        };
+        match forget_saved_pin(&server, path) {
+            Ok(true) => {
+                self.tls_status = format!(
+                    "已忘记 {} 的已保存指纹；下次连接会像首次连接一样要求重新核对确认。",
+                    server
+                );
+                self.tls_status_error = false;
+                self.push_log(format!("forgot saved TLS fingerprint for {}", server));
+            }
+            Ok(false) => {
+                self.tls_status =
+                    "没有找到已保存的指纹（可能已经被删除），无需再忘记。".to_string();
+                self.tls_status_error = false;
+            }
+            Err(e) => {
+                self.tls_status = format!("忘记指纹失败：{}", sanitize(&e, 512));
+                self.tls_status_error = true;
+            }
+        }
+        self.refresh_saved_pin(true);
+    }
+
+    /// Pick a custom CA bundle PEM with the native file dialog
+    /// (same off-thread pattern as upload/download).
+    fn pick_ca_cert(&mut self) {
+        if self.dialog.is_some() {
+            return;
+        }
+        let (tx, rx) = std_mpsc::channel();
+        std::thread::spawn(move || {
+            let picked = rfd::FileDialog::new()
+                .add_filter("PEM certificate", &["pem", "crt", "cer"])
+                .pick_file();
+            let _ = tx.send(picked);
+        });
+        self.dialog = Some((DialogRequest::CaCert, rx));
+        self.tls_status = "请选择 CA 证书文件（PEM）…".to_string();
+        self.tls_status_error = false;
     }
 
     fn run_shell(&mut self) {
@@ -730,6 +996,22 @@ impl GuiApp {
             Err(std_mpsc::TryRecvError::Disconnected) => None,
         };
         let (request, _) = self.dialog.take().unwrap();
+        // The CA picker is a settings action: it works whether or
+        // not the operator is connected.
+        if matches!(request, DialogRequest::CaCert) {
+            match picked {
+                Some(path) => {
+                    self.cfg.tls_ca_cert = path.display().to_string();
+                    self.tls_status = format!("已选择 CA 证书文件：{}", path.display());
+                    self.tls_status_error = false;
+                }
+                None => {
+                    self.tls_status = "已取消选择 CA 证书文件。".to_string();
+                    self.tls_status_error = false;
+                }
+            }
+            return;
+        }
         let Some(local) = picked else {
             self.transfer_status = "cancelled".to_string();
             return;
@@ -739,6 +1021,7 @@ impl GuiApp {
             return;
         }
         match request {
+            DialogRequest::CaCert => unreachable!("handled above"),
             DialogRequest::Download {
                 client_id,
                 remote,
@@ -998,7 +1281,66 @@ impl GuiApp {
             }
             BackendEvent::Session(se) => self.on_session_event(se),
             BackendEvent::Client(ce) => self.on_client_event(ce),
+            BackendEvent::TrustPrompt(info) => {
+                if info.id <= self.trust_prompt_closed_max {
+                    return; // stale refresh for a decided prompt
+                }
+                let same = self
+                    .trust_prompt
+                    .as_ref()
+                    .map(|cur| cur.id == info.id)
+                    .unwrap_or(false);
+                if !same {
+                    self.trust_prompt_shown_at = Some(Instant::now());
+                    self.release_all_input();
+                    self.desktop_focused = false;
+                    self.push_log(format!(
+                        "TLS first-use confirmation needed for {} ({})",
+                        info.server, info.fingerprint
+                    ));
+                }
+                for role in &info.roles {
+                    match role {
+                        Role::Operator => {
+                            self.operator_status =
+                                "等待确认服务器 TLS 指纹…（见弹窗）".to_string();
+                        }
+                        Role::Client => {
+                            self.client_status =
+                                "等待确认服务器 TLS 指纹…（见弹窗）".to_string();
+                        }
+                    }
+                }
+                self.trust_prompt = Some(info);
+            }
+            BackendEvent::TrustPromptClosed { id } => {
+                self.trust_prompt_closed_max = self.trust_prompt_closed_max.max(id);
+                if self
+                    .trust_prompt
+                    .as_ref()
+                    .map(|cur| cur.id == id)
+                    .unwrap_or(false)
+                {
+                    self.trust_prompt = None;
+                    self.trust_prompt_shown_at = None;
+                    // Timed out or cancelled from the backend side.
+                    if matches!(self.operator_state, OperatorState::Connecting { .. }) {
+                        self.operator_status =
+                            "指纹确认已取消或超时，连接已拒绝（未发送 token）".to_string();
+                    }
+                }
+                // A fresh handshake/auth gets its full budget after
+                // a prompt decision instead of inheriting the time
+                // the user spent comparing fingerprints.
+                if let OperatorState::Connecting { since } = &mut self.operator_state {
+                    *since = Instant::now();
+                }
+                self.saved_pin_key = None;
+            }
             BackendEvent::OperatorConnectFailed(msg) => {
+                self.show_mismatch(Role::Operator, &self.operator_server.clone(), &msg);
+                self.operator_tls = None;
+                self.saved_pin_key = None;
                 let msg = sanitize(&msg, 512);
                 match self.operator_state {
                     OperatorState::Connecting { .. } => {
@@ -1015,8 +1357,19 @@ impl GuiApp {
                 self.push_log(format!("operator: {}", msg));
             }
             BackendEvent::ClientFailed(msg) => {
-                self.client_state = ClientState::Stopped;
-                self.client_status = format!("client failed: {}", sanitize(&msg, 512));
+                // Fatal (including TLS trust failures, which the
+                // core never retries): a distinct Failed state, so
+                // it cannot look like endless reconnecting.
+                self.show_mismatch(Role::Client, &self.client_server.clone(), &msg);
+                self.client_state = ClientState::Failed;
+                self.client_tls = None;
+                self.saved_pin_key = None;
+                self.client_status = if parse_mismatch(&msg).is_some() {
+                    "客户端已停止：TLS 指纹不一致，连接被拒绝，不会自动重连（见弹窗）"
+                        .to_string()
+                } else {
+                    format!("client failed: {}", sanitize(&msg, 512))
+                };
                 self.push_log(self.client_status.clone());
             }
             BackendEvent::ClientNotice(msg) => {
@@ -1025,7 +1378,9 @@ impl GuiApp {
             }
             BackendEvent::ClientStopped => {
                 self.client_state = ClientState::Stopped;
+                self.client_tls = None;
                 self.client_status = "client stopped".to_string();
+                self.saved_pin_key = None;
             }
             BackendEvent::DesktopFrameDecoded {
                 session_id,
@@ -1081,16 +1436,28 @@ impl GuiApp {
 
     fn on_session_event(&mut self, ev: SessionEvent) {
         match ev {
-            SessionEvent::Connected => {
+            SessionEvent::Connected { tls } => {
                 self.operator_state = OperatorState::Connected;
-                self.operator_status = format!("connected to {}", self.cfg.server.trim());
-                self.push_log("operator connected".to_string());
+                self.operator_status = format!(
+                    "connected to {} · TLS 已加密 {}",
+                    self.operator_server,
+                    short_fingerprint(&tls.fingerprint)
+                );
+                self.push_log(format!(
+                    "operator connected over TLS ({}, {})",
+                    tls.fingerprint,
+                    tls.trust_method.as_str()
+                ));
+                self.operator_tls = Some(tls);
+                self.saved_pin_key = None;
                 self.send(BackendCmd::RefreshClients);
                 self.last_refresh = Some(Instant::now());
             }
             SessionEvent::Disconnected(reason) => {
                 let was_connected = self.operator_connected();
                 self.operator_state = OperatorState::Disconnected;
+                self.operator_tls = None;
+                self.saved_pin_key = None;
                 self.reset_operator_state(false);
                 if was_connected || !reason.contains("by user") {
                     self.operator_status = format!("disconnected: {}", sanitize(&reason, 256));
@@ -1405,24 +1772,36 @@ impl GuiApp {
     }
 
     fn on_client_event(&mut self, ev: ClientEvent) {
+        // A live task only: events arriving after Stop/Failed are
+        // stale and must not resurrect the client state.
+        let live = matches!(
+            self.client_state,
+            ClientState::Starting | ClientState::Running | ClientState::Stopping { .. }
+        );
         match ev {
             ClientEvent::Connecting { addr } => {
-                if self.client_state != ClientState::Stopped {
+                if live {
                     self.client_state = ClientState::Starting;
+                    self.client_tls = None;
                 }
                 self.client_status = format!("connecting to {} …", sanitize(&addr, 256));
             }
-            ClientEvent::Connected { peer } => {
-                // TCP up is not "running" until authenticated (L7).
-                if self.client_state != ClientState::Stopped {
+            ClientEvent::Connected { peer, tls } => {
+                // TCP+TLS up is not "running" until authenticated.
+                if live {
                     self.client_state = ClientState::Starting;
                 }
-                self.client_status =
-                    format!("connected to {}, authenticating …", sanitize(&peer, 256));
+                self.client_status = format!(
+                    "connected to {}, TLS 已加密 {}，authenticating …",
+                    sanitize(&peer, 256),
+                    short_fingerprint(&tls.fingerprint)
+                );
+                self.client_tls = Some(tls);
             }
             ClientEvent::Authenticated => {
                 self.client_state = ClientState::Running;
                 self.client_status = "client connected and authenticated".to_string();
+                self.saved_pin_key = None;
             }
             ClientEvent::SessionError { message } => {
                 if self.client_state == ClientState::Running
@@ -1430,17 +1809,34 @@ impl GuiApp {
                 {
                     self.client_state = ClientState::Starting;
                 }
-                self.client_status = format!("client error: {}", sanitize(&message, 512));
+                self.client_tls = None;
+                if parse_mismatch(&message).is_some() {
+                    // Fatal trust failure: the task is ending and
+                    // will not reconnect. Say so immediately; the
+                    // ClientFailed event flips the state to Failed.
+                    self.show_mismatch(Role::Client, &self.client_server.clone(), &message);
+                    self.client_status =
+                        "TLS 指纹不一致，连接被拒绝，不会自动重连（见弹窗）".to_string();
+                } else {
+                    self.client_status = format!("client error: {}", sanitize(&message, 512));
+                }
                 self.push_log(format!("client: {}", sanitize(&message, 512)));
             }
             ClientEvent::Reconnecting { delay_secs } => {
-                if self.client_state != ClientState::Stopped {
+                if matches!(
+                    self.client_state,
+                    ClientState::Starting | ClientState::Running
+                ) {
                     self.client_state = ClientState::Starting;
+                    self.client_tls = None;
+                    self.client_status = format!("reconnecting in {}s …", delay_secs);
                 }
-                self.client_status = format!("reconnecting in {}s …", delay_secs);
             }
             ClientEvent::AuthRejected { message } => {
-                if self.client_state != ClientState::Stopped {
+                if matches!(
+                    self.client_state,
+                    ClientState::Starting | ClientState::Running
+                ) {
                     self.client_state = ClientState::Starting;
                 }
                 self.client_status =
@@ -1451,7 +1847,10 @@ impl GuiApp {
                 remote_port,
                 message,
             } => {
-                if self.client_state != ClientState::Stopped {
+                if matches!(
+                    self.client_state,
+                    ClientState::Starting | ClientState::Running
+                ) {
                     self.client_state = ClientState::Starting;
                 }
                 self.client_status = format!(
@@ -1467,11 +1866,25 @@ impl GuiApp {
     /// Pending-request deadlines (M17) and connect/stop timeouts.
     fn check_deadlines(&mut self) {
         let now = Instant::now();
+        let operator_prompt_open = self
+            .trust_prompt
+            .as_ref()
+            .map(|info| info.roles.contains(&Role::Operator))
+            .unwrap_or(false);
         if let OperatorState::Connecting { since } = self.operator_state {
-            if now.duration_since(since) > Duration::from_secs(35) {
+            if !operator_prompt_open && now.duration_since(since) > Duration::from_secs(35) {
                 self.send(BackendCmd::DisconnectOperator);
                 self.operator_state = OperatorState::Disconnected;
                 self.operator_status = "connect timed out".to_string();
+            }
+        }
+        // Failsafe: the backend rejects an unanswered prompt at
+        // TRUST_PROMPT_TIMEOUT and closes the modal; if that event
+        // was somehow lost, reject from here a few seconds later
+        // instead of leaving a dead modal over a parked connect.
+        if let (Some(_), Some(shown_at)) = (&self.trust_prompt, self.trust_prompt_shown_at) {
+            if now.duration_since(shown_at) > TRUST_PROMPT_TIMEOUT + Duration::from_secs(5) {
+                self.decide_trust_prompt(false);
             }
         }
         if let ClientState::Stopping { since } = self.client_state {
@@ -1544,6 +1957,7 @@ impl eframe::App for GuiApp {
         self.poll_dialog();
         self.check_deadlines();
         self.check_config_dirty();
+        self.refresh_saved_pin(false);
 
         for ev in &ctx.input(|i| i.events.clone()) {
             if let egui::Event::WindowFocused(focused) = ev {
@@ -1560,7 +1974,9 @@ impl eframe::App for GuiApp {
         // or focus surrender can eat them while the desktop view
         // holds focus (M12); they are replayed to the remote in
         // show_desktop. Window focus loss releases held keys.
-        if self.desktop_focused && self.desktop_session.is_some() {
+        let modal_open =
+            self.trust_prompt.is_some() || self.mismatch_modal.is_some() || self.forget_confirm;
+        if self.desktop_focused && self.desktop_session.is_some() && !modal_open {
             let events = ctx.input(|i| i.events.clone());
             let mut stash = Vec::new();
             for ev in &events {
@@ -1629,16 +2045,30 @@ impl eframe::App for GuiApp {
             || self.pending_desktop.is_some()
             || self.shell_running
             || self.operator_state != OperatorState::Disconnected
-            || self.client_state != ClientState::Stopped
+            || matches!(
+                self.client_state,
+                ClientState::Starting | ClientState::Running | ClientState::Stopping { .. }
+            )
+            || self.trust_prompt.is_some()
             || self.pending_transfer.is_some()
             || self.pending_list.is_some()
             || self.dialog.is_some()
             || self.cfg_last_edit.is_some();
-        ctx.request_repaint_after(if live {
+        let mut repaint_after = if live {
             Duration::from_millis(200)
         } else {
             Duration::from_secs(1)
-        });
+        };
+        // The animated logo advances on its frame delays (40 ms
+        // for the current asset); wake at the next frame boundary
+        // instead of busy-looping. Unfocused windows keep the
+        // slower cadence above.
+        if self.window_focused {
+            if let Some(anim) = &self.logo_anim {
+                repaint_after = repaint_after.min(anim.next_frame_in().max(Duration::from_millis(5)));
+            }
+        }
+        ctx.request_repaint_after(repaint_after);
 
         // ---- Top bar: branding + prominent connection status ----
         egui::TopBottomPanel::top("top")
@@ -1649,11 +2079,17 @@ impl eframe::App for GuiApp {
             )
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
-                    if let Some(logo) = &self.logo_texture {
+                    let logo = self
+                        .logo_anim
+                        .as_ref()
+                        .map(|anim| anim.current_texture())
+                        .or(self.logo_texture.as_ref());
+                    if let Some(logo) = logo {
+                        // Transparent-background logo (animated,
+                        // static fallback): no corner clipping, it
+                        // blends into the deep-blue top bar.
                         ui.add(
-                            egui::Image::new(logo)
-                                .fit_to_exact_size(egui::vec2(46.0, 46.0))
-                                .corner_radius(egui::CornerRadius::same(10)),
+                            egui::Image::new(logo).fit_to_exact_size(egui::vec2(46.0, 46.0)),
                         );
                     }
                     ui.vertical(|ui| {
@@ -1683,8 +2119,49 @@ impl eframe::App for GuiApp {
                         ClientState::Starting => ("本机客户端 连接中…", theme::AMBER),
                         ClientState::Stopping { .. } => ("本机客户端 停止中…", theme::AMBER),
                         ClientState::Stopped => ("本机客户端 未启动", theme::MUTED),
+                        ClientState::Failed => ("本机客户端 已停止（错误）", theme::RED),
                     };
                     theme::status_pill(ui, cl_label, cl_color);
+                    // TLS pill(s): one when both roles share a
+                    // server fingerprint, labelled ones otherwise.
+                    let op_fp = if self.operator_connected() {
+                        self.operator_tls.as_ref().map(|t| t.fingerprint)
+                    } else {
+                        None
+                    };
+                    let cl_fp = if matches!(
+                        self.client_state,
+                        ClientState::Starting | ClientState::Running
+                    ) {
+                        self.client_tls.as_ref().map(|t| t.fingerprint)
+                    } else {
+                        None
+                    };
+                    match (op_fp, cl_fp) {
+                        (Some(a), Some(b)) if a == b => {
+                            theme::status_pill(
+                                ui,
+                                &format!("TLS 已加密 {}", short_fingerprint(&a)),
+                                theme::GREEN,
+                            );
+                        }
+                        (op, cl) => {
+                            if let Some(fp) = op {
+                                theme::status_pill(
+                                    ui,
+                                    &format!("TLS 已加密 操作端 {}", short_fingerprint(&fp)),
+                                    theme::GREEN,
+                                );
+                            }
+                            if let Some(fp) = cl {
+                                theme::status_pill(
+                                    ui,
+                                    &format!("TLS 已加密 本机 {}", short_fingerprint(&fp)),
+                                    theme::GREEN,
+                                );
+                            }
+                        }
+                    }
                     if self.selected_client.is_some() {
                         theme::status_pill(
                             ui,
@@ -1810,6 +2287,10 @@ impl eframe::App for GuiApp {
                     Tab::Desktop => self.show_desktop(ctx, ui),
                 }
             });
+
+        // ---- Modals (trust prompt first, then mismatch, then
+        // forget confirmation): one at a time, over everything ----
+        self.show_modals(ctx);
     }
 }
 
@@ -1905,6 +2386,7 @@ impl GuiApp {
                 ui.add_space(6.0);
                 theme::error_banner(ui, &self.operator_status);
             }
+            self.show_tls_section(ui, connecting);
         });
 
         ui.add_space(10.0);
@@ -2011,7 +2493,7 @@ impl GuiApp {
             }
             ui.add_space(8.0);
             ui.horizontal(|ui| match self.client_state {
-                ClientState::Stopped => {
+                ClientState::Stopped | ClientState::Failed => {
                     let resp = ui.add_enabled(
                         !self.backend_dead,
                         egui::Button::new(
@@ -2100,6 +2582,476 @@ impl GuiApp {
             });
             theme::hint(ui, "改完转发后重启本机客户端生效。");
         });
+    }
+
+
+    /// TLS settings + live TLS status, inside the connection card
+    /// where the server/token fields are — surfaced, not buried
+    /// in a settings page. Edits apply to the next connect/start
+    /// (each attempt snapshots them).
+    fn show_tls_section(&mut self, ui: &mut egui::Ui, connecting: bool) {
+        ui.add_space(10.0);
+        ui.separator();
+        ui.add_space(6.0);
+        theme::section_title(ui, "TLS 加密与服务器身份 TLS");
+        theme::hint(
+            ui,
+            "所有连接都走 TLS 加密，旧版明文服务端连不上。首次连接会弹窗让你核对服务器指纹，确认后保存，之后自动核对。All connections are TLS-encrypted; old plaintext servers cannot connect.",
+        );
+
+        // Live connection details, per role.
+        if let Some(info) = self.operator_tls.clone() {
+            if self.operator_connected() {
+                ui.add_space(6.0);
+                show_tls_info(ui, "操作端 Operator", &info);
+            }
+        }
+        if let Some(info) = self.client_tls.clone() {
+            if matches!(
+                self.client_state,
+                ClientState::Starting | ClientState::Running
+            ) {
+                ui.add_space(6.0);
+                show_tls_info(ui, "本机客户端 This machine", &info);
+            }
+        }
+
+        ui.add_space(8.0);
+        ui.label(
+            egui::RichText::new("期望指纹 Expected fingerprint（可选，留空=首次连接弹窗确认）")
+                .small()
+                .color(theme::MUTED),
+        );
+        ui.add_enabled(
+            !connecting,
+            egui::TextEdit::singleline(&mut self.cfg.tls_fingerprint)
+                .hint_text("SHA256:AA:BB:…（服务端启动时会打印）")
+                .font(egui::FontId::monospace(12.0))
+                .desired_width(f32::INFINITY),
+        );
+        if let Err(e) = parse_tls_fingerprint(&self.cfg.tls_fingerprint) {
+            ui.label(egui::RichText::new(e).small().color(theme::RED));
+        }
+        ui.add_space(4.0);
+        ui.label(
+            egui::RichText::new("CA 证书文件 CA certificate (PEM)（可选，留空=系统公共根证书）")
+                .small()
+                .color(theme::MUTED),
+        );
+        ui.horizontal(|ui| {
+            ui.add_enabled(
+                !connecting,
+                egui::TextEdit::singleline(&mut self.cfg.tls_ca_cert)
+                    .hint_text("留空即可；自建 CA 时填 PEM 文件路径")
+                    .desired_width(218.0),
+            );
+            if ui
+                .add_enabled(!connecting && self.dialog.is_none(), egui::Button::new("浏览…"))
+                .clicked()
+            {
+                self.pick_ca_cert();
+            }
+        });
+        ui.add_space(4.0);
+        ui.label(
+            egui::RichText::new("服务器名 Server name（可选，留空=用服务器地址里的主机名）")
+                .small()
+                .color(theme::MUTED),
+        );
+        ui.add_enabled(
+            !connecting,
+            egui::TextEdit::singleline(&mut self.cfg.tls_server_name)
+                .hint_text("证书里的名字与地址主机名不同时才填")
+                .desired_width(f32::INFINITY),
+        );
+        ui.add_space(4.0);
+        ui.label(
+            egui::RichText::new("已保存指纹文件 Known-hosts file（可选，留空=默认位置）")
+                .small()
+                .color(theme::MUTED),
+        );
+        ui.add_enabled(
+            !connecting,
+            egui::TextEdit::singleline(&mut self.cfg.tls_known_hosts)
+                .hint_text("留空用默认位置")
+                .desired_width(f32::INFINITY),
+        );
+        let known_hosts_field = self.cfg.tls_known_hosts.trim();
+        let effective = effective_known_hosts_path(if known_hosts_field.is_empty() {
+            None
+        } else {
+            Some(std::path::Path::new(known_hosts_field))
+        });
+        theme::hint(
+            ui,
+            &match effective {
+                Some(path) => format!("实际使用的文件：{}", path.display()),
+                None => "实际使用的文件：（系统配置目录未知，请在上面填一个路径）".to_string(),
+            },
+        );
+
+        ui.add_space(8.0);
+        ui.label(
+            egui::RichText::new(format!(
+                "已保存的指纹 Saved fingerprint（{}）",
+                sanitize(self.cfg.server.trim(), 128)
+            ))
+            .small()
+            .color(theme::MUTED),
+        );
+        let mut forget_clicked = false;
+        match &self.saved_pin {
+            Some(Ok(Some(fp))) => {
+                fingerprint_label(ui, fp);
+                if ui.button("忘记已保存指纹 Forget saved fingerprint").clicked() {
+                    forget_clicked = true;
+                }
+                theme::hint(
+                    ui,
+                    "只有确认服务器有意更换了证书/身份时才忘记；忘记后下次连接会重新弹窗核对。",
+                );
+            }
+            Some(Ok(None)) => {
+                theme::hint(ui, "尚未保存。首次连接确认后会自动保存到这里。");
+            }
+            Some(Err(e)) => {
+                ui.label(
+                    egui::RichText::new(sanitize(e, 512))
+                        .small()
+                        .color(theme::AMBER),
+                );
+            }
+            None => {
+                theme::hint(ui, "读取中…");
+            }
+        }
+        if forget_clicked {
+            self.forget_confirm = true;
+        }
+        if !self.tls_status.is_empty() {
+            ui.add_space(4.0);
+            ui.label(
+                egui::RichText::new(&self.tls_status).small().color(
+                    if self.tls_status_error {
+                        theme::RED
+                    } else {
+                        theme::MUTED
+                    },
+                ),
+            );
+        }
+        theme::hint(ui, "以上 TLS 设置在下次连接/启动客户端时生效。");
+    }
+
+    /// One modal at a time, in priority order: first-use trust
+    /// prompt, fingerprint mismatch, forget confirmation.
+    fn show_modals(&mut self, ctx: &egui::Context) {
+        if self.trust_prompt.is_some() {
+            self.show_trust_modal(ctx);
+        } else if self.mismatch_modal.is_some() {
+            self.show_mismatch_modal(ctx);
+        } else if self.forget_confirm {
+            self.show_forget_modal(ctx);
+        }
+    }
+
+    /// Clear keyboard focus once when a modal first appears, so
+    /// a stray Enter (e.g. from the shell input) can never land
+    /// on a trust button. Tabbing to a button afterwards is a
+    /// deliberate act and still works.
+    fn clear_focus_once(&mut self, ctx: &egui::Context, key: &str) {
+        if self.focus_cleared_modal != key {
+            self.focus_cleared_modal = key.to_string();
+            ctx.memory_mut(|m| {
+                if let Some(id) = m.focused() {
+                    m.surrender_focus(id);
+                }
+            });
+            self.release_all_input();
+            self.desktop_focused = false;
+        }
+    }
+
+    fn show_trust_modal(&mut self, ctx: &egui::Context) {
+        let Some(info) = self.trust_prompt.clone() else {
+            return;
+        };
+        self.clear_focus_once(ctx, &format!("trust-{}", info.id));
+        let roles_zh = info
+            .roles
+            .iter()
+            .map(|r| r.label_zh())
+            .collect::<Vec<_>>()
+            .join("和");
+        let roles_en = info
+            .roles
+            .iter()
+            .map(|r| r.label_en())
+            .collect::<Vec<_>>()
+            .join(" + ");
+        let remaining = self
+            .trust_prompt_shown_at
+            .map(|t| {
+                TRUST_PROMPT_TIMEOUT
+                    .as_secs()
+                    .saturating_sub(t.elapsed().as_secs())
+            })
+            .unwrap_or(TRUST_PROMPT_TIMEOUT.as_secs());
+        let escape = ctx.input(|i| i.key_pressed(egui::Key::Escape));
+        let mut action: Option<bool> = None;
+        let mut open = true;
+        modal_backdrop(ctx);
+        egui::Window::new("首次连接：确认服务器身份 First connection")
+            .order(egui::Order::Foreground)
+            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+            .collapsible(false)
+            .resizable(false)
+            .movable(false)
+            .default_width(580.0)
+            .open(&mut open)
+            .show(ctx, |ui| {
+                ui.label(format!(
+                    "{}正在连接服务器 {}。这是第一次连接这台服务器（它的指纹还没有保存过），所以先请你确认它真的是你的服务器。在你确认之前，不会发送任何 token。",
+                    roles_zh,
+                    sanitize(&info.server, 256)
+                ));
+                ui.label(
+                    egui::RichText::new(format!(
+                        "The {} is connecting to {} for the first time. No token has been sent yet.",
+                        roles_en,
+                        sanitize(&info.server, 256)
+                    ))
+                    .small()
+                    .color(theme::MUTED),
+                );
+                ui.add_space(8.0);
+                ui.label(
+                    egui::RichText::new("服务器出示的 TLS 指纹 Fingerprint presented by the server：")
+                        .small()
+                        .color(theme::MUTED),
+                );
+                theme::card().show(ui, |ui| {
+                    fingerprint_label(ui, &info.fingerprint);
+                });
+                ui.add_space(8.0);
+                ui.label(
+                    "请到服务器上核对：服务端启动时会打印（并记录）它自己的 TLS 指纹。把上面这串和服务器打印的那串逐字对比，完全一致才点「信任并保存」。信任后指纹会被保存，以后每次连接自动核对；哪天对不上了会直接拒绝连接。",
+                );
+                if let Some(ca_error) = &info.ca_error {
+                    ui.add_space(6.0);
+                    theme::warning_banner(
+                        ui,
+                        &format!(
+                            "自动验证没有通过，原因：{}。自签名证书会出现这种情况，所以才需要你手动核对指纹。",
+                            sanitize(ca_error, 512)
+                        ),
+                    );
+                }
+                ui.add_space(6.0);
+                theme::error_banner(
+                    ui,
+                    "如果指纹对不上，或者你根本不知道这台服务器是谁，请点「取消」，不要信任。If it does not match, or you do not recognize this server, cancel — do not trust it.",
+                );
+                if info.queued > 0 {
+                    ui.add_space(6.0);
+                    theme::hint(
+                        ui,
+                        &format!(
+                            "还有 {} 个连接在排队等待确认，处理完这个会依次出现。",
+                            info.queued
+                        ),
+                    );
+                }
+                ui.add_space(6.0);
+                theme::hint(
+                    ui,
+                    &format!("约 {} 秒后自动取消（相当于点「取消」）。", remaining),
+                );
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    if ui.button("取消 Cancel").clicked() {
+                        action = Some(false);
+                    }
+                    let resp = ui.add(
+                        egui::Button::new(
+                            egui::RichText::new("信任并保存 Trust & save")
+                                .strong()
+                                .color(theme::ON_ACCENT),
+                        )
+                        .fill(theme::CYAN)
+                        .corner_radius(egui::CornerRadius::same(8)),
+                    );
+                    if resp.clicked() {
+                        action = Some(true);
+                    }
+                });
+            });
+        if escape || !open {
+            action = Some(false);
+        }
+        if let Some(trust) = action {
+            self.decide_trust_prompt(trust);
+        }
+    }
+
+    fn show_mismatch_modal(&mut self, ctx: &egui::Context) {
+        let Some(modal) = self.mismatch_modal.as_ref().map(|m| {
+            (
+                m.role,
+                m.server.clone(),
+                m.info,
+            )
+        }) else {
+            return;
+        };
+        let (role, server, info) = modal;
+        self.clear_focus_once(ctx, &format!("mismatch-{}", info.actual));
+        let escape = ctx.input(|i| i.key_pressed(egui::Key::Escape));
+        let mut close = false;
+        let mut open = true;
+        modal_backdrop(ctx);
+        egui::Window::new("警告：TLS 指纹不一致，已拒绝连接 Fingerprint mismatch")
+            .order(egui::Order::Foreground)
+            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+            .collapsible(false)
+            .resizable(false)
+            .movable(false)
+            .default_width(580.0)
+            .open(&mut open)
+            .show(ctx, |ui| {
+                match info.kind {
+                    MismatchKind::FingerprintMismatch => {
+                        ui.label(format!(
+                            "{}连接服务器 {} 时，服务器出示的指纹和已保存/填写的指纹对不上。连接已被拒绝，没有发送 token，也不会自动重连。",
+                            role.label_zh(),
+                            sanitize(&server, 256)
+                        ));
+                        ui.add_space(8.0);
+                        ui.label(
+                            egui::RichText::new("已保存/填写的指纹 Expected (saved or configured)：")
+                                .small()
+                                .color(theme::MUTED),
+                        );
+                        theme::card().show(ui, |ui| fingerprint_label(ui, &info.expected));
+                        ui.add_space(6.0);
+                        ui.label(
+                            egui::RichText::new("服务器出示的指纹 Actual (presented by the server)：")
+                                .small()
+                                .color(theme::RED),
+                        );
+                        theme::card().show(ui, |ui| fingerprint_label(ui, &info.actual));
+                        ui.add_space(8.0);
+                        ui.label(
+                            "先到服务器上核对它启动时打印的指纹。只有确认是服务器有意更换了证书/身份时，才在左侧连接卡片里点「忘记已保存指纹」，然后重新连接并再次逐字核对新指纹。如果不是你换的，可能有人在冒充这台服务器——不要连接，先联系服务器管理员。",
+                        );
+                    }
+                    MismatchKind::PinConflict => {
+                        ui.label(format!(
+                            "设置里填写的指纹和已保存的指纹对不上（服务器 {}），所以尚未连接，也没有发送 token。",
+                            sanitize(&server, 256)
+                        ));
+                        ui.add_space(8.0);
+                        ui.label(
+                            egui::RichText::new("已保存的指纹 Saved pin：")
+                                .small()
+                                .color(theme::MUTED),
+                        );
+                        theme::card().show(ui, |ui| fingerprint_label(ui, &info.expected));
+                        ui.add_space(6.0);
+                        ui.label(
+                            egui::RichText::new("设置里填写的指纹 Configured in settings：")
+                                .small()
+                                .color(theme::RED),
+                        );
+                        theme::card().show(ui, |ui| fingerprint_label(ui, &info.actual));
+                        ui.add_space(8.0);
+                        ui.label(
+                            "请到服务器上核对它启动时打印的指纹，确认哪一个是对的：填错了就改对设置里的指纹；只有确认服务器有意更换了证书/身份时，才在左侧连接卡片里点「忘记已保存指纹」。",
+                        );
+                    }
+                }
+                ui.add_space(8.0);
+                theme::hint(
+                    ui,
+                    "这里没有「仍然连接」的选项：指纹对不上时连接就是不能建立。There is no connect-anyway option.",
+                );
+                ui.add_space(10.0);
+                if ui.button("关闭 Close").clicked() {
+                    close = true;
+                }
+            });
+        if escape || !open {
+            close = true;
+        }
+        if close {
+            self.mismatch_modal = None;
+        }
+    }
+
+    fn show_forget_modal(&mut self, ctx: &egui::Context) {
+        self.clear_focus_once(ctx, "forget");
+        let server = self
+            .saved_pin_key
+            .as_ref()
+            .map(|(server, _)| server.clone())
+            .unwrap_or_else(|| self.cfg.server.trim().to_string());
+        let saved = match &self.saved_pin {
+            Some(Ok(Some(fp))) => Some(*fp),
+            _ => None,
+        };
+        let escape = ctx.input(|i| i.key_pressed(egui::Key::Escape));
+        let mut action: Option<bool> = None;
+        let mut open = true;
+        modal_backdrop(ctx);
+        egui::Window::new("忘记已保存的指纹？ Forget saved fingerprint")
+            .order(egui::Order::Foreground)
+            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+            .collapsible(false)
+            .resizable(false)
+            .movable(false)
+            .default_width(540.0)
+            .open(&mut open)
+            .show(ctx, |ui| {
+                ui.label(format!(
+                    "将忘记服务器 {} 已保存的指纹：",
+                    sanitize(&server, 256)
+                ));
+                if let Some(fp) = saved {
+                    ui.add_space(6.0);
+                    theme::card().show(ui, |ui| fingerprint_label(ui, &fp));
+                }
+                ui.add_space(8.0);
+                theme::warning_banner(
+                    ui,
+                    "只有在确认服务器有意更换了证书/身份（例如重装服务端、轮换证书）时才这样做。忘记后，下次连接会像首次连接一样弹窗要求重新核对；如果服务器其实是被冒充的，忘记旧指纹会让你失去发现冒充的机会。",
+                );
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    if ui.button("取消 Cancel").clicked() {
+                        action = Some(false);
+                    }
+                    let resp = ui.add(
+                        egui::Button::new(
+                            egui::RichText::new("确认忘记 Forget")
+                                .strong()
+                                .color(theme::BG),
+                        )
+                        .fill(theme::RED)
+                        .corner_radius(egui::CornerRadius::same(8)),
+                    );
+                    if resp.clicked() {
+                        action = Some(true);
+                    }
+                });
+            });
+        if escape || !open {
+            action = Some(false);
+        }
+        match action {
+            Some(true) => self.forget_saved_pin_now(),
+            Some(false) => self.forget_confirm = false,
+            None => {}
+        }
     }
 
     fn show_shell(&mut self, ui: &mut egui::Ui) {
@@ -2561,6 +3513,76 @@ impl GuiApp {
     }
 }
 
+
+/// Full fingerprint, selectable and wrapped, in monospace.
+fn fingerprint_label(ui: &mut egui::Ui, fp: &Fingerprint) {
+    ui.add(
+        egui::Label::new(
+            egui::RichText::new(fp.to_string())
+                .monospace()
+                .small()
+                .color(theme::CYAN),
+        )
+        .selectable(true)
+        .wrap(),
+    );
+}
+
+/// Live TLS details for one connected role in the connection card.
+fn show_tls_info(ui: &mut egui::Ui, title: &str, info: &TlsConnectionInfo) {
+    ui.label(
+        egui::RichText::new(format!("{} · TLS 已加密 encrypted", title))
+            .strong()
+            .small()
+            .color(theme::GREEN),
+    );
+    ui.label(
+        egui::RichText::new(format!(
+            "协议 {} · 密码套件 {}",
+            info.protocol_version.as_deref().unwrap_or("TLS"),
+            info.cipher_suite.as_deref().unwrap_or("unknown suite")
+        ))
+        .small()
+        .color(theme::MUTED),
+    );
+    ui.label(
+        egui::RichText::new(format!(
+            "信任方式 {} · 服务器名 {}",
+            trust_method_label(info.trust_method),
+            sanitize(&info.server_name, 256)
+        ))
+        .small()
+        .color(theme::MUTED),
+    );
+    ui.label(
+        egui::RichText::new("指纹 Fingerprint：")
+            .small()
+            .color(theme::MUTED),
+    );
+    fingerprint_label(ui, &info.fingerprint);
+}
+
+/// Dimmed full-window backdrop that swallows clicks, so a modal
+/// really is modal (egui windows alone do not block the UI
+/// behind them).
+fn modal_backdrop(ctx: &egui::Context) {
+    // Middle sits above the Background panels but below the
+    // Foreground modal window (same-order layers stack by id
+    // hash in egui, which would make click blocking a coin flip).
+    egui::Area::new(egui::Id::new("modal-backdrop"))
+        .order(egui::Order::Middle)
+        .fixed_pos(egui::Pos2::ZERO)
+        .show(ctx, |ui| {
+            let rect = ctx.screen_rect();
+            ui.painter().rect_filled(
+                rect,
+                egui::CornerRadius::ZERO,
+                egui::Color32::from_rgba_unmultiplied(0, 0, 0, 170),
+            );
+            ui.allocate_rect(rect, egui::Sense::click_and_drag());
+        });
+}
+
 fn remote_mouse_button(button: egui::PointerButton) -> Option<u32> {
     // X11 button numbering: 1 left, 2 middle, 3 right.
     match button {
@@ -2995,6 +4017,108 @@ fn load_logo_texture(ctx: &egui::Context) -> Option<egui::TextureHandle> {
     Some(ctx.load_texture("yuanqi-logo", color, egui::TextureOptions::LINEAR))
 }
 
+/// Looping animated top-bar logo: every GIF frame decoded once at
+/// startup, downscaled to 92x92 textures (2x the 46 px display
+/// size, so hidpi stays sharp without 72 full-size textures), and
+/// advanced by each frame's own delay. The program/window icon
+/// stays the static artwork; this only animates in-app branding.
+struct AnimatedLogo {
+    frames: Vec<egui::TextureHandle>,
+    durations: Vec<Duration>,
+    total: Duration,
+    started: Instant,
+}
+
+impl AnimatedLogo {
+    fn current_texture(&self) -> &egui::TextureHandle {
+        let (idx, _) = frame_at(&self.durations, self.total, self.started.elapsed());
+        &self.frames[idx]
+    }
+
+    /// Time until the next frame should appear.
+    fn next_frame_in(&self) -> Duration {
+        frame_at(&self.durations, self.total, self.started.elapsed()).1
+    }
+}
+
+/// Which frame is showing `elapsed` into the loop, and how long
+/// until the next one. Pure, so the timing is unit-testable.
+fn frame_at(durations: &[Duration], total: Duration, elapsed: Duration) -> (usize, Duration) {
+    if durations.is_empty() || total.is_zero() {
+        return (0, Duration::from_millis(100));
+    }
+    let mut pos = elapsed.as_nanos() % total.as_nanos();
+    for (idx, delay) in durations.iter().enumerate() {
+        if pos < delay.as_nanos() {
+            return (idx, *delay - Duration::from_nanos(pos as u64));
+        }
+        pos -= delay.as_nanos();
+    }
+    (durations.len() - 1, durations[durations.len() - 1])
+}
+
+/// Decode the embedded animated logo (`assets/logo-anim.gif.b64`,
+/// decoded by `build.rs` into `OUT_DIR/logo-anim.gif`) into
+/// downscaled frames with their delays. `None` on any failure —
+/// the caller falls back to the static logo texture.
+fn decode_logo_animation() -> Option<Vec<(image::RgbaImage, Duration)>> {
+    use image::AnimationDecoder;
+    let bytes = include_bytes!(concat!(env!("OUT_DIR"), "/logo-anim.gif"));
+    let decoder = image::codecs::gif::GifDecoder::new(std::io::Cursor::new(bytes)).ok()?;
+    let frames = decoder.into_frames().collect_frames().ok()?;
+    if frames.is_empty() || frames.len() > 512 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(frames.len());
+    for frame in frames {
+        let (num, den) = frame.delay().numer_denom_ms();
+        let ms = if den == 0 { 100 } else { num / den };
+        // A 0 ms delay would spin; clamp like browsers do. Real
+        // delays (40 ms per frame in the current asset) pass
+        // through untouched.
+        let delay = Duration::from_millis((ms.max(10)) as u64);
+        let buffer = frame.into_buffer();
+        let (w, h) = buffer.dimensions();
+        if w == 0 || h == 0 || w > 2048 || h > 2048 {
+            return None;
+        }
+        let small = if w > 92 || h > 92 {
+            image::imageops::thumbnail(&buffer, 92, 92)
+        } else {
+            buffer
+        };
+        out.push((small, delay));
+    }
+    Some(out)
+}
+
+fn load_animated_logo(ctx: &egui::Context) -> Option<AnimatedLogo> {
+    let decoded = decode_logo_animation()?;
+    let total: Duration = decoded.iter().map(|(_, d)| *d).sum();
+    if total.is_zero() {
+        return None;
+    }
+    let mut frames = Vec::with_capacity(decoded.len());
+    let mut durations = Vec::with_capacity(decoded.len());
+    for (i, (img, delay)) in decoded.into_iter().enumerate() {
+        let (w, h) = img.dimensions();
+        let color =
+            egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], img.as_raw());
+        frames.push(ctx.load_texture(
+            format!("yuanqi-logo-anim-{}", i),
+            color,
+            egui::TextureOptions::LINEAR,
+        ));
+        durations.push(delay);
+    }
+    Some(AnimatedLogo {
+        frames,
+        durations,
+        total,
+        started: Instant::now(),
+    })
+}
+
 fn install_cjk_font(ctx: &egui::Context) {
     #[allow(unused_mut)]
     let mut candidates: Vec<(PathBuf, u32)> = vec![
@@ -3149,5 +4273,66 @@ mod tests {
         assert!(!font_face_exists(&ttc, 2)); // the old Windows panic
         assert!(!font_face_exists(b"junkjunkjunk", 0));
         assert!(!font_face_exists(&[], 0));
+    }
+
+    #[test]
+    fn animated_logo_decodes_with_frame_delays() {
+        // The tracked asset: 1000x1000, 72 frames at 40 ms each,
+        // a 2.88 s loop, transparent corners. Frames come back
+        // downscaled for the top bar.
+        let frames = decode_logo_animation().expect("embedded animated logo decodes");
+        assert_eq!(frames.len(), 72);
+        let total: Duration = frames.iter().map(|(_, d)| *d).sum();
+        assert_eq!(total, Duration::from_millis(2880));
+        assert_eq!(
+            frames
+                .iter()
+                .filter(|(_, d)| *d == Duration::from_millis(40))
+                .count(),
+            72
+        );
+        for (img, _) in &frames {
+            assert_eq!(img.dimensions(), (92, 92));
+        }
+        assert_eq!(frames[0].0.get_pixel(0, 0).0[3], 0, "corner stays transparent");
+    }
+
+    #[test]
+    fn frame_at_walks_delays_and_wraps() {
+        let durations = [
+            Duration::from_millis(40),
+            Duration::from_millis(440),
+            Duration::from_millis(40),
+        ];
+        let total = Duration::from_millis(520);
+        assert_eq!(
+            frame_at(&durations, total, Duration::ZERO),
+            (0, Duration::from_millis(40))
+        );
+        assert_eq!(
+            frame_at(&durations, total, Duration::from_millis(39)),
+            (0, Duration::from_millis(1))
+        );
+        assert_eq!(
+            frame_at(&durations, total, Duration::from_millis(40)),
+            (1, Duration::from_millis(440))
+        );
+        assert_eq!(
+            frame_at(&durations, total, Duration::from_millis(479)),
+            (1, Duration::from_millis(1))
+        );
+        assert_eq!(
+            frame_at(&durations, total, Duration::from_millis(480)),
+            (2, Duration::from_millis(40))
+        );
+        // Wraps into the next loop.
+        assert_eq!(
+            frame_at(&durations, total, Duration::from_millis(520)),
+            (0, Duration::from_millis(40))
+        );
+        assert_eq!(
+            frame_at(&durations, total, Duration::from_millis(520 * 10 + 100)),
+            (1, Duration::from_millis(380))
+        );
     }
 }

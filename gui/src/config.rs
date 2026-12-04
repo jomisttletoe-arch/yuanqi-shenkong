@@ -19,6 +19,7 @@
 
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
+use yuanqi_shenkong::tls::Fingerprint;
 
 /// GUI settings, persisted between runs.
 #[derive(Clone, Serialize, Deserialize, PartialEq)]
@@ -67,6 +68,26 @@ pub struct GuiConfig {
     /// Remote shell for the shell tab: auto, sh, cmd, powershell.
     #[serde(default = "default_shell")]
     pub shell: String,
+    /// Expected TLS server fingerprint pin, `SHA256:AA:BB:...`.
+    /// Empty means no explicit pin: public-CA verification, else
+    /// confirmed-first-use against the known-hosts file. Applies
+    /// to both the operator and this-machine client connections.
+    #[serde(default)]
+    pub tls_fingerprint: String,
+    /// Custom CA bundle PEM path for strict TLS verification.
+    /// Empty means the built-in public root store.
+    #[serde(default)]
+    pub tls_ca_cert: String,
+    /// Name to verify the server certificate against, when it
+    /// differs from the endpoint host. Empty means derive it from
+    /// the server address.
+    #[serde(default)]
+    pub tls_server_name: String,
+    /// Known-hosts file holding confirmed server fingerprints.
+    /// Empty means the core default (`known_hosts.toml` in the OS
+    /// config directory).
+    #[serde(default)]
+    pub tls_known_hosts: String,
 }
 
 /// Manual Debug: tokens must never be printable (L6).
@@ -86,6 +107,10 @@ impl std::fmt::Debug for GuiConfig {
             .field("desktop_quality", &self.desktop_quality)
             .field("desktop_format", &self.desktop_format)
             .field("shell", &self.shell)
+            .field("tls_fingerprint", &self.tls_fingerprint)
+            .field("tls_ca_cert", &self.tls_ca_cert)
+            .field("tls_server_name", &self.tls_server_name)
+            .field("tls_known_hosts", &self.tls_known_hosts)
             .finish()
     }
 }
@@ -136,6 +161,10 @@ impl Default for GuiConfig {
             desktop_quality: default_desktop_quality(),
             desktop_format: default_desktop_format(),
             shell: default_shell(),
+            tls_fingerprint: String::new(),
+            tls_ca_cert: String::new(),
+            tls_server_name: String::new(),
+            tls_known_hosts: String::new(),
         }
     }
 }
@@ -156,7 +185,54 @@ const KNOWN_KEYS: &[&str] = &[
     "desktop_quality",
     "desktop_format",
     "shell",
+    "tls_fingerprint",
+    "tls_ca_cert",
+    "tls_server_name",
+    "tls_known_hosts",
 ];
+
+/// Validated TLS settings snapshot handed to the backend for one
+/// operator connect / client start. `None` fields mean the core
+/// defaults (public roots, endpoint-derived server name, default
+/// known-hosts path, no explicit pin). Contains no secrets: a
+/// fingerprint is public by design.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TlsSettings {
+    pub fingerprint: Option<Fingerprint>,
+    pub ca_cert: Option<PathBuf>,
+    pub server_name: Option<String>,
+    pub known_hosts: Option<PathBuf>,
+}
+
+/// Parse the expected-fingerprint field: empty means no explicit
+/// pin, anything else must be a real SHA-256 fingerprint (the core
+/// parser accepts an optional `SHA256:` prefix and optional
+/// colons). The error says exactly what shape is expected.
+pub fn parse_tls_fingerprint(text: &str) -> Result<Option<Fingerprint>, String> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    trimmed.parse::<Fingerprint>().map(Some).map_err(|_| {
+        "TLS 指纹格式不对：应为 SHA256:AA:BB:…（64 位十六进制，服务端启动时会打印）\
+         invalid TLS fingerprint: expected SHA256:AA:BB:... (64 hex digits, \
+         printed by the server at startup)"
+            .to_string()
+    })
+}
+
+fn non_empty_string(text: &str) -> Option<String> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
+fn non_empty_path(text: &str) -> Option<PathBuf> {
+    non_empty_string(text).map(PathBuf::from)
+}
 
 /// Result of loading the settings file.
 pub struct LoadedConfig {
@@ -204,6 +280,33 @@ impl GuiConfig {
         } else {
             op
         }
+    }
+
+    /// Validate the TLS fields and snapshot them for one connect /
+    /// client start. Empty (or whitespace-only) optional fields
+    /// become `None` — the core defaults. A malformed fingerprint
+    /// or a CA path that is not an existing file is a clear error
+    /// here, before any connection is attempted, instead of a
+    /// cryptic handshake failure later. The snapshot is taken at
+    /// connect time, so editing the fields mid-connection only
+    /// affects the next connection.
+    pub fn tls_settings(&self) -> Result<TlsSettings, String> {
+        let fingerprint = parse_tls_fingerprint(&self.tls_fingerprint)?;
+        let ca_cert = non_empty_path(&self.tls_ca_cert);
+        if let Some(path) = &ca_cert {
+            if !path.is_file() {
+                return Err(format!(
+                    "TLS CA 证书文件不存在 CA certificate file not found: {}",
+                    path.display()
+                ));
+            }
+        }
+        Ok(TlsSettings {
+            fingerprint,
+            ca_cert,
+            server_name: non_empty_string(&self.tls_server_name),
+            known_hosts: non_empty_path(&self.tls_known_hosts),
+        })
     }
 
     /// Load the settings file. Missing file => defaults. Broken
@@ -570,5 +673,118 @@ mod tests {
         assert_eq!(cfg.effective_operator_token(), "client-token");
         cfg.operator_token = " operator-token ".to_string();
         assert_eq!(cfg.effective_operator_token(), "operator-token");
+    }
+
+    const TEST_FP: &str = "SHA256:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:\
+                           AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99";
+
+    #[test]
+    fn tls_fields_default_empty_for_old_config_files() {
+        // A gui.toml written before TLS existed has none of the
+        // tls_* keys; it must load with empty fields (core
+        // defaults), not fail or invent a pin.
+        let dir = temp_dir("tls-old");
+        let path = dir.join("gui.toml");
+        std::fs::write(
+            &path,
+            "server = \"example.invalid:7000\"\nclient_name = \"old\"\n",
+        )
+        .unwrap();
+        let loaded = GuiConfig::load_from(&path);
+        assert_eq!(loaded.config.tls_fingerprint, "");
+        assert_eq!(loaded.config.tls_ca_cert, "");
+        assert_eq!(loaded.config.tls_server_name, "");
+        assert_eq!(loaded.config.tls_known_hosts, "");
+        assert_eq!(
+            loaded.config.tls_settings().unwrap(),
+            TlsSettings {
+                fingerprint: None,
+                ca_cert: None,
+                server_name: None,
+                known_hosts: None,
+            }
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tls_fields_round_trip_through_save_and_load() {
+        let dir = temp_dir("tls-roundtrip");
+        let path = dir.join("gui.toml");
+        let mut cfg = GuiConfig::default();
+        cfg.tls_fingerprint = TEST_FP.to_string();
+        cfg.tls_ca_cert = "/tmp/example-ca.pem".to_string();
+        cfg.tls_server_name = "tls.example.invalid".to_string();
+        cfg.tls_known_hosts = "/tmp/example-known-hosts.toml".to_string();
+        cfg.save_to(&path, &toml::Table::new()).unwrap();
+        let loaded = GuiConfig::load_from(&path);
+        assert_eq!(loaded.config, cfg);
+        // Known keys must not leak into the unknown-key bucket.
+        assert!(loaded.unknown.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tls_settings_trim_and_map_empty_to_none() {
+        let mut cfg = GuiConfig::default();
+        cfg.tls_fingerprint = format!("  {}  ", TEST_FP);
+        cfg.tls_server_name = "  tls.example.invalid ".to_string();
+        cfg.tls_known_hosts = "  /tmp/kh.toml ".to_string();
+        let settings = cfg.tls_settings().unwrap();
+        assert_eq!(
+            settings.fingerprint.map(|fp| fp.to_string()).as_deref(),
+            Some(TEST_FP)
+        );
+        assert_eq!(settings.server_name.as_deref(), Some("tls.example.invalid"));
+        assert_eq!(settings.known_hosts, Some(PathBuf::from("/tmp/kh.toml")));
+        assert_eq!(settings.ca_cert, None);
+
+        let mut cfg = GuiConfig::default();
+        cfg.tls_fingerprint = "   ".to_string();
+        cfg.tls_ca_cert = " ".to_string();
+        cfg.tls_server_name = "\t".to_string();
+        cfg.tls_known_hosts = String::new();
+        let settings = cfg.tls_settings().unwrap();
+        assert_eq!(settings.fingerprint, None);
+        assert_eq!(settings.ca_cert, None);
+        assert_eq!(settings.server_name, None);
+        assert_eq!(settings.known_hosts, None);
+    }
+
+    #[test]
+    fn tls_settings_reject_bad_fingerprint_and_missing_ca() {
+        let mut cfg = GuiConfig::default();
+        for bad in ["SHA256:AA:BB", "not-a-fingerprint", "SHA256:ZZ:ZZ"] {
+            cfg.tls_fingerprint = bad.to_string();
+            let err = cfg.tls_settings().unwrap_err();
+            assert!(err.contains("SHA256:AA:BB"), "got: {}", err);
+        }
+        cfg.tls_fingerprint = String::new();
+        cfg.tls_ca_cert = "/nonexistent-dir-xyz/ca.pem".to_string();
+        let err = cfg.tls_settings().unwrap_err();
+        assert!(err.contains("CA"), "got: {}", err);
+
+        // An existing file passes (contents are the core's job).
+        let dir = temp_dir("tls-ca");
+        let ca = dir.join("ca.pem");
+        std::fs::write(&ca, "placeholder\n").unwrap();
+        cfg.tls_ca_cert = ca.display().to_string();
+        assert_eq!(cfg.tls_settings().unwrap().ca_cert, Some(ca));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fingerprint_field_accepts_core_spellings() {
+        // Bare hex and lowercase, as a user might paste them.
+        let bare: String = TEST_FP
+            .trim_start_matches("SHA256:")
+            .chars()
+            .filter(|c| *c != ':')
+            .collect::<String>()
+            .to_lowercase();
+        let parsed = parse_tls_fingerprint(&bare).unwrap().unwrap();
+        assert_eq!(parsed.to_string(), TEST_FP);
+        assert_eq!(parse_tls_fingerprint("").unwrap(), None);
+        assert_eq!(parse_tls_fingerprint("  ").unwrap(), None);
     }
 }

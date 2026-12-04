@@ -10,6 +10,14 @@ android/local.properties
 # Local config files may contain real tokens / server addresses — never commit them
 *.toml
 !Cargo.toml
+
+# TLS identity + trust material — generated certs/keys and pinned
+# fingerprints are per-deployment, never commit them
+yuanqi-server-cert.pem
+yuanqi-server-key.pem
+known_hosts.toml
+*.key
+*-key.pem
 .env
 *.env
 
@@ -24,13 +32,22 @@ Thumbs.db
 # Test / scratch output
 /tmp/
 
-# Logo: the master image is stored as base64 text
-# (assets/logo.png.b64, tracked) so the tree stays UTF-8. The
-# original photo and every generated icon are build outputs.
+# Logo: static program icons are generated from the first frame of
+# the animated logo, tracked as assets/logo.png.b64; in-app logo
+# areas loop assets/logo-anim.gif.b64. Both are base64 text so the
+# tree stays UTF-8. assets/logo.svg is a spare vector version, not
+# the icon source. Originals, local renders, and every generated
+# icon are build outputs.
 assets/logo.jpg
 assets/logo.png
+assets/logo-transparent.png
+assets/logo-render-2048.png
+assets/logo-source.ai
+assets/logo-anim.gif
+assets/logo-static.png
 assets/icons/
 android/app/src/main/res/mipmap-*/ic_launcher.png
 android/app/src/main/res/mipmap-*/ic_launcher_round.png
 android/app/src/main/res/drawable-nodpi/logo.png
 android/app/src/main/res/drawable-nodpi/ic_launcher_foreground.png
+android/app/src/main/res/raw/logo_anim.gif

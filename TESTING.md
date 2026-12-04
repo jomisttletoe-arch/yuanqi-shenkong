@@ -607,3 +607,89 @@ entirely UTF-8 and generated icon paths are gitignored:
 | `dist/yuanqi-shenkong-linux-x86_64.tar.gz` | 11,204,766 | `98528ec6f1b13002dcdbfbc3ca567b691528495baa9643200102ee9a0ce73670` |
 | `dist/yuanqi-shenkong-windows-x86_64.zip` | 10,788,829 | `2700d4008453bc5b06321f3236d303147cf18107e33c6365ff2c6bfa54c75bb9` |
 | `dist/yuanqi-shenkong_0.1.0_amd64.deb` | 8,243,300 | `4f711b98247f2ab7a79d285d8015b127b700565d34f71f58e6ec2194438bad11` |
+
+## TLS phase + animated logo (2026-12-05)
+
+Every client↔server and operator↔server control connection is now
+TLS 1.2/1.3 (rustls + ring, ALPN `yuanqi-shenkong/1` where the
+platform supports it), default on with certificate verification and
+no plaintext mode or fallback. Old plaintext peers cannot connect.
+The server load-or-generates a persistent self-signed ECDSA P-256
+identity (`yuanqi-server-cert.pem` 0644, `yuanqi-server-key.pem`
+0600) and logs its SHA-256 fingerprint; clients/operators pin that
+fingerprint (explicit `--tls-fingerprint`, stored known-hosts pin, or
+explicit first-use confirmation), or verify a CA-issued certificate
+(public roots, or strict custom CA via `--tls-ca-cert`). First-use
+confirmation runs on a dropped provisional handshake, stores the pin,
+and reconnects pinned before any token is sent; a fingerprint
+mismatch hard-fails pre-auth with no connect-through path. Android
+speaks the same model over `SSLSocket` (source only, no APK).
+In-app logo areas loop the transparent animated logo
+(`assets/logo-anim.gif.b64`, 1000x1000, 72 frames, 2.88 s loop);
+static program icons are generated from its first frame
+(`assets/logo.png.b64`), all transparent; `assets/logo.svg` is a
+spare vector version, not the icon source.
+
+### Verification
+
+- `cargo build --release --workspace`: clean, zero warnings.
+- `cargo test --release --workspace`: 92 passed (62 core + 30 GUI),
+  zero warnings. TLS tests cover handshake/info, pin match/mismatch
+  (zero application bytes on mismatch), first-use approve/reject/
+  no-prompt, slow-prompt fresh reconnect, plaintext peer rejected,
+  TLS-to-plaintext rejected with no fallback, custom-CA valid /
+  hostname mismatch / wrong CA, expired cert rejected even when
+  pinned, known-hosts store/forget/corrupt/permissions, generated
+  identity persistence and key mode, absent ALPN accepted, plaintext
+  handshake failures counting toward the auth ban, and GUI prompt
+  dedup/queue/timeout/cancel, mismatch parsing, config back-compat,
+  and animated-logo frame delays.
+- Windows cross-build (`x86_64-pc-windows-gnu`, CLI + GUI): clean,
+  zero warnings; not run on Windows.
+- Live localhost proof through a byte-capturing TCP proxy: server
+  generated identity (key 0600), pinned client + operator over
+  TLS 1.3 `TLS13_AES_256_GCM_SHA384`; tunnel curl, shell, 3 MiB
+  upload/download SHA-256 identical, and 3 desktop frames all
+  passed. Captured wire (31,563,049 bytes) starts with a TLS
+  ClientHello (`16 03 01`) and contains neither token nor the test
+  marker. `openssl s_client` negotiated TLS 1.3 + ALPN
+  `yuanqi-shenkong/1` (verify code 18, self-signed, expected).
+  A plaintext peer received a 7-byte TLS alert; a wrong fingerprint
+  exited 1 with a mismatch error before auth. On a separate server,
+  10 plaintext handshake failures triggered the per-IP ban.
+  Backpressure/bounded channels are covered by the sink tests plus
+  the 3 MiB transfer and desktop frame flow above.
+- GUI on Xvfb: first-connect fingerprint confirmation modal,
+  connected state with TLS pill + full fingerprint + trust method,
+  both roles running with live traffic graph, and live desktop
+  frames (12 frames, ~498 KiB/s) all screenshotted under
+  `shots-ui/` (06-10, local only). Two top-bar screenshots 1.2 s
+  apart differ in the logo crop (109 changed pixels), showing the
+  orbiting planet moving with no square background.
+- Android source: TLS + animated logo implemented; resource/XML/
+  reference and single-`INTERNET`-permission checks pass, Kotlin
+  core compiles on a JVM and the app layer against API stubs,
+  61 socket-free unit checks pass, generated static icons and the
+  animated GIF are transparent. No APK was built; on-device
+  handshake/dialog/animation playback and Gradle/AGP packaging
+  remain unverified.
+
+### Packages (rebuilt 2026-12-05, TLS + icons + LICENSE + USAGE.md)
+
+| Package | Size | SHA-256 |
+|---|---:|---|
+| `dist/yuanqi-shenkong-linux-x86_64.tar.gz` | 14,063,694 | `b5675ded1e03ba7286fa1451321e3eff908862e37a9c22c6f6ee623961181e2b` |
+| `dist/yuanqi-shenkong-windows-x86_64.zip` | 14,374,345 | `89291d7ff821da7e1c2e851e6d478f91b9caad9c752d70281adcd48b379fa204` |
+| `dist/yuanqi-shenkong_0.1.0_amd64.deb` | 10,803,932 | `c1d1c058ed5491aec2a9b989020c077abee88739ab7ec0bc709bfe6d7dd30b24` |
+
+Package icons were extracted and checked RGBA with transparent
+corners; every package contains README, USAGE, and LICENSE/copyright.
+
+### Still open after this pass
+
+- Android: no APK, no device/emulator verification (standing
+  decision); live Android↔server TLS interop unproven.
+- Windows binaries cross-compiled only, never run on real Windows.
+- macOS not built. Public-CA success path uses the same webpki
+  verifier as the tested custom-CA path but was not live-tested with
+  a real public certificate. No mTLS/client certificates.

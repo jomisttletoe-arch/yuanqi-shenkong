@@ -1,7 +1,10 @@
 // 元启深空 (yuanqi-shenkong) — Android client: operator.
 //
 // Original code written for this project. Mirrors the Rust core's
-// src/operator.rs: connect to the server, authenticate with the
+// src/operator.rs: connect to the server over TLS (see Tls.kt for the
+// trust model; no plaintext fallback, and the operator token is only
+// sent after trust is decided — a trust failure throws a clear
+// TlsException from connect()), authenticate with the
 // operator token (split from the client token, at least 32 chars),
 // announce OperatorHello, then route requests to a chosen tunnel
 // client — run a shell command, list a directory, download a file,
@@ -22,7 +25,6 @@ import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.io.IOException
-import java.net.InetSocketAddress
 import java.net.Socket
 import java.security.MessageDigest
 import java.util.concurrent.CompletableFuture
@@ -48,7 +50,8 @@ const val SHELL_STREAM_STDERR = 2
 class OperatorClient(
     private val serverHost: String,
     private val serverPort: Int,
-    private val token: String
+    private val token: String,
+    private val tlsOptions: TlsOptions = TlsOptions()
 ) {
     /** Shell output sink. */
     interface ShellListener {
@@ -66,7 +69,7 @@ class OperatorClient(
         fun onFrame(seq: Int, width: Int, height: Int, format: Int, data: ByteArray)
     }
 
-    /** Wire-byte counters for the traffic graph (headers included). */
+    /** Frame-byte counters for the traffic graph (decrypted, headers included). */
     val traffic = TrafficMeter()
 
     init {
@@ -77,6 +80,20 @@ class OperatorClient(
 
     @Volatile
     private var socket: Socket? = null
+
+    /** Socket still handshaking / awaiting trust; closed by disconnect(). */
+    @Volatile
+    private var connectingSocket: Socket? = null
+
+    /** Bumped by disconnect() so a connect in flight aborts before auth. */
+    @Volatile
+    private var generation = 0
+
+    /** TLS facts of the current/last operator connection, if any. */
+    @Volatile
+    var tlsInfo: TlsInfo? = null
+        private set
+
     private var out: java.io.OutputStream? = null
     private val writeLock = Any()
 
@@ -100,19 +117,34 @@ class OperatorClient(
     fun isConnected(): Boolean = socket?.isConnected == true && socket?.isClosed == false
 
     /**
-     * Connect, authenticate, and announce this connection as an operator
-     * session. Starts the background read thread. Throws on failure.
+     * TLS-connect (trust decided first; a trust failure throws a
+     * [TlsException] before any token is sent), authenticate, and
+     * announce this connection as an operator session. Starts the
+     * background read thread. Throws on failure.
      */
     @Throws(IOException::class)
     fun connect() {
         if (isConnected()) return
-        val s = Socket()
-        s.connect(InetSocketAddress(serverHost, serverPort), 10_000)
-        val input = DataInputStream(traffic.countingIn(s.getInputStream()))
-        val output = traffic.countingOut(s.getOutputStream())
-        socket = s
-        out = output
+        val connectGeneration = generation
+        val connection = TlsConnector.connect(serverHost, serverPort, tlsOptions) { tlsSocket ->
+            connectingSocket = tlsSocket
+        }
+        val s = connection.socket
+        connectingSocket = s
+        tlsInfo = connection.info
+        // Counting wraps the SSLSocket streams: decrypted frame bytes
+        // (headers included), not TLS ciphertext. See TrafficMeter.
+        val input: DataInputStream
         try {
+            input = DataInputStream(traffic.countingIn(s.getInputStream()))
+            val output = traffic.countingOut(s.getOutputStream())
+            if (generation != connectGeneration) {
+                // disconnect() ran while the handshake / first-use
+                // prompt was in flight: never send the token.
+                throw IOException("operator disconnected while connecting")
+            }
+            socket = s
+            out = output
             s.soTimeout = 10_000
             send(Frame.AuthRequest(token))
             when (val auth = FrameCodec.readFrame(input)) {
@@ -125,16 +157,23 @@ class OperatorClient(
             send(Frame.OperatorHello)
         } catch (e: IOException) {
             closeQuietly(s)
-            socket = null
-            out = null
+            if (socket === s || socket == null) {
+                socket = null
+                out = null
+            }
+            if (connectingSocket === s) connectingSocket = null
             throw e
         }
+        connectingSocket = null
         s.soTimeout = 0
-        Thread({ readLoop(input) }, "ys-operator-read").apply { isDaemon = true }.start()
+        Thread({ readLoop(input, s) }, "ys-operator-read").apply { isDaemon = true }.start()
     }
 
     /** Close the operator connection. Pending calls fail with IOException. */
     fun disconnect() {
+        generation++
+        closeQuietly(connectingSocket)
+        connectingSocket = null
         closeQuietly(socket)
         socket = null
         out = null
@@ -426,7 +465,7 @@ class OperatorClient(
         synchronized(writeLock) { FrameCodec.writeFrame(o, frame) }
     }
 
-    private fun readLoop(input: DataInputStream) {
+    private fun readLoop(input: DataInputStream, ownSocket: Socket) {
         try {
             while (true) {
                 val frame = FrameCodec.readFrame(input) ?: break
@@ -435,10 +474,14 @@ class OperatorClient(
         } catch (e: IOException) {
             // connection broke; fall through to cleanup
         } finally {
-            closeQuietly(socket)
-            socket = null
-            out = null
-            failAllPending(IOException("server closed the connection"))
+            closeQuietly(ownSocket)
+            // Only clear shared state when this loop still owns the
+            // current connection (a reconnect may have replaced it).
+            if (socket === ownSocket) {
+                socket = null
+                out = null
+                failAllPending(IOException("server closed the connection"))
+            }
         }
     }
 

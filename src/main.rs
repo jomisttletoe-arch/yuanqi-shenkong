@@ -12,7 +12,12 @@
 //!     (client needs --desktop to share its screen; frames land in
 //!     ./desktop-frames/ as image files)
 //!
-//! The client opens one persistent control connection to the server.
+//! The client opens one persistent TLS control connection to the
+//! server. There is no plaintext mode: the server loads or generates
+//! a persistent identity (its fingerprint is logged at startup) and
+//! clients verify it by public CA, by a pinned --tls-fingerprint, by
+//! a custom --tls-ca-cert, or by confirming it once on first use
+//! (stored in the known-hosts file).
 //! The server multiplexes many proxied connections over it, so a machine
 //! inside a LAN can expose local services on the server's public ports.
 //! The same control connection also carries remote control: an operator
@@ -25,14 +30,42 @@
 //! config file (CLI flag > env > config).
 //! No Cloudflare, no third-party service, no other tunnel program.
 
-use yuanqi_shenkong::{client, config, desktop, operator, server};
+use yuanqi_shenkong::{client, config, desktop, operator, server, tls};
 
 use anyhow::{Context, Result};
-use clap::{Parser, Subcommand};
+use clap::{Args, Parser, Subcommand};
 use yuanqi_shenkong::config::{FileConfig, Forward};
 use std::collections::HashSet;
 use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
+use std::io::IsTerminal;
 use std::path::PathBuf;
+
+/// TLS trust flags shared by the client and every operator
+/// subcommand. With none of them, the server certificate is
+/// verified against the public CA roots when possible, and
+/// otherwise confirmed once on first use (interactive terminal
+/// only) and pinned in the known-hosts file.
+#[derive(Args, Debug, Clone, Default)]
+struct TlsClientArgs {
+    /// Pin the server TLS certificate fingerprint
+    /// (SHA256:AA:BB:...; the server logs it at startup). A
+    /// mismatch refuses the connection before authentication.
+    #[arg(long = "tls-fingerprint")]
+    tls_fingerprint: Option<String>,
+    /// Known-hosts file holding confirmed-first-use pins
+    /// (default: yuanqi-shenkong/known_hosts.toml in the OS
+    /// config directory).
+    #[arg(long = "tls-known-hosts")]
+    tls_known_hosts: Option<PathBuf>,
+    /// Custom CA bundle PEM: strict chain + name verification,
+    /// no first-use fallback.
+    #[arg(long = "tls-ca-cert")]
+    tls_ca_cert: Option<PathBuf>,
+    /// Name to verify the server certificate against (default:
+    /// the host part of --server).
+    #[arg(long = "tls-server-name")]
+    tls_server_name: Option<String>,
+}
 
 /// 元启深空 — self-contained intranet penetration (tunnel).
 #[derive(Parser)]
@@ -69,6 +102,25 @@ enum Command {
         /// Allow clients to register remote ports below 1024.
         #[arg(long)]
         allow_privileged_ports: bool,
+        /// TLS certificate chain PEM (leaf first, then
+        /// intermediates). Must be given together with --tls-key;
+        /// omit both to load-or-generate the persistent self-signed
+        /// identity in --tls-cert-dir.
+        #[arg(long = "tls-cert")]
+        tls_cert: Option<PathBuf>,
+        /// TLS private key PEM (unencrypted PKCS#8, EC, or RSA).
+        #[arg(long = "tls-key")]
+        tls_key: Option<PathBuf>,
+        /// Directory for the generated TLS identity
+        /// (yuanqi-server-cert.pem / yuanqi-server-key.pem,
+        /// default: current directory).
+        #[arg(long = "tls-cert-dir")]
+        tls_cert_dir: Option<PathBuf>,
+        /// Extra SAN (DNS name or IP) for a generated identity,
+        /// repeatable. localhost and loopback IPs are always
+        /// included.
+        #[arg(long = "tls-name")]
+        tls_name: Vec<String>,
     },
     /// Run as the client inside the LAN: connect out and forward ports.
     Client {
@@ -112,6 +164,8 @@ enum Command {
         /// default.
         #[arg(long)]
         enable_files: bool,
+        #[command(flatten)]
+        tls: TlsClientArgs,
     },
     /// Run a command on a connected client and stream its output back.
     Shell {
@@ -122,6 +176,8 @@ enum Command {
         /// deprecated alias.
         #[arg(long = "operator-token", alias = "token")]
         operator_token: Option<String>,
+        #[command(flatten)]
+        tls: TlsClientArgs,
         /// Which client to run on: name, id, or peer address (default: first).
         #[arg(long)]
         client: Option<String>,
@@ -144,6 +200,8 @@ enum Command {
         /// deprecated alias.
         #[arg(long = "operator-token", alias = "token")]
         operator_token: Option<String>,
+        #[command(flatten)]
+        tls: TlsClientArgs,
     },
     /// List a directory on a connected client.
     Ls {
@@ -154,6 +212,8 @@ enum Command {
         /// deprecated alias.
         #[arg(long = "operator-token", alias = "token")]
         operator_token: Option<String>,
+        #[command(flatten)]
+        tls: TlsClientArgs,
         /// Which client: name, id, or peer address (default: first).
         #[arg(long)]
         client: Option<String>,
@@ -169,6 +229,8 @@ enum Command {
         /// deprecated alias.
         #[arg(long = "operator-token", alias = "token")]
         operator_token: Option<String>,
+        #[command(flatten)]
+        tls: TlsClientArgs,
         /// Which client: name, id, or peer address (default: first).
         #[arg(long)]
         client: Option<String>,
@@ -186,6 +248,8 @@ enum Command {
         /// deprecated alias.
         #[arg(long = "operator-token", alias = "token")]
         operator_token: Option<String>,
+        #[command(flatten)]
+        tls: TlsClientArgs,
         /// Which client: name, id, or peer address (default: first).
         #[arg(long)]
         client: Option<String>,
@@ -206,6 +270,8 @@ enum Command {
         /// deprecated alias.
         #[arg(long = "operator-token", alias = "token")]
         operator_token: Option<String>,
+        #[command(flatten)]
+        tls: TlsClientArgs,
         /// Which client: name, id, or peer address (default: first).
         #[arg(long)]
         client: Option<String>,
@@ -265,6 +331,89 @@ fn env_token(name: &str) -> Option<String> {
     std::env::var(name).ok()
 }
 
+/// Interactive first-use prompt: show server, fingerprint and the
+/// reason CA verification did not settle it on stderr, and require
+/// typing `yes`. Anything else (including EOF) rejects. Installed
+/// only when stdin is a terminal; otherwise no prompt is offered
+/// and first use fails with the fingerprint + flag to pass.
+fn cli_trust_prompt() -> tls::TrustPrompt {
+    tls::trust_prompt(|req| async move {
+        let answer = tokio::task::spawn_blocking(move || {
+            use std::io::Write;
+            let stderr = std::io::stderr();
+            let mut err = stderr.lock();
+            let _ = writeln!(err);
+            let _ = writeln!(
+                err,
+                "The TLS certificate for {} could not be verified automatically.",
+                req.server
+            );
+            if let Some(reason) = &req.ca_error {
+                let _ = writeln!(err, "Reason: {}", reason);
+            }
+            let _ = writeln!(err, "Server fingerprint: {}", req.fingerprint);
+            let _ = writeln!(
+                err,
+                "Compare it with the fingerprint the server logged at startup. If they match, type yes to trust and pin this server; anything else refuses the connection."
+            );
+            let _ = write!(err, "Trust this server? Type yes: ");
+            let _ = err.flush();
+            let mut line = String::new();
+            match std::io::stdin().read_line(&mut line) {
+                Ok(0) | Err(_) => None,
+                Ok(_) => Some(line),
+            }
+        })
+        .await
+        .ok()
+        .flatten();
+        match answer {
+            Some(line) if line.trim().eq_ignore_ascii_case("yes") => {
+                tls::TrustDecision::Trust
+            }
+            _ => tls::TrustDecision::Reject,
+        }
+    })
+}
+
+/// Merge TLS flags (CLI) over config-file values (each `Option`
+/// from the relevant section) into library options. CLI wins.
+fn client_tls_options(
+    args: &TlsClientArgs,
+    cfg_fingerprint: Option<&String>,
+    cfg_known_hosts: Option<&String>,
+    cfg_ca_cert: Option<&String>,
+    cfg_server_name: Option<&String>,
+) -> Result<tls::ClientTlsOptions> {
+    let fingerprint = match args.tls_fingerprint.as_ref().or(cfg_fingerprint) {
+        Some(text) => Some(
+            text.parse::<tls::Fingerprint>()
+                .map_err(|e| anyhow::anyhow!("--tls-fingerprint: {}", e))?,
+        ),
+        None => None,
+    };
+    Ok(tls::ClientTlsOptions {
+        fingerprint,
+        known_hosts: args
+            .tls_known_hosts
+            .clone()
+            .or_else(|| cfg_known_hosts.map(PathBuf::from)),
+        ca_cert: args
+            .tls_ca_cert
+            .clone()
+            .or_else(|| cfg_ca_cert.map(PathBuf::from)),
+        server_name: args
+            .tls_server_name
+            .clone()
+            .or_else(|| cfg_server_name.cloned()),
+        prompt: if std::io::stdin().is_terminal() {
+            Some(cli_trust_prompt())
+        } else {
+            None
+        },
+    })
+}
+
 /// Server + operator token for an operator subcommand.
 /// Resolution: CLI flag > YUANQI_OPERATOR_TOKEN > YUANQI_TOKEN >
 /// config [operator] operator_token > config [operator] token.
@@ -272,7 +421,8 @@ fn operator_auth(
     file_cfg: &Option<FileConfig>,
     server: Option<String>,
     operator_token: Option<String>,
-) -> Result<(String, String)> {
+    tls_args: &TlsClientArgs,
+) -> Result<(String, String, tls::ClientTlsOptions)> {
     let op = file_cfg.as_ref().and_then(|c| c.operator.as_ref());
     let server = server
         .or_else(|| op.and_then(|o| o.server.clone()))
@@ -284,7 +434,14 @@ fn operator_auth(
         .or_else(|| op.and_then(|o| o.token.clone()))
         .ok_or_else(|| missing("operator-token"))?;
     config::validate_token(&token, "operator token")?;
-    Ok((server, token))
+    let tls = client_tls_options(
+        tls_args,
+        op.and_then(|o| o.tls_fingerprint.as_ref()),
+        op.and_then(|o| o.tls_known_hosts.as_ref()),
+        op.and_then(|o| o.tls_ca_cert.as_ref()),
+        op.and_then(|o| o.tls_server_name.as_ref()),
+    )?;
+    Ok((server, token, tls))
 }
 
 /// Map a remote shell exit code to this process's exit code: pass 0-255
@@ -319,6 +476,10 @@ async fn main() -> Result<()> {
             operator_token,
             bind,
             allow_privileged_ports,
+            tls_cert,
+            tls_key,
+            tls_cert_dir,
+            tls_name,
         } => {
             let srv = file_cfg.as_ref().and_then(|c| c.server.as_ref());
             let listen = listen
@@ -356,6 +517,19 @@ async fn main() -> Result<()> {
             };
             let allow_privileged_ports = allow_privileged_ports
                 || srv.and_then(|s| s.allow_privileged_ports).unwrap_or(false);
+            let tls_options = tls::ServerTlsOptions {
+                cert_path: tls_cert
+                    .or_else(|| srv.and_then(|s| s.tls_cert.clone()).map(PathBuf::from)),
+                key_path: tls_key
+                    .or_else(|| srv.and_then(|s| s.tls_key.clone()).map(PathBuf::from)),
+                cert_dir: tls_cert_dir
+                    .or_else(|| srv.and_then(|s| s.tls_cert_dir.clone()).map(PathBuf::from)),
+                names: if !tls_name.is_empty() {
+                    tls_name
+                } else {
+                    srv.and_then(|s| s.tls_names.clone()).unwrap_or_default()
+                },
+            };
             tracing::info!("元启深空 server starting");
             server::run_server(server::ServerOptions {
                 listen: listen_addr,
@@ -365,6 +539,7 @@ async fn main() -> Result<()> {
                 allow_privileged_ports,
                 client_tokens,
                 client_ports,
+                tls: tls_options,
             })
             .await
         }
@@ -380,6 +555,7 @@ async fn main() -> Result<()> {
             desktop_format,
             enable_shell,
             enable_files,
+            tls: tls_args,
         } => {
             let cli_cfg = file_cfg.as_ref().and_then(|c| c.client.as_ref());
             let server = server
@@ -438,6 +614,13 @@ async fn main() -> Result<()> {
                 enable_shell || cli_cfg.and_then(|c| c.enable_shell).unwrap_or(false);
             let enable_files =
                 enable_files || cli_cfg.and_then(|c| c.enable_files).unwrap_or(false);
+            let tls_options = client_tls_options(
+                &tls_args,
+                cli_cfg.and_then(|c| c.tls_fingerprint.as_ref()),
+                cli_cfg.and_then(|c| c.tls_known_hosts.as_ref()),
+                cli_cfg.and_then(|c| c.tls_ca_cert.as_ref()),
+                cli_cfg.and_then(|c| c.tls_server_name.as_ref()),
+            )?;
             tracing::info!("元启深空 client starting");
             client::run_client(client::ClientOptions {
                 server,
@@ -449,60 +632,75 @@ async fn main() -> Result<()> {
                 enable_shell,
                 enable_files,
                 stats: None,
+                tls: tls_options,
             })
             .await
         }
         Command::Shell {
             server,
             operator_token,
+            tls: tls_args,
             client,
             shell,
             timeout,
             command,
         } => {
-            let (server, token) = operator_auth(&file_cfg, server, operator_token)?;
+            let (server, token, tls_options) =
+                operator_auth(&file_cfg, server, operator_token, &tls_args)?;
             let code =
-                operator::run_shell_cmd(&server, &token, &client, &shell, timeout, &command)
+                operator::run_shell_cmd(&server, &token, &tls_options, &client, &shell, timeout, &command)
                     .await?;
             std::process::exit(shell_exit_code(code));
         }
-        Command::Clients { server, operator_token } => {
-            let (server, token) = operator_auth(&file_cfg, server, operator_token)?;
-            operator::run_list_clients(&server, &token).await
+        Command::Clients {
+            server,
+            operator_token,
+            tls: tls_args,
+        } => {
+            let (server, token, tls_options) =
+                operator_auth(&file_cfg, server, operator_token, &tls_args)?;
+            operator::run_list_clients(&server, &token, &tls_options).await
         }
         Command::Ls {
             server,
             operator_token,
+            tls: tls_args,
             client,
             path,
         } => {
-            let (server, token) = operator_auth(&file_cfg, server, operator_token)?;
+            let (server, token, tls_options) =
+                operator_auth(&file_cfg, server, operator_token, &tls_args)?;
             let path = path.as_deref().unwrap_or(".");
-            operator::run_ls(&server, &token, &client, path).await
+            operator::run_ls(&server, &token, &tls_options, &client, path).await
         }
         Command::Download {
             server,
             operator_token,
+            tls: tls_args,
             client,
             remote,
             local,
         } => {
-            let (server, token) = operator_auth(&file_cfg, server, operator_token)?;
-            operator::run_download(&server, &token, &client, &remote, local.as_deref()).await
+            let (server, token, tls_options) =
+                operator_auth(&file_cfg, server, operator_token, &tls_args)?;
+            operator::run_download(&server, &token, &tls_options, &client, &remote, local.as_deref()).await
         }
         Command::Upload {
             server,
             operator_token,
+            tls: tls_args,
             client,
             local,
             remote,
         } => {
-            let (server, token) = operator_auth(&file_cfg, server, operator_token)?;
-            operator::run_upload(&server, &token, &client, &local, remote.as_deref()).await
+            let (server, token, tls_options) =
+                operator_auth(&file_cfg, server, operator_token, &tls_args)?;
+            operator::run_upload(&server, &token, &tls_options, &client, &local, remote.as_deref()).await
         }
         Command::Desktop {
             server,
             operator_token,
+            tls: tls_args,
             client,
             fps,
             quality,
@@ -512,12 +710,14 @@ async fn main() -> Result<()> {
             out_dir,
             input,
         } => {
-            let (server, token) = operator_auth(&file_cfg, server, operator_token)?;
+            let (server, token, tls_options) =
+                operator_auth(&file_cfg, server, operator_token, &tls_args)?;
             let format = desktop::DesktopFormat::parse(&format)
                 .ok_or_else(|| anyhow::anyhow!("bad --format {:?}: use jpeg or png", format))?;
             let saved = operator::run_desktop(
                 &server,
                 &token,
+                &tls_options,
                 &client,
                 fps,
                 quality,

@@ -21,6 +21,7 @@ From the WeChat Official Account 元启深空. This is the detailed usage guide:
 - 两个 token 必须不同，相同服务端拒绝启动。角色由出示的是哪个 token 决定：拿客户端 token 以操作端身份连接会被拒绝，反之亦然。
 - 所有 token 都至少 32 个字符；空的或太短的，程序在启动时直接拒绝运行并说明原因。生成随机 token：`openssl rand -hex 24`（每个 token 各生成一次，不要复用同一个值）。
 - 客户端的远程 shell、文件访问、远程桌面默认全部关闭，分别用 `--enable-shell`、`--enable-files`、`--desktop` 在客户端启动时显式开启。没开启的功能被请求时，客户端立即明确拒绝并说明原因，操作端不会干等。
+- **所有控制连接都走 TLS 1.2/1.3**（客户端↔服务端、操作端↔服务端；支持时协商 ALPN `yuanqi-shenkong/1`），默认开启，没有明文模式、没有明文回退。**这是破坏性变更**：旧版明文端连不上新版服务端，新版端也连不上旧版明文服务端，升级必须所有端一起升。服务端身份靠证书指纹固定（pinning）或 CA 校验确认，token 仍然必填。完整流程见下文「TLS 与首次连接」。
 
 Yuanqi Shenkong is a self-contained intranet penetration (tunnel) and remote control tool, written from scratch in Rust. One binary, no Cloudflare, no third-party tunnel service, no dependency on any existing tunnel program. There are three roles:
 
@@ -37,14 +38,15 @@ Credentials are split, and this is the first thing to get straight:
 - The two tokens must differ; the server refuses to start if they are equal. The role is bound to which token matched: connecting as an operator with the client token is rejected, and vice versa.
 - Every token must be at least 32 characters; an empty or short one makes the program refuse to start with a clear error. Generate a random token with `openssl rand -hex 24` (once per token; never reuse one value for both).
 - Remote shell, file access, and remote desktop on the client are all off by default and are opted into at client startup with `--enable-shell`, `--enable-files`, and `--desktop`. A request for a disabled feature is refused immediately with a reason; the operator never hangs waiting.
+- **Every control connection uses TLS 1.2/1.3** (client↔server and operator↔server, negotiating ALPN `yuanqi-shenkong/1` where supported), on by default, with no plaintext mode and no plaintext fallback. **This is a breaking change**: old plaintext peers cannot connect to a new server, and new peers cannot connect to an old plaintext server — upgrade every end together. The server's identity is confirmed by certificate-fingerprint pinning or CA verification, and the token is still required. See "TLS and First Connection" below for the full flow.
 
 ## 拿到软件 · Getting the Software
 
 ### 安装包 · Packages
 
-发布包有三个，内容如下（三个包都包含 README、USAGE 和 LICENSE）。logo 主图以 base64 文本存放在 `assets/logo.png.b64`，全部图标（窗口、Linux 应用菜单、Windows `.ico`、安卓启动图标）在构建/打包时自动生成，源码树里没有二进制图片。
+发布包有三个，内容如下（三个包都包含 README、USAGE 和 LICENSE）。静态程序图标取自动图 logo 的第一帧，透明底图标由 `assets/logo.png.b64`（base64 文本）在构建/打包时自动生成（窗口、Linux 应用菜单、Windows `.ico`、安卓启动图标）；软件内 logo 区循环播放 `assets/logo-anim.gif.b64` 动图；`assets/logo.svg` 只是备用矢量版，不作图标源。源码树里没有二进制图片。
 
-There are three release packages (all three include README, USAGE, and LICENSE). The master logo is stored as base64 text in `assets/logo.png.b64`; every icon (window, Linux launcher, Windows `.ico`, Android launcher) is generated automatically at build/packaging time, so the source tree contains no binary images.
+There are three release packages (all three include README, USAGE, and LICENSE). Static program icons come from the first frame of the animated logo: transparent icons are generated automatically at build/packaging time from `assets/logo.png.b64` (base64 text) — window, Linux launcher, Windows `.ico`, Android launcher — while in-app logo areas loop `assets/logo-anim.gif.b64`; `assets/logo.svg` is only a spare vector version, not the icon source. The source tree contains no binary images.
 
 | 包 Package | 内容 Contents | 安装与运行 Install & run |
 | ---------- | ------------- | ------------------------ |
@@ -89,9 +91,9 @@ The Android app source lives in the repository's `android/` directory. No APK ha
 
 ## 服务端搭建 · Server Setup
 
-服务端跑在有公网地址的机器上。最简启动方式：
+服务端跑在有公网地址的机器上。最简启动方式如下。首次启动时服务端会自动生成持久的自签名 TLS 身份并在启动日志里打印证书 SHA256 指纹，把这串指纹记下来——每台客户端/操作端首次连接时都要拿它核对（见「TLS 与首次连接」）：
 
-The server runs on a machine with a public address. The simplest start:
+The server runs on a machine with a public address. The simplest start is below. On first start the server generates a persistent self-signed TLS identity and prints the certificate SHA256 fingerprint in its startup log — note it down; every client/operator compares against it on first connection (see "TLS and First Connection"):
 
 ```sh
 yuanqi-shenkong server --listen 0.0.0.0:7000 \
@@ -107,12 +109,14 @@ The options:
 - `--operator-token`：操作端 token，至少 32 字符，且必须与客户端 token 不同。不写这个参数，操作端就连不上（只做转发时推荐不写）。把两个 token 都当 root 密码对待：随机生成、不分享（详见“安全说明”）。生成方法：`openssl rand -hex 24`，两个 token 各生成一次。
 - `--bind`（可选）：转发出来的公网端口绑在哪个地址上，默认 `0.0.0.0`。比如只想让转发端口在本机可见，可以写 `--bind 127.0.0.1`。
 - `--allow-privileged-ports`（可选）：允许客户端注册小于 1024 的远程端口。默认拒绝这类特权端口（远程端口 0 则永远拒绝）。
+- TLS 参数（可选，默认自动生成自签名身份）：`--tls-cert` + `--tls-key` 用自己的证书（CA 签发的域名证书或自备自签名证书，两个必须一起给）；`--tls-cert-dir` 指定自动生成身份的存放目录；`--tls-name`（可重复）给生成证书加 SAN 名称。详见「TLS 与首次连接」。
 
 - `--listen`: the control-connection listen address; clients and operators both connect to this port. `0.0.0.0:7000` listens on port 7000 of every interface; write a specific IP to listen on one interface only.
 - `--token`: the client token, at least 32 characters. Tunnel clients must present it or they are rejected.
 - `--operator-token`: the operator token, at least 32 characters, and it must differ from the client token. Leave it unset and operators cannot connect (recommended if you only forward ports). Treat both tokens like root passwords: randomly generated, never shared (see "Security Notes"). Generate each with `openssl rand -hex 24`.
 - `--bind` (optional): the address the forwarded public ports bind on, default `0.0.0.0`. For example, `--bind 127.0.0.1` keeps forwarded ports visible only on the server itself.
 - `--allow-privileged-ports` (optional): allow clients to register remote ports below 1024. Such privileged ports are refused by default (remote port 0 is always refused).
+- TLS options (optional; a self-signed identity is generated by default): `--tls-cert` + `--tls-key` to bring your own certificate (CA-issued domain certificate or a supplied self-signed one; both together or neither), `--tls-cert-dir` for where the generated identity lives, and repeatable `--tls-name` for extra SAN names on the generated certificate. See "TLS and First Connection".
 
 token 也可以用环境变量传，避免出现在命令行里（命令行参数对同机其他用户可能可见）：服务端模式下 `YUANQI_TOKEN` 是客户端 token，`YUANQI_OPERATOR_TOKEN` 是操作端 token。取值顺序是：命令行参数 > 环境变量 > 配置文件。客户端模式下 `YUANQI_TOKEN` 是客户端 token；操作端模式下 `YUANQI_TOKEN` 是操作端 token，`YUANQI_OPERATOR_TOKEN` 也能覆盖它。
 
@@ -134,6 +138,10 @@ token = "YOUR-SECRET-TOKEN"            # 客户端 token，至少32字符 / clie
 operator_token = "YOUR-OPERATOR-TOKEN" # 操作端 token；不写=操作端连不上 / omit = no operators
 bind = "0.0.0.0"          # 转发公网端口绑定的地址 / address forwarded public ports bind on
 allow_privileged_ports = false  # true 才允许小于1024的远程端口 / allow remote ports < 1024
+# tls_cert = "path/to/cert.pem"  # 可选 CA证书PEM链（叶子在前），须与tls_key同给 / optional CA cert PEM chain (leaf first), needs tls_key
+# tls_key = "path/to/key.pem"    # 可选未加密PKCS8/EC/RSA私钥，须与tls_cert同给 / optional unencrypted PKCS8/EC/RSA key, needs tls_cert
+# tls_cert_dir = "path/to/dir"   # 可选 生成身份存放目录（默认工作目录） / optional generated-identity dir (default working dir)
+# tls_names = ["YOUR-DOMAIN"]    # 可选 生成证书的额外SAN名称 / optional extra SAN names for the generated cert
 ```
 
 配置文件里有 token：在 Unix 上，如果配置文件能被组或其他用户读到，程序会大声警告；请把权限收紧到仅本人可读（`chmod 600 server.toml`）。
@@ -169,9 +177,9 @@ office-pc = [9000]
 - A client with a `[server.client_ports]` entry may register only the listed remote ports; registering any other port is refused. Clients without an entry are not restricted by the allowlist (the privileged-port rule still applies).
 - If one client's token leaks, rotate just that entry and restart the server; the other clients are unaffected.
 
-防火墙提醒：控制端口（如 7000）要能被客户端和操作端连上；每个转发出来的公网端口也要放行。控制通道是明文 TCP（还没有 TLS），不要在没有防火墙和访问控制的情况下把控制端口直接暴露到公网——token 是唯一的门。
+防火墙提醒：控制端口（如 7000）要能被客户端和操作端连上；每个转发出来的公网端口也要放行。控制连接走 TLS 加密、服务端身份靠指纹 pin 或 CA 校验、token 仍然必填，但 TLS 不替代防火墙和访问控制：控制端口仍建议只对需要连接的来源开放。转发出来的公网端口暴露的是本地服务本身，那个服务自己的协议（比如明文 HTTP）不会因为隧道加密而变安全。
 
-Firewall note: the control port (e.g. 7000) must be reachable by clients and operators, and so must every forwarded public port. The control channel is plain TCP (no TLS yet), so do not expose the control port to the open internet without a firewall and access controls — the token is the only gate.
+Firewall note: the control port (e.g. 7000) must be reachable by clients and operators, and so must every forwarded public port. Control connections are TLS-encrypted, the server identity is confirmed by fingerprint pin or CA verification, and the token is still required — but TLS does not replace a firewall and access controls, so still expose the control port only to sources that need it. A forwarded public port exposes the local service itself; that service's own protocol (plain HTTP, say) does not become secure because the tunnel is encrypted.
 
 服务端日志每行记录一个事件（客户端连接、鉴权结果、转发状态、每次操作请求）。日志不记录 token、shell 命令文本、文件内容或桌面帧内容。需要更详细的信息可设置环境变量 `RUST_LOG=debug`。
 
@@ -189,6 +197,93 @@ The server logs one line per event (client connections, auth results, forward st
 - Idle timeout: the server drops a connection after 60 seconds without any frame; a healthy client pings every 20 seconds and is never dropped. Half-open connections left by a power cut or expired NAT state are cleaned up this way and their forwarded ports freed.
 - If a client reconnects under a name that is already connected, the new connection replaces the old session, logged as a warning.
 
+## TLS 与首次连接 · TLS and First Connection
+
+所有控制连接（客户端↔服务端、操作端↔服务端）都走 TLS 1.2/1.3，支持时协商 ALPN `yuanqi-shenkong/1`。TLS 默认开启，没有明文模式、没有明文回退：旧版明文客户端/操作端连不上新版服务端，新版端也连不上旧版明文服务端，升级必须所有端一起升。token 仍然必填；TLS 加密流量并确认服务端身份，不替代 token。本工具不做双向 TLS（没有客户端证书），客户端/操作端身份仍由 token 决定。
+
+Every control connection (client↔server and operator↔server) uses TLS 1.2/1.3, negotiating ALPN `yuanqi-shenkong/1` where supported. TLS is on by default with no plaintext mode and no plaintext fallback: old plaintext clients/operators cannot connect to a new server, and new peers cannot connect to an old plaintext server — upgrade every end together. The token is still required; TLS encrypts the traffic and authenticates the server, it does not replace the token. There is no mutual TLS (no client certificates); client/operator identity is still decided by the token.
+
+### 服务端身份：自动生成或自备证书 · Server Identity: Generated or Bring Your Own
+
+不配证书时，服务端首次启动会自动生成持久的自签名 ECDSA P-256 身份，两个文件：
+
+With no certificate configured, the server generates a persistent self-signed ECDSA P-256 identity on first start, as two files:
+
+- `yuanqi-server-cert.pem`：证书，权限 0644。
+- `yuanqi-server-key.pem`：私钥，权限 0600。
+
+- `yuanqi-server-cert.pem`: the certificate, mode 0644.
+- `yuanqi-server-key.pem`: the private key, mode 0600.
+
+文件放在服务端当前工作目录，或 `--tls-cert-dir`（配置 `tls_cert_dir`）指定的目录。之后每次启动都加载同一身份，启动日志打印证书 SHA256 指纹和两个文件路径——首次连接核对就靠这串指纹。生成证书的 SAN 固定包含 `localhost`、`127.0.0.1`、`::1` 和监听 IP；`--tls-name`（可重复，配置 `tls_names` 列表）可以再加名称，比如你打算用域名连服务端时把域名加上。
+
+The files live in the server's working directory, or in the directory given by `--tls-cert-dir` (config `tls_cert_dir`). Later starts load the same identity, and the startup log prints the certificate SHA256 fingerprint and both file paths — first-connection verification compares against that fingerprint. The generated certificate's SANs always include `localhost`, `127.0.0.1`, `::1`, and the listen IP; repeatable `--tls-name` (config `tls_names` list) adds more names, e.g. the domain you plan to connect by.
+
+两个文件只剩一个时，服务端拒绝启动并说明原因。处理办法只有两个：把缺的那个从备份恢复，或把剩下的也删掉、让服务端重新生成一对（指纹会变，所有客户端/操作端都要重新核对确认）。不要只删一个指望它自己补——它不会。私钥绝不分享、不进日志、不提交到任何仓库；想让身份在换机、重装、迁移后保持不变，就把证书和私钥一起安全备份、一起恢复。身份一旦丢失或重新生成，指纹就变了，保存过旧 pin 的客户端会拒绝连接，直到你按下面流程重新核对确认——这是设计如此，不是故障。
+
+If exactly one of the two files is present, the server refuses to start and says why. There are two ways out: restore the missing file from backup, or delete the remaining one too and let the server generate a fresh pair (the fingerprint changes and every client/operator must re-verify and re-confirm). Never delete just one and hope it heals itself — it will not. Never share the private key, log it, or commit it anywhere. If the identity must survive a machine move, reinstall, or migration, back up certificate and key together, securely, and restore them together. Once the identity is lost or regenerated, the fingerprint changes and clients holding the old pin refuse to connect until you re-verify and re-confirm as below — that is by design, not a fault.
+
+想用 CA 签发的域名证书（或自备的自签名证书），服务端启动时两个参数一起给：
+
+To use a CA-issued domain certificate (or a supplied self-signed one), give both options at server startup:
+
+```sh
+yuanqi-shenkong server --listen 0.0.0.0:7000   --token YOUR-SECRET-TOKEN --operator-token YOUR-OPERATOR-TOKEN   --tls-cert path/to/cert.pem --tls-key path/to/key.pem
+```
+
+- `--tls-cert`（配置 `tls_cert`）：PEM 证书链，叶子证书在最前，后面跟中间证书。
+- `--tls-key`（配置 `tls_key`）：未加密的 PKCS8/EC/RSA PEM 私钥。带密码的私钥不支持，先解密再用，并把文件权限收紧到仅本人可读。
+- 两个必须一起给，只给一个启动就报错。给了证书就不再自动生成身份，`--tls-cert-dir` / `--tls-name` 也就不起作用。
+- 公开 CA 签发且域名对得上的证书，客户端/操作端校验通过后直接连接，不弹窗、不保存 pin。私有 CA 签发的，客户端/操作端要用 `--tls-ca-cert` 指定那个 CA（见下）。
+
+- `--tls-cert` (config `tls_cert`): a PEM certificate chain, leaf first, intermediates after.
+- `--tls-key` (config `tls_key`): an unencrypted PKCS8/EC/RSA PEM private key. Password-protected keys are not supported; decrypt first and keep the file owner-only.
+- Both must be given together; only one is a startup error. With a certificate supplied, no identity is generated and `--tls-cert-dir` / `--tls-name` have no effect.
+- A public-CA certificate whose name matches connects directly after verification on clients/operators — no prompt, no pin stored. For a private-CA certificate, clients/operators name that CA with `--tls-ca-cert` (below).
+
+### 客户端/操作端 TLS 参数 · Client/Operator TLS Options
+
+客户端和操作端（命令行、图形界面、安卓）共用同一套信任逻辑。命令行参数与配置文件键一一对应：
+
+Clients and operators (CLI, GUI, Android) share the same trust logic. The CLI flags and config keys correspond one to one:
+
+- `--tls-fingerprint`（配置 `tls_fingerprint`）：预期的服务端证书 SHA256 指纹。给了就必须精确匹配，否则在发送 token 之前直接失败；如果它和已保存的 pin 不一致，同样直接失败，绝不悄悄改信新指纹。适合脚本、systemd 等非交互场景预先配好。
+- `--tls-known-hosts`（配置 `tls_known_hosts`）：保存已确认指纹（pin）的文件。默认在操作系统配置目录的 `yuanqi-shenkong/known_hosts.toml`，按服务端地址 `host:port` 分条，文件权限 0600。同一个服务端换端口连接，算另一个条目，要重新确认。
+- `--tls-ca-cert`（配置 `tls_ca_cert`）：自定义 CA 证书（PEM）。给了就严格校验证书链和主机名，校验不过直接失败，不退回首次确认流程。
+- `--tls-server-name`（配置 `tls_server_name`）：校验时用的服务器名，必须被证书 SAN 覆盖；不写则用连接地址里的主机名。证书是给域名签的、你用 IP 连接时，用这个参数填域名（pinning 场景一般不需要）。
+
+- `--tls-fingerprint` (config `tls_fingerprint`): the expected server certificate SHA256 fingerprint. If given, it must match exactly or the connection fails before any token is sent; if it differs from a stored pin, that also fails hard — trust never silently moves to a new fingerprint. Pre-configure it for scripts, systemd, and other noninteractive use.
+- `--tls-known-hosts` (config `tls_known_hosts`): the file storing confirmed fingerprints (pins). Default: `yuanqi-shenkong/known_hosts.toml` in the OS config directory, keyed by endpoint `host:port`, mode 0600. Connecting to the same server on a different port is a different entry and needs its own confirmation.
+- `--tls-ca-cert` (config `tls_ca_cert`): a custom CA certificate (PEM). If given, chain and hostname are verified strictly; failure is final, with no fallback to the first-use confirmation flow.
+- `--tls-server-name` (config `tls_server_name`): the server name checked against the certificate SANs; defaults to the host in the connect address. Use it when the certificate was issued for a domain but you connect by IP (pinning setups usually do not need it).
+
+### 信任流程 · The Trust Flow
+
+按顺序，命中哪条走哪条：
+
+In order; the first rule that applies decides:
+
+1. **配了 `--tls-fingerprint`**：服务端证书指纹与它精确匹配才继续；不匹配在鉴权前直接失败，token 不会发出去。它与已保存 pin 不一致时也直接失败——先想清楚哪个才是对的，别两个都留着打架。
+2. **配了 `--tls-ca-cert`**：严格校验证书链+主机名（主机名取 `--tls-server-name` 或连接地址）。不过就失败，没有首次确认兜底，也不会保存 pin。
+3. **公开 CA 证书校验通过**：直接连接，不弹窗、不保存 pin。以后服务端换公开 CA 证书，只要链和主机名还对，就无感续连。
+4. **自签名/不受信任证书，且本机没保存过这个地址的 pin（首次连接）**：程序先做一次临时握手拿到证书指纹，然后立刻断开这条临时连接，把指纹显示给你。**你拿它和服务端启动日志里的 SHA256 指纹逐字核对**（或通过其他可信渠道拿到指纹核对），完全一致才明确确认：命令行在终端输入 `yes`，图形界面和安卓在弹窗里点确认。确认后指纹按 `host:port` 保存为 pin，程序重新发起一条带 pin 校验的连接，token 只在这条连接上发送——确认之前 token 一个字节都不发。核对不一致就取消，先查服务端是不是被换了、地址是不是填错了。
+5. **非交互环境首次连接**（脚本、systemd、管道、没有终端）又没配 `--tls-fingerprint`：直接失败，不会自己替你确认。错误信息里会给出服务端指纹和要加的确切参数，形如 `--tls-fingerprint SHA256:...`；先通过可信渠道核对这串指纹，再把它写进命令或配置文件重跑。
+6. **指纹与已保存 pin 不一致**：拒绝连接，**没有「仍然继续」选项**，图形界面/安卓的警告弹窗也只能关闭。先通过带外渠道确认服务端是不是真的换了证书：重装、身份文件丢失后重新生成、换 CA 证书、换机器都会让指纹变。确认是正常轮换后，再手动处理旧 pin：图形界面/安卓点「忘记已保存指纹」，命令行删掉 known-hosts 文件里对应 `host:port` 条目，然后重新连接、重新核对确认；或者把 `--tls-fingerprint` 更新成新指纹。确认不了就不要连——这正是 pinning 要拦的东西。
+7. **证书过期**：一律拒绝，哪怕指纹和 pin 完全一致。先检查服务端和本机系统时钟是否准确（时钟漂移是常见假过期），时钟没问题就换新证书。
+
+1. **`--tls-fingerprint` configured**: the server certificate fingerprint must match it exactly to proceed; a mismatch fails before authentication and the token is never sent. If it differs from a stored pin, that also fails hard — decide which one is right instead of leaving them fighting.
+2. **`--tls-ca-cert` configured**: strict chain + hostname verification (hostname from `--tls-server-name` or the connect address). Failure is final: no first-use confirmation fallback, no pin stored.
+3. **Public-CA certificate verifies**: connects directly, no prompt, no pin stored. Later public-CA renewals are seamless as long as chain and hostname still check out.
+4. **Self-signed/untrusted certificate with no pin stored for this endpoint yet (first connection)**: the program makes a provisional handshake to fetch the certificate fingerprint, drops that provisional connection immediately, and shows you the fingerprint. **Compare it character by character with the SHA256 fingerprint in the server's startup log** (or one obtained through another trusted channel), and confirm explicitly only if it matches exactly: type `yes` on a CLI terminal, or confirm in the GUI/Android dialog. The fingerprint is then stored as a pin keyed by `host:port`, and a fresh pinned connection is made — the token is sent only on that connection, never before confirmation. If it does not match, cancel and check whether the server was replaced or the address is wrong.
+5. **First connection in a noninteractive context** (script, systemd, pipe, no terminal) without `--tls-fingerprint`: fails immediately; it never confirms on your behalf. The error gives the server fingerprint and the exact flag to add, like `--tls-fingerprint SHA256:...`. Verify that fingerprint through a trusted channel first, then put it in the command or config and re-run.
+6. **Fingerprint mismatch against a stored pin**: connection refused, with **no "connect anyway" option**; the GUI/Android warning dialog can only be closed. First verify out of band whether the server really changed certificates: reinstalls, regenerated identity after file loss, CA-certificate swaps, and machine moves all change the fingerprint. Once rotation is confirmed legitimate, deal with the old pin deliberately: tap forget-saved-fingerprint in the GUI/Android, or delete the `host:port` entry from the known-hosts file on the CLI, then reconnect and re-verify; or update `--tls-fingerprint` to the new value. If you cannot confirm it, do not connect — that is exactly what pinning exists to stop.
+7. **Expired certificate**: always refused, even if the fingerprint matches the pin exactly. Check that both the server's and this machine's clocks are accurate first (clock drift is a common fake expiry); if the clocks are right, replace the certificate.
+
+图形界面与安卓的 TLS 界面见各自章节：连接卡/TLS 卡显示状态、完整指纹与信任方式，首次连接弹窗确认，指纹不一致只能关闭警告。
+
+The GUI and Android TLS surfaces are covered in their own sections: the connection/TLS card shows status, the full fingerprint, and the trust method; first connection confirms in a dialog; a mismatch warning can only be closed.
+
+
 ## 客户端连接 · Client Setup
 
 客户端跑在局域网内的机器上，主动连服务端。把本地 Web 服务（80 端口）暴露到服务端的 8080 端口：
@@ -200,9 +295,9 @@ yuanqi-shenkong client --server YOUR-SERVER:7000 --token YOUR-SECRET-TOKEN \
   --forward 8080:127.0.0.1:80
 ```
 
-连上之后，访问 `http://YOUR-SERVER:8080/` 就能到达这台机器的本地 80 端口服务。这里 `--token` 填的是**客户端 token**（至少 32 字符；服务端配了每客户端 token 时，填这台客户端自己那条）。上面这条命令只做端口转发：远程 shell、文件、桌面都没开。
+首次连接自签名服务端时，客户端会显示服务端证书指纹并等你确认：与服务端启动日志里的指纹逐字核对一致后输入 `yes`，指纹保存为 pin，之后自动核对（完整流程见「TLS 与首次连接」；非交互运行请预先配 `--tls-fingerprint`）。连上之后，访问 `http://YOUR-SERVER:8080/` 就能到达这台机器的本地 80 端口服务。这里 `--token` 填的是**客户端 token**（至少 32 字符；服务端配了每客户端 token 时，填这台客户端自己那条）。上面这条命令只做端口转发：远程 shell、文件、桌面都没开。注意转发端口暴露的是本地服务本身：它自己的协议（比如明文 HTTP）在公网访问者到服务端、客户端到本地服务这两段仍是明文，隧道只加密客户端↔服务端这一段。
 
-Once connected, `http://YOUR-SERVER:8080/` reaches this machine's local port-80 service. The `--token` here is the **client token** (at least 32 characters; with per-client tokens on the server, this client's own one). The command above only forwards ports: shell, files, and desktop are all off.
+On first connection to a self-signed server, the client shows the server certificate fingerprint and waits: compare it character by character with the fingerprint in the server's startup log, type `yes` if it matches, and it is stored as a pin and checked automatically from then on (full flow in "TLS and First Connection"; pre-configure `--tls-fingerprint` for noninteractive runs). Once connected, `http://YOUR-SERVER:8080/` reaches this machine's local port-80 service. The `--token` here is the **client token** (at least 32 characters; with per-client tokens on the server, this client's own one). The command above only forwards ports: shell, files, and desktop are all off. Note that a forwarded port exposes the local service itself: its own protocol (plain HTTP, say) stays plaintext on the public-visitor-to-server leg and the client-to-local-service leg; the tunnel encrypts only the client↔server leg.
 
 ### 转发语法 · Forward Syntax
 
@@ -300,6 +395,10 @@ desktop = true            # 是否共享屏幕（默认 false） / share the scr
 desktop_fps = 5
 desktop_quality = 70
 desktop_format = "jpeg"
+# tls_fingerprint = "SHA256:..."  # 可选 预期服务端指纹，精确匹配才连 / optional expected server fingerprint, exact match only
+# tls_known_hosts = "path/to/known_hosts.toml"  # 可选 pin保存文件 / optional pin store
+# tls_ca_cert = "path/to/ca.pem"  # 可选 自定义CA，严格校验不兜底 / optional custom CA, strict, no fallback
+# tls_server_name = "YOUR-DOMAIN" # 可选 校验用服务器名 / optional name checked against the certificate
 ```
 
 配置文件里有 token，不要提交到任何仓库，也不要发给别人。在 Unix 上配置文件能被组或其他用户读到时程序会警告，请 `chmod 600 client.toml`。token 也可以用环境变量 `YUANQI_TOKEN` 传（顺序：命令行 > 环境变量 > 配置文件）。
@@ -316,9 +415,13 @@ Built-in caps; requests beyond them are refused with a reason: 64 forwards, 512 
 
 操作端命令都用**操作端 token** 连服务端：参数是 `--operator-token`（旧写法 `--token` 仍可作已不推荐的别名，但填的必须是操作端 token；客户端 token 在这里会被拒绝）。再用 `--client` 选中一台已连接的客户端（按名字、数字 id 或对端地址）：只有一台客户端在线时可以省略，多于一台时必须显式指定，否则命令报错并列出在线客户端，绝不替你猜目标。服务端没配置操作端 token 时，操作端连不上。目标客户端还必须开启对应功能（`--enable-shell` / `--enable-files` / `--desktop`），没开启会被立即拒绝并说明原因。
 
+操作端和客户端一样走 TLS、同一套信任流程：首次连接自签名服务端时在终端核对指纹并输入 `yes`（非交互脚本请预先配 `--tls-fingerprint`，否则会带着指纹和要加的参数直接报错）；`--tls-fingerprint` / `--tls-known-hosts` / `--tls-ca-cert` / `--tls-server-name` 四个参数操作端命令都能用，含义见「TLS 与首次连接」。
+
 服务端地址和操作端 token 也可以写进配置文件的 `[operator]` 段，省得每次都敲；也可以用环境变量 `YUANQI_OPERATOR_TOKEN`（或操作端模式下的 `YUANQI_TOKEN`）传。顺序：命令行 > 环境变量 > 配置文件。
 
 All operator commands connect to the server with the **operator token**: the flag is `--operator-token` (the old `--token` spelling remains as a deprecated alias, but the value must be the operator token; the client token is rejected here). Pick a connected client with `--client` (by name, numeric id, or peer address): it may be omitted only when exactly one client is connected; with more than one it is required — the command fails and lists the connected clients rather than guessing a target. If the server has no operator token configured, operators cannot connect. The target client must also have the matching feature enabled (`--enable-shell` / `--enable-files` / `--desktop`); a disabled feature is refused immediately with a reason.
+
+Operators use TLS with the same trust flow as clients: on first connection to a self-signed server, compare the fingerprint in the terminal and type `yes` (pre-configure `--tls-fingerprint` for noninteractive scripts, or the command fails with the fingerprint and the flag to add). All operator commands accept `--tls-fingerprint` / `--tls-known-hosts` / `--tls-ca-cert` / `--tls-server-name`; see "TLS and First Connection" for what they mean.
 
 The server address and operator token can also live in the config file's `[operator]` section so you do not type them every time, or come from the `YUANQI_OPERATOR_TOKEN` environment variable (or `YUANQI_TOKEN` in operator mode). Order: CLI > environment > config file.
 
@@ -329,6 +432,10 @@ server = "YOUR-SERVER:7000"
 operator_token = "YOUR-OPERATOR-TOKEN"
 # 旧键 token = "..." 仍可作回退，但填的必须是操作端 token
 # the old token = "..." key remains as a fallback, but must hold the operator token
+# tls_fingerprint = "SHA256:..."  # 可选 预期服务端指纹 / optional expected server fingerprint
+# tls_known_hosts = "path/to/known_hosts.toml"  # 可选 pin保存文件 / optional pin store
+# tls_ca_cert = "path/to/ca.pem"  # 可选 自定义CA / optional custom CA
+# tls_server_name = "YOUR-DOMAIN" # 可选 校验用服务器名 / optional name checked against the certificate
 ```
 
 ```sh
@@ -464,9 +571,9 @@ Input coordinates are validated against the screen size the client last captured
 
 ## 桌面端图形界面 · Desktop GUI
 
-图形界面程序叫 `yuanqi-gui`，Linux 和 Windows 包里都有（见“拿到软件”）。它提供与命令行相同的能力——隧道客户端、远程 shell、文件浏览、远程桌面查看——不用记命令。界面采用与 logo 一致的深蓝、青色和金色：顶部常驻操作端、本机客户端和当前目标状态；左侧依次是连接、已连接客户端、本机客户端与端口转发；右侧 Shell / Files / Desktop 三个大按钮一键切换。连接建立后，右侧常驻流量卡，显示最近 2 分钟上传/下载曲线、当前速率、本次合计、峰值，以及操作端/本机客户端分角色明细；未连接时流量卡也不会消失。窗口图标和程序图标使用元启深空 logo。双击或在终端运行即可：
+图形界面程序叫 `yuanqi-gui`，Linux 和 Windows 包里都有（见“拿到软件”）。它提供与命令行相同的能力——隧道客户端、远程 shell、文件浏览、远程桌面查看——不用记命令。界面采用与 logo 一致的深蓝、青色和金色：顶部常驻操作端、本机客户端和当前目标状态；左侧依次是连接、已连接客户端、本机客户端与端口转发；右侧 Shell / Files / Desktop 三个大按钮一键切换。连接建立后，右侧常驻流量卡，显示最近 2 分钟上传/下载曲线、当前速率、本次合计、峰值，以及操作端/本机客户端分角色明细；未连接时流量卡也不会消失。桌面端流量按 TLS 密文在 socket 层计数（安卓按解密后的帧字节计数，两边数字口径不同，见安卓一节）。窗口图标和程序图标使用元启深空 logo。双击或在终端运行即可：
 
-The GUI program is `yuanqi-gui`, included in both the Linux and Windows packages (see "Getting the Software"). It offers the same capabilities as the CLI — tunnel client, remote shell, file browsing, remote desktop viewing — without memorizing commands. The deep-blue, cyan, and gold interface matches the logo: operator, this-machine client, and target status stay in the header; connection, connected clients, this machine, and forwards are stacked on the left; large Shell / Files / Desktop buttons on the right switch in one click. Once connected, a traffic card stays visible with two-minute upload/download curves, current rates, session totals, peak rate, and per-role operator/client totals; it remains present while idle. The window and program icons use the Yuanqi Shenkong logo. Double-click it or run it from a terminal:
+The GUI program is `yuanqi-gui`, included in both the Linux and Windows packages (see "Getting the Software"). It offers the same capabilities as the CLI — tunnel client, remote shell, file browsing, remote desktop viewing — without memorizing commands. The deep-blue, cyan, and gold interface matches the logo: operator, this-machine client, and target status stay in the header; connection, connected clients, this machine, and forwards are stacked on the left; large Shell / Files / Desktop buttons on the right switch in one click. Once connected, a traffic card stays visible with two-minute upload/download curves, current rates, session totals, peak rate, and per-role operator/client totals; it remains present while idle. Desktop traffic counts TLS ciphertext at the socket layer (Android counts decrypted frame bytes; the two are not directly comparable — see the Android section). The window and program icons use the Yuanqi Shenkong logo. Double-click it or run it from a terminal:
 
 ```sh
 ./yuanqi-gui
@@ -485,6 +592,17 @@ The GUI has two separate token fields: **Client token** (used when this machine 
 1. In the Connection card on the left, enter the Server (`host:port`, e.g. `YOUR-SERVER:7000`), Operator token, and Client token. The operator token controls other machines; the client token is for this machine being connected to; they must differ. After connecting as operator, the header status pills show the result. If the server has no operator token configured, or you entered the client token here, the connection is rejected and the error is shown in the UI.
 2. The **Clients** list on the left shows the currently connected clients; click one to select it. Shell / Files / Desktop then act on the selected machine. If the target client has not enabled the matching feature (shell / files / desktop), the request is refused with the reason shown in the UI.
 3. **Start client** also connects this machine as a tunnel client: it logs in with the Client token and forwards the ports in the Forwards card on the left (same format as the CLI `--forward`; restart this-machine client after changing forwards). Whether others may run shell commands, transfer files, or watch this machine's screen is controlled by three switches in the This machine card — shell, files, desktop, matching the CLI's `--enable-shell` / `--enable-files` / `--desktop` — all off by default, with a warning shown when enabled. One machine can thus operate others and be operated at the same time.
+
+### TLS 状态与首次连接确认 · TLS Status and First-Connection Confirmation
+
+连接卡上有一块 TLS 区域，显示当前连接的 TLS 状态、服务端证书完整指纹和信任方式（指纹 pin 还是 CA 校验）。设置里可以填：预期指纹（填了就必须精确匹配，不匹配直接连不上）、CA 证书路径（填了就严格校验证书链+主机名，不走首次确认）、服务器名（证书给域名签、你用 IP 连时填域名）、known-hosts 路径（pin 保存文件，留空用默认位置）。已保存的指纹会显示出来，旁边有「忘记已保存指纹」按钮——服务端正常轮换证书后，先带外核实，再点它删掉旧 pin 重新确认。
+
+The connection card has a TLS area showing the current connection's TLS status, the server certificate's full fingerprint, and the trust method (fingerprint pin or CA verification). Settings take: an expected fingerprint (if set, it must match exactly or the connection fails), a CA certificate path (if set, chain + hostname are verified strictly with no first-use confirmation), a server name (the domain, when the certificate was issued for a domain but you connect by IP), and a known-hosts path (the pin store; empty means the default location). The saved fingerprint is shown with a forget-saved-fingerprint button next to it — after a legitimate server certificate rotation, verify out of band first, then use it to drop the old pin and re-confirm.
+
+首次连接自签名服务端时，会弹出确认框显示完整指纹：拿它和服务端启动日志里的指纹逐字核对，一致才点确认；确认后保存 pin 并重新发起带 pin 校验的连接，token 只在这条连接上发送。指纹与已保存 pin 不一致时，只弹警告框、只能关闭，没有「仍然连接」——先带外核实服务端是不是真的换了证书，确认正常轮换后用忘记按钮删旧 pin 再重连。CA 校验（公开 CA 或你配的自定义 CA）通过时自动连接，不弹窗。操作端连接和本机客户端连接共用这套 TLS 设置与 pin。
+
+On first connection to a self-signed server, a modal shows the full fingerprint: compare it character by character with the fingerprint in the server's startup log and confirm only if it matches. Confirming stores the pin and reconnects with pin verification; the token is sent only on that connection. If the fingerprint mismatches the saved pin, only a warning is shown and it can only be closed — there is no "connect anyway". Verify out of band that the server really changed certificates; once rotation is confirmed legitimate, forget the old pin and reconnect. When CA verification passes (public CA or your configured custom CA), it connects automatically with no dialog. The operator connection and this-machine client connection share these TLS settings and pins.
+
 
 ### 三个标签页 · The Three Tabs
 
@@ -539,9 +657,9 @@ Chinese text note: the app loads Noto Sans CJK from the system at startup; if no
 
 The Android app source lives in the repository's `android/` directory. No APK has been published yet and it has not run on a real device yet. This section documents how the app itself is used; once an APK exists, install it and follow along.
 
-应用顶部常驻 logo、连接状态药丸；底部有“连接 / 设备 / 终端 / 文件 / 桌面”五个入口，任何页面都能一键到达。连接页和设备页还提供常用功能快捷按钮。只要隧道客户端或操作端任一连接建立，顶部下方就常驻流量卡，显示最近 2 分钟上传/下载曲线、当前速率与合计；断开后隐藏。启动图标和应用内品牌图使用元启深空 logo。
+应用顶部常驻 logo、连接状态药丸；底部有“连接 / 设备 / 终端 / 文件 / 桌面”五个入口，任何页面都能一键到达。连接页和设备页还提供常用功能快捷按钮。只要隧道客户端或操作端任一连接建立，顶部下方就常驻流量卡，显示最近 2 分钟上传/下载曲线、当前速率与合计；断开后隐藏。安卓流量按解密后的帧字节计数（桌面端/命令行按 TLS 密文在 socket 层计数，两边口径不同）。启动图标和应用内品牌图使用元启深空 logo。
 
-The app header always shows the logo and a colour-coded connection-status pill. Bottom navigation provides Connect / Devices / Terminal / Files / Desktop, each one tap from anywhere; the Connect and Devices screens also expose common shortcuts. Whenever either the tunnel-client or operator connection is up, a traffic card stays under the header with two-minute upload/download curves, current rates, and totals; it hides when disconnected. The launcher icon and in-app branding use the Yuanqi Shenkong logo.
+The app header always shows the logo and a colour-coded connection-status pill. Bottom navigation provides Connect / Devices / Terminal / Files / Desktop, each one tap from anywhere; the Connect and Devices screens also expose common shortcuts. Whenever either the tunnel-client or operator connection is up, a traffic card stays under the header with two-minute upload/download curves, current rates, and totals; it hides when disconnected. Android traffic counts decrypted frame bytes (desktop/CLI count TLS ciphertext at the socket layer; the two are not directly comparable). The launcher icon and in-app branding use the Yuanqi Shenkong logo.
 
 连接页分别填写**客户端令牌**和**操作端令牌**，两者至少 32 字符且必须不同：
 
@@ -557,11 +675,17 @@ The Connect screen has separate **client-token** and **operator-token** fields. 
 - A legacy saved single token migrates only to the client token; the operator token starts empty, so credentials are never silently shared.
 - Remote terminal and remote files switches are off by default. Only after explicit opt-in can another operator run bounded commands on the phone or access its app-private shared directory. The Android app cannot share the phone screen; desktop sharing is always off.
 
+
+连接页有一张 TLS 卡，显示 TLS 状态和服务端证书完整指纹，可以填预期指纹（填了必须精确匹配），已保存的指纹旁有忘记按钮。首次连接自签名服务端时弹确认框：与服务端启动日志里的指纹逐字核对一致才确认，确认后保存 pin 并重新发起带 pin 校验的连接，token 只在这条连接上发送。指纹与已保存 pin 不一致时只弹警告、只能关闭，没有「仍然连接」；确认服务端正常轮换证书后，用忘记按钮删旧 pin 再重连确认。系统 CA 校验和主机名校验都通过（公开 CA 证书）时自动连接、不弹窗；私有 CA 证书则用预期指纹或首次确认 pin。隧道客户端和操作端共用这套 TLS 设置与 pin；旧版明文服务端连不上新版应用，新版应用也连不上旧版服务端，升级要一起升。
+
+
 - **连接**：填服务端地址、双令牌、客户端名字和转发列表（`远程端口:本地主机:本地端口`，一行一条），设置远程终端/文件开关，点大按钮连接或断开；状态、错误和有界日志都在本页可见。
 - **设备**：列出当前连在服务端上的客户端，点一台选中它，再一键进入终端、文件或桌面。
 - **终端**：在选中客户端上执行命令，可选 shell（`auto` / `sh` / `cmd` / `powershell`），stdout/stderr 流式显示，带退出码；目标未开启 shell 时明确显示拒绝原因。
 - **文件**：列选中客户端目录（相对其文件根目录），下载文件（大小 + SHA-256 校验），用系统文件选择器上传；目标未开启文件访问时明确拒绝。
 - **桌面**：看选中客户端的屏幕（对方须开启桌面共享）。全帧 JPEG/PNG；点按、拖动和输入框按键发送到远端。键位映射可切换 Linux X11 keysym / Windows 虚拟键码。
+
+The Connect tab has a TLS card showing TLS status and the server certificate's full fingerprint, with an expected-fingerprint field (if set, it must match exactly) and a forget button next to the saved fingerprint. First connection to a self-signed server pops a confirmation dialog: compare the fingerprint character by character with the server's startup log and confirm only on an exact match; confirming stores the pin and reconnects with pin verification, and the token is sent only on that connection. A mismatch against the saved pin shows a warning that can only be closed — no "connect anyway"; after confirming a legitimate server certificate rotation, forget the old pin and reconnect to re-confirm. When system-CA and hostname verification both pass (a public-CA certificate), it connects automatically with no dialog; for a private-CA certificate, use the expected fingerprint or first-use pin confirmation. The tunnel client and operator share these TLS settings and pins; an old plaintext server cannot talk to the new app, nor the new app to an old server — upgrade together.
 
 - **Connect**: enter the server address, both tokens, client name, and forwards (`remote-port:local-host:local-port`, one per line); set the remote-terminal/files switches; use the large connect/disconnect button. Status, errors, and a bounded log stay visible on this screen.
 - **Devices**: list clients currently connected to the server, tap one to select it, then jump to Terminal, Files, or Desktop in one tap.
@@ -571,7 +695,7 @@ The Connect screen has separate **client-token** and **operator-token** fields. 
 
 ### 安卓权限 · Android Permissions
 
-这个应用**只需要一个权限：网络**（`android.permission.INTERNET`）。这是安卓的普通权限，安装时就自动授予，不会弹框问你，也不用去系统设置里手动打开。它是必需的，因为应用做的所有事——隧道客户端、远程 shell、文件传输、看远程桌面——都是通过一条 TCP 连接连到服务端完成的，没有网络权限就什么都连不上。
+这个应用**只需要一个权限：网络**（`android.permission.INTERNET`）。这是安卓的普通权限，安装时就自动授予，不会弹框问你，也不用去系统设置里手动打开。它是必需的，因为应用做的所有事——隧道客户端、远程 shell、文件传输、看远程桌面——都是通过一条 TLS 加密连接（底层 TCP）连到服务端完成的，没有网络权限就什么都连不上。
 
 除此之外，应用**不申请任何敏感权限**：没有无障碍服务、没有屏幕录制/截图、没有存储/文件访问、没有相机、没有麦克风、没有定位、没有通讯录、没有悬浮窗（在其他应用上层显示）、没有通知、没有前台服务。也就是说，它看不到也控制不了你手机自己的屏幕；它只能连接你填的服务端，去看和操作那台已经同意共享的电脑。
 
@@ -580,7 +704,7 @@ The Connect screen has separate **client-token** and **operator-token** fields. 
 - 如果手机上装了防火墙、VPN 或省流量工具，并且它能按应用限制联网，要把这个应用放行，允许它访问网络，否则连不上服务端。
 - 应用没有前台服务，安卓系统或各家 ROM 的省电策略可能会在后台把它暂停或杀掉，隧道连接就会断开。想让手机作为隧道客户端一直连着，就把应用保持在前台；如果你的系统允许，也可以在系统设置里给这个应用关闭电池优化、允许后台活动。具体设置位置和效果因 ROM 而异。
 
-This app **needs exactly one permission: Internet access** (`android.permission.INTERNET`). It is a normal Android permission, granted automatically at install time — there is no prompt to accept and nothing to switch on manually in Settings. It is required because everything the app does — tunnel client, remote shell, file transfer, desktop viewing — rides one TCP connection to the server; without network access it cannot connect at all.
+This app **needs exactly one permission: Internet access** (`android.permission.INTERNET`). It is a normal Android permission, granted automatically at install time — there is no prompt to accept and nothing to switch on manually in Settings. It is required because everything the app does — tunnel client, remote shell, file transfer, desktop viewing — rides one TLS-encrypted connection (TCP underneath) to the server; without network access it cannot connect at all.
 
 Beyond that, the app **requests no sensitive permissions at all**: no accessibility service, no screen capture/recording, no storage/files access, no camera, no microphone, no location, no contacts, no overlay (draw over other apps), no notifications, and no foreground service. In other words, it cannot see or control your phone's own screen; it can only connect to the server you enter and view or operate a computer that has agreed to share.
 
@@ -599,24 +723,27 @@ Older versions used one token for both clients and operators, with shell and fil
 2. 服务端：`--token` 填客户端 token，再加 `--operator-token` 填操作端 token（或配置里写 `token` / `operator_token`）。两个 token 相同服务端会拒绝启动；不写操作端 token 则操作端连不上。
 3. 每台客户端：`--token` 填客户端 token（配了每客户端 token 的，填自己那条且 `--name` 与配置一致）。需要远程 shell / 文件的客户端，启动时加 `--enable-shell` / `--enable-files`；桌面仍是 `--desktop`。不加开关的功能会被明确拒绝，不会挂起。
 4. 操作端：改用 `--operator-token YOUR-OPERATOR-TOKEN`。旧写法 `--token` 在操作端命令上仍可作已不推荐的别名，但填的必须是操作端 token；配置文件 `[operator]` 段改写 `operator_token`（旧 `token` 键仍可作回退）。多台客户端在线时，操作命令必须显式写 `--client`。
-5. 图形界面：Client token 填客户端 token，Operator token 填操作端 token，并按需勾选 shell / files / desktop 三个开关。
+5. 图形界面：Client token 填客户端 token，Operator token 填操作端 token，并按需勾选 shell / files / desktop 三个开关；首次连接时在弹窗里核对服务端 TLS 指纹。
 6. 转发用了小于 1024 的远程端口的，要么换到 1024 以上，要么给服务端加 `--allow-privileged-ports`。
-7. 安卓应用分别填客户端令牌和操作端令牌；只加入隧道时操作端令牌可留空。远程终端/文件开关默认关闭，按需开启。
+7. 安卓应用分别填客户端令牌和操作端令牌；只加入隧道时操作端令牌可留空。远程终端/文件开关默认关闭，按需开启；首次连接时在弹窗里核对服务端 TLS 指纹。
+8. **TLS 是破坏性变更，必须所有端一起升级**：新版控制连接一律 TLS、没有明文回退，旧版明文客户端/操作端连不上新版服务端，新版端也连不上旧版明文服务端。升级顺序建议：先升服务端（首次启动生成自签名身份，记下启动日志里的指纹；或配好 CA 证书），再逐台升客户端和操作端（图形界面、安卓在内），每台首次连接核对指纹确认，或预先配 `--tls-fingerprint` / CA。非交互的客户端（systemd、脚本）务必预先配好 `--tls-fingerprint`，否则首次连接会直接失败。
 
 1. Generate two different random tokens of at least 32 characters (run `openssl rand -hex 24` twice). If the old token is shorter than 32 characters it must be replaced; even if it is long enough, rotating both is recommended, because the old token once carried both roles' privileges.
 2. Server: put the client token in `--token` and add `--operator-token` with the operator token (or `token` / `operator_token` in the config). The server refuses to start if the two are equal; with no operator token configured, operators cannot connect.
 3. Each client: `--token` takes the client token (with per-client tokens, its own one, and `--name` matching the config). Clients that should offer remote shell / files need `--enable-shell` / `--enable-files` at startup; desktop is still `--desktop`. A feature without its switch is refused explicitly, never left hanging.
 4. Operators: switch to `--operator-token YOUR-OPERATOR-TOKEN`. The old `--token` spelling still works as a deprecated alias on operator commands, but the value must now be the operator token; in the config file, write `operator_token` in `[operator]` (the old `token` key remains as a fallback). With several clients connected, operator commands must name `--client` explicitly.
-5. GUI: fill Client token with the client token and Operator token with the operator token, and tick the shell / files / desktop checkboxes as needed.
+5. GUI: fill Client token with the client token and Operator token with the operator token, tick the shell / files / desktop checkboxes as needed, and verify the server TLS fingerprint in the first-connect dialog.
 6. If a forward uses a remote port below 1024, either move it to 1024 or above, or start the server with `--allow-privileged-ports`.
-7. The Android app takes separate client and operator tokens; leave the operator token empty if the phone only joins the tunnel. Remote terminal/files switches are off by default and should be enabled only when needed.
+7. The Android app takes separate client and operator tokens; leave the operator token empty if the phone only joins the tunnel. Remote terminal/files switches are off by default and should be enabled only when needed; verify the server TLS fingerprint in the first-connect dialog.
+8. **TLS is a breaking change; upgrade every end together**: control connections are always TLS now, with no plaintext fallback — old plaintext clients/operators cannot connect to a new server, and new peers cannot connect to an old plaintext server. Suggested order: upgrade the server first (first start generates the self-signed identity; note the fingerprint in the startup log, or configure a CA certificate), then upgrade each client and operator (GUI and Android included), verifying the fingerprint on each first connection or pre-configuring `--tls-fingerprint` / a CA. Noninteractive clients (systemd, scripts) must have `--tls-fingerprint` pre-configured or their first connection fails outright.
 
 ## 安全说明 · Security Notes
 
 - **操作端 token 权限很大：拿到它的人可以在每一台已连接且开启了对应功能的客户端上执行命令、移动文件、看屏幕。**把两个 token 都当 root 密码对待：至少 32 字符、随机生成、互不相同、不分享、不提交到仓库、泄露就立刻轮换。客户端 token 只够让一台机器作为隧道客户端连上来，不能拿来当操作端用；没开 `--enable-shell` / `--enable-files` / `--desktop` 的客户端，操作端对它什么远程功能都用不了。
 - 服务端没配置操作端 token 时操作端连不上；不需要远程控制就别配。需要更细的隔离时，用 `[server.client_tokens]` 给每台客户端独立 token（共享客户端 token 随之失效，名字与凭证绑定），用 `[server.client_ports]` 限定每台客户端能注册的远程端口；特权远程端口（小于 1024）默认拒绝，远程端口 0 永远拒绝。
 - 鉴权失败按 IP 限速并临时封禁，连接数有上限，空闲连接会超时断开——这些是减速带，不是替代强 token 的理由。
-- 控制通道是明文 TCP，还没有 TLS。不要在没有防火墙和访问控制的情况下把控制端口暴露到公网；把服务端放在你自己的访问控制之后。token 只是鉴权凭证，不是加密——能截获流量的人能看到内容。
+- 控制连接走 TLS 1.2/1.3 加密，服务端身份由指纹 pin 或 CA 校验确认，token 仍然必填——TLS 加密并确认服务端，不替代 token，也不替代防火墙和访问控制，控制端口仍建议只对需要连接的来源开放。首次连接确认指纹时务必与服务端启动日志逐字核对，随手确认等于把信任交给中间人；指纹不一致没有「仍然连接」，先带外核实是不是正常轮换，再手动删旧 pin。服务端私钥（`yuanqi-server-key.pem`，0600）绝不分享、不进日志、不提交仓库；证书和私钥一起安全备份，身份丢失重生成会让所有 pin 失效。证书过期一律拒绝，哪怕 pin 对得上。
+- 转发出来的公网端口暴露的是本地服务本身：公网访问者到服务端这一段、客户端到本地服务这一段（本地 TCP）走的是服务自己的协议，明文 HTTP 就是明文，隧道只加密客户端↔服务端这一段。本地服务该上 HTTPS、该设密码、该限来源的，照样做，别指望隧道替它兜底。
 - 文件访问限定在客户端的文件根目录内，但 shell 以客户端自身的权限运行，工作目录就是文件根目录，标准输入关闭。只把客户端连接到你信任的服务端，只把操作端 token 交给信任这些机器的人。文件根目录也别指到整个磁盘，够用就行。
 - 远程 shell、文件、桌面都必须由客户端显式开启（`--enable-shell` / `--enable-files` / `--desktop`，或桌面 GUI / 安卓应用里的开关）。没开的客户端会拒绝请求并说明原因；安卓桌面共享始终关闭。
 - token 优先用环境变量（`YUANQI_TOKEN` / `YUANQI_OPERATOR_TOKEN`）或配置文件传，少写在命令行里。配置文件里有 token，不要提交、不要发给别人；Unix 上请设为仅本人可读（`chmod 600`），组/其他用户可读时程序会警告；图形界面的设置文件已设为仅本人可读。
@@ -625,7 +752,8 @@ Older versions used one token for both clients and operators, with shell and fil
 - **The operator token is powerful: anyone holding it can run commands, move files, and watch the screen on every connected client that has the matching feature enabled.** Treat both tokens like root passwords: at least 32 characters, randomly generated, different from each other, never shared, never committed, and rotated immediately if they leak. The client token only lets a machine connect as a tunnel client; it cannot be used as an operator credential. A client that never enabled `--enable-shell` / `--enable-files` / `--desktop` exposes no remote-control surface to operators at all.
 - With no operator token configured on the server, operators cannot connect; do not configure one if you do not need remote control. For finer isolation, give each client its own token via `[server.client_tokens]` (the shared client token then stops working, and names are bound to credentials) and restrict registerable remote ports via `[server.client_ports]`; privileged remote ports (below 1024) are refused by default, and remote port 0 is always refused.
 - Auth failures are rate-limited per IP with temporary bans, connection counts are capped, and idle connections time out — speed bumps, not a substitute for strong tokens.
-- The control channel is plain TCP; there is no TLS yet. Do not expose the control port to the open internet without a firewall and access controls; put the server behind your own access controls. A token is an auth credential, not encryption — anyone who can capture the traffic can read it.
+- Control connections are encrypted with TLS 1.2/1.3, the server identity is confirmed by fingerprint pin or CA verification, and the token is still required — TLS encrypts and authenticates the server; it replaces neither the token nor a firewall and access controls, so still expose the control port only to sources that need it. On first connection, compare the fingerprint character by character with the server's startup log; confirming blindly hands your trust to a man in the middle. A mismatch has no "connect anyway": verify out of band that it is a legitimate rotation, then delete the old pin deliberately. Never share, log, or commit the server private key (`yuanqi-server-key.pem`, 0600); back up certificate and key together securely — losing the identity and regenerating invalidates every pin. An expired certificate is always refused, even when the pin matches.
+- A forwarded public port exposes the local service itself: the public-visitor-to-server leg and the client-to-local-service leg (plain local TCP) carry the service's own protocol — plain HTTP stays plain HTTP. The tunnel encrypts only the client↔server leg. If the local service needs HTTPS, a password, or source restrictions, it still does; do not expect the tunnel to cover for it.
 - File access is confined to the client's file root, but the shell runs with the client's own privileges, with the file root as its working directory and stdin closed. Only connect a client to a server you trust, and only hand the operator token to people you trust with those machines. Do not point the file root at a whole disk; keep it as small as the job allows.
 - Remote shell, files, and desktop must each be explicitly enabled on the client (`--enable-shell` / `--enable-files` / `--desktop`, or the desktop GUI / Android switches). A client without the switch refuses the request with a reason; Android desktop sharing is always off.
 - Prefer passing tokens via the environment (`YUANQI_TOKEN` / `YUANQI_OPERATOR_TOKEN`) or a config file rather than the command line. Config files hold tokens: never commit them, never send them to anyone; on Unix keep them owner-only (`chmod 600`) — the program warns if they are group- or world-readable — and the GUI settings file is already written owner-only.
@@ -669,13 +797,39 @@ Older versions used one token for both clients and operators, with shell and fil
 
 **The connection keeps dropping.** Work out whether it is the network or a process: the client log records every drop and reconnect. The server drops a connection after 60 seconds without a frame, and the client reconnects after 45 seconds without one (Pong included) — a healthy connection pings every 20 seconds and should never trip either; tripping them often means the link is lossy or being cut by a middlebox. After a server restart the client reconnects on its own; if it never gets back, check that the server is still up, the control port is reachable, and the token has not been changed (and whether an auth ban is in effect).
 
+**指纹不一致 / fingerprint mismatch，连不上。**服务端证书指纹和本机保存的 pin（或你配的 `--tls-fingerprint`）对不上，连接在鉴权前就被拒绝，没有「仍然继续」。常见正常原因：服务端重装、身份文件丢失后重新生成、换了 CA 证书、换了机器、连错了地址/端口。先通过带外渠道（看服务端启动日志、问管理员）确认新指纹确实是服务端的；确认后删旧 pin 再重连确认（图形界面/安卓点忘记已保存指纹；命令行删 known-hosts 里对应 `host:port` 条目），或把 `--tls-fingerprint` 更新成新值。确认不了就不要删 pin 硬连——指纹莫名其妙变了正是中间人攻击的样子。
+
+**Fingerprint mismatch; cannot connect.** The server certificate fingerprint does not match the pin stored on this machine (or your configured `--tls-fingerprint`), so the connection is refused before authentication, with no "connect anyway". Common legitimate causes: server reinstall, identity regenerated after file loss, CA-certificate swap, machine move, or the wrong address/port. First confirm out of band (server startup log, ask the admin) that the new fingerprint really is the server's. Then delete the old pin and reconnect to re-confirm (forget-saved-fingerprint in the GUI/Android; remove the `host:port` entry from known-hosts on the CLI), or update `--tls-fingerprint`. If you cannot confirm it, do not delete the pin and force your way in — an unexplained fingerprint change is exactly what a man-in-the-middle attack looks like.
+
+**脚本/systemd 里首次连接直接失败，报指纹。**非交互环境没有终端可供确认，程序不会替你点头，所以带着服务端指纹和要加的参数直接退出。先通过可信渠道核对错误信息里的指纹与服务端启动日志一致，再把 `--tls-fingerprint SHA256:...` 加进命令（或配置里写 `tls_fingerprint`）重跑。不要把「先在终端手动连一次确认」当长期方案——换机器、清配置后还会再卡，预先配指纹才是正解。
+
+**First connection from a script/systemd fails immediately, showing a fingerprint.** A noninteractive context has no terminal to confirm on, and the program never nods on your behalf, so it exits with the server fingerprint and the flag to add. Verify that fingerprint against the server startup log through a trusted channel, then add `--tls-fingerprint SHA256:...` to the command (or `tls_fingerprint` in the config) and re-run. Do not rely on "connect once manually in a terminal first" as the long-term fix — it breaks again on a new machine or cleared config; pre-configuring the fingerprint is the answer.
+
+**证书过期被拒。**证书过期一律拒绝，哪怕指纹和 pin 完全一致。先查服务端和本机系统时钟：时钟漂移、时区设错、虚拟机挂起后时间没同步，都会造成假过期。时钟没问题就是证书真过期了：CA 证书去续期换新；自动生成的自签名身份过期则删掉证书+私钥两个文件让服务端重新生成（指纹会变，所有端删旧 pin 重新确认），或换成 CA 证书。
+
+**Refused for an expired certificate.** An expired certificate is always refused, even if its fingerprint matches the pin exactly. Check the server's and this machine's clocks first: drift, a wrong timezone, or a VM resumed without time sync all cause fake expiries. If the clocks are right, the certificate really expired: renew a CA certificate, or for a generated self-signed identity delete both certificate and key files so the server regenerates (the fingerprint changes; every end forgets the old pin and re-confirms), or switch to a CA certificate.
+
+**CA 校验失败 / 主机名对不上。**配了 `--tls-ca-cert`（或服务端用公开 CA 证书）时，证书链和主机名严格校验、不过就失败、不退回首次确认。逐项查：CA 证书文件是不是签发这张服务端证书的那个 CA（中间证书链在服务端 `--tls-cert` 里要带全，叶子在最前）；连接用的主机名是不是证书 SAN 覆盖的名字——用 IP 连域名证书就加 `--tls-server-name YOUR-DOMAIN`，或改用域名连接；服务端自动生成的自签名证书 SAN 只有 `localhost`、`127.0.0.1`、`::1`、监听 IP 和 `--tls-name` 加的名字，用别的名字走 CA 校验必然对不上（自签名默认走 pinning，不需要 CA 校验）。
+
+**CA verification fails / hostname mismatch.** With `--tls-ca-cert` configured (or a public-CA server certificate), chain and hostname are verified strictly; failure is final with no first-use-confirmation fallback. Check each piece: is the CA file really the CA that issued this server certificate (the server's `--tls-cert` must carry the full chain, leaf first)? Is the hostname you connect by covered by the certificate SANs — connecting by IP to a domain certificate needs `--tls-server-name YOUR-DOMAIN`, or connect by the domain instead. A generated self-signed certificate's SANs are only `localhost`, `127.0.0.1`, `::1`, the listen IP, and any `--tls-name` values, so CA-verifying it under another name cannot match (self-signed uses pinning by default and needs no CA verification).
+
+**服务端启动报身份文件缺一个。**`yuanqi-server-cert.pem` 和 `yuanqi-server-key.pem` 只剩一个时服务端拒绝启动。把缺的从备份恢复（证书私钥必须是一对，拿别台机器的凑数指纹会对不上）；没有备份就把剩下的也删掉重启，服务端重新生成一对，然后所有客户端/操作端删旧 pin、按新指纹重新确认。想避免再发生：把两个文件一起安全备份，或用 `--tls-cert-dir` 放到会被备份的目录。
+
+**Server refuses to start: one identity file missing.** With only one of `yuanqi-server-cert.pem` / `yuanqi-server-key.pem` present, the server will not start. Restore the missing one from backup (certificate and key must be a pair; borrowing another machine's will not match the pins). With no backup, delete the remaining file too and restart so the server generates a fresh pair, then have every client/operator forget the old pin and re-confirm against the new fingerprint. To avoid a repeat: back up both files together securely, or point `--tls-cert-dir` at a directory that gets backed up.
+
+**升级后旧版连不上 / 新版连不上旧服务端。**这是 TLS 破坏性变更的预期行为：新版控制连接一律 TLS、没有明文回退，旧版明文端和新版端互不兼容。把服务端、每台客户端、每个操作端（含图形界面、安卓）全部升到新版；只升一半必然连不上。升级后首次连接按指纹确认流程走（或预先配 `--tls-fingerprint` / CA）。
+
+**After upgrading, old peers cannot connect / new peers cannot reach the old server.** This is the expected TLS breaking change: new control connections are always TLS with no plaintext fallback, so old plaintext peers and new peers are mutually incompatible. Upgrade the server, every client, and every operator (GUI and Android included) — upgrading only half guarantees failure. After upgrading, first connections go through fingerprint confirmation (or pre-configure `--tls-fingerprint` / a CA).
+
+
 ## 已知限制 · Known Limitations
 
 以下限制如实说明，不掩盖：
 
 The limitations below are stated plainly:
 
-- **控制通道没有 TLS。**明文 TCP，token 只是鉴权凭证而非加密。TLS 在计划中，尚未实现。
+- **没有双向 TLS（mTLS）。**TLS 只加密流量并确认服务端身份（指纹 pin 或 CA 校验）；客户端/操作端没有客户端证书，身份仍由 token 决定，token 泄露的后果不变，照样按 root 密码保管。
+- **转发端口不替本地服务加密。**公网访问者到服务端、客户端到本地服务这两段走服务自己的协议；本地服务是明文 HTTP，暴露出去就是明文 HTTP。
 - **Windows 二进制只交叉编译、未实机运行。**CLI 和 GUI 都已编出（PE32+），但没有在真实 Windows 上跑过；Windows 远程桌面路径（GDI 抓屏、SendInput 注入）只编译未执行。
 - **macOS 未构建。**交叉编译需要 macOS SDK / osxcross，尚未做。
 - **安卓 APK 未发布、未真机验证。**应用源代码在 `android/` 里，界面与协议实现齐全，但还没有打包成 APK，也没有在真机或模拟器上运行过；安卓核心与 Rust 服务端的联调曾出现连接超时，原因未定位。
@@ -686,7 +840,8 @@ The limitations below are stated plainly:
 - **文件权限不随传输保留。**上传/下载落盘的文件用默认权限，执行位等不保留；需要时在目标机器上自己 `chmod`。
 - **安卓端不能分享本机屏幕。**它可以作为隧道客户端、受限终端/文件目标和操作端查看电脑桌面，但不能把手机屏幕共享给别人，也不能接受远程触控。
 
-- **No TLS on the control channel.** Plain TCP; the token is a shared secret, not encryption. TLS is planned, not implemented.
+- **No mutual TLS (mTLS).** TLS encrypts the traffic and authenticates the server (fingerprint pin or CA verification); clients/operators have no client certificates and are still identified by token, so a leaked token hurts exactly as before — guard it like a root password.
+- **Forwarded ports do not encrypt the local service for you.** The public-visitor-to-server and client-to-local-service legs carry the service's own protocol; a plain-HTTP local service exposed through a forward is plain HTTP.
 - **Windows binaries are cross-compiled only, never run on real Windows.** Both CLI and GUI are built (PE32+), but neither has run on a real Windows machine; the Windows desktop path (GDI capture, SendInput injection) is compiled but never executed.
 - **macOS is not built.** Cross-building needs a macOS SDK / osxcross; not done yet.
 - **No Android APK published, no on-device verification.** The app source is in `android/` with UI and protocol implemented, but it has not been packaged into an APK nor run on a real device or emulator; an earlier Kotlin-to-Rust-server interop test hit a connection timeout whose cause was not located.

@@ -13,6 +13,11 @@
 //! credential. When no operator token is configured, operator
 //! connections are rejected.
 //!
+//! Every control connection is TLS (see [`crate::tls`]): the server
+//! identity is loaded or generated before listening, plaintext peers
+//! fail the handshake and count toward the auth-failure limiter, and
+//! no auth frame is read until TLS is established.
+//!
 //! Backpressure: every peer connection is written by one writer task
 //! fed through a bounded [`FrameSink`]. Relay paths never block a
 //! dispatch loop: they `try_send_data` and close the stream/transfer
@@ -20,10 +25,9 @@
 //! queues with dedicated writer tasks.
 
 use crate::config::{sanitize_for_log, validate_token, Forward};
-use crate::protocol::{
-    read_frame_counted, read_frame_limited_counted, ClientInfo, Frame, DATA_CHUNK_SIZE,
-};
-use crate::sink::{spawn_writer_with_stats, FrameSink, SinkError};
+use crate::protocol::{read_frame, read_frame_limited, ClientInfo, Frame, DATA_CHUNK_SIZE};
+use crate::sink::{spawn_writer, FrameSink, SinkError};
+use crate::tls::{accept_tls, load_server_identity, ServerReadHalf, ServerTlsOptions};
 use crate::stats::{format_bytes, TrafficCounters};
 use anyhow::Result;
 use sha2::{Digest, Sha256};
@@ -35,6 +39,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::tcp::OwnedReadHalf;
 use tokio::net::{TcpListener, TcpStream};
+use tokio_rustls::TlsAcceptor;
 use tokio::sync::{mpsc, Mutex, Notify};
 use tokio::task::{AbortHandle, JoinSet};
 use tokio::time::timeout;
@@ -85,6 +90,9 @@ pub struct ServerOptions {
     pub client_tokens: HashMap<String, String>,
     /// Per-client remote-port allowlist, name -> ports.
     pub client_ports: HashMap<String, Vec<u16>>,
+    /// TLS identity: supplied cert/key, or generated self-signed
+    /// identity in a cert directory. There is no plaintext mode.
+    pub tls: ServerTlsOptions,
 }
 
 impl std::fmt::Debug for ServerOptions {
@@ -97,6 +105,7 @@ impl std::fmt::Debug for ServerOptions {
             .field("allow_privileged_ports", &self.allow_privileged_ports)
             .field("client_tokens", &format_args!("<{} entries>", self.client_tokens.len()))
             .field("client_ports", &self.client_ports)
+            .field("tls", &self.tls)
             .finish()
     }
 }
@@ -111,6 +120,7 @@ impl Default for ServerOptions {
             allow_privileged_ports: false,
             client_tokens: HashMap::new(),
             client_ports: HashMap::new(),
+            tls: ServerTlsOptions::default(),
         }
     }
 }
@@ -844,11 +854,31 @@ struct ServerState {
     /// Process-wide traffic total; each connection counts into a
     /// child of this (see `handle_connection`).
     traffic_total: Arc<TrafficCounters>,
+    /// TLS acceptor for control connections.
+    tls_acceptor: TlsAcceptor,
 }
 
 /// Run the server until the process is stopped.
 pub async fn run_server(opts: ServerOptions) -> Result<()> {
     let credentials = Credentials::build(&opts)?;
+    // Identity before listening: a bad cert/key or a half-present
+    // generated pair fails startup, never a half-open server.
+    let identity = load_server_identity(&opts.tls, opts.listen)?;
+    tracing::info!(
+        "TLS server identity {}: fingerprint {} (cert {}, key {})",
+        if identity.generated {
+            "generated"
+        } else {
+            "loaded"
+        },
+        identity.fingerprint,
+        identity.cert_path.display(),
+        identity.key_path.display()
+    );
+    tracing::info!(
+        "clients verify this fingerprint on first use, or pin it with --tls-fingerprint {}",
+        identity.fingerprint
+    );
     let listener = TcpListener::bind(opts.listen).await?;
     let state = Arc::new(ServerState {
         credentials,
@@ -859,8 +889,9 @@ pub async fn run_server(opts: ServerOptions) -> Result<()> {
         conn_limiter: Arc::new(ConnLimiter::default()),
         hub: Arc::new(Hub::new()),
         traffic_total: TrafficCounters::new(),
+        tls_acceptor: identity.acceptor,
     });
-    tracing::info!("server listening for clients on {}", opts.listen);
+    tracing::info!("server listening for TLS clients on {}", opts.listen);
     tracing::info!("forwarded ports will bind on {}", opts.bind_host);
     if state.credentials.has_operator() {
         tracing::info!("operator connections enabled (operator token configured)");
@@ -933,27 +964,50 @@ async fn handle_connection(stream: TcpStream, peer: SocketAddr, state: Arc<Serve
         tracing::warn!("connection from {} refused: temporarily banned", peer);
         return;
     }
-    let (mut reader, writer) = stream.into_split();
     // Per-connection traffic counters feeding the server total;
-    // logged when the connection ends.
+    // counting is at the socket, below TLS, so handshake bytes are
+    // included. Logged when the connection ends.
     let stats = TrafficCounters::child_of(state.traffic_total.clone());
-    let (sink, mut writer_task) = spawn_writer_with_stats(writer, Some(stats.clone()));
+    // TLS first: a plaintext or otherwise failing handshake never
+    // reaches auth, and counts toward the auth-failure limiter so
+    // handshake flooding trips the same ban as token guessing. The
+    // connection cap guard was already acquired before this point.
+    let tls_stream = match accept_tls(
+        &state.tls_acceptor,
+        stream,
+        peer,
+        Some(stats.clone()),
+    )
+    .await
+    {
+        Ok(stream) => stream,
+        Err(e) => {
+            state.auth_limiter.record_failure(peer.ip());
+            tracing::info!("peer {} TLS handshake rejected: {}", peer, e);
+            return;
+        }
+    };
+    tracing::debug!(
+        "peer {} TLS established (ALPN {:?})",
+        peer,
+        tls_stream
+            .get_ref()
+            .1
+            .alpn_protocol()
+            .map(|p| String::from_utf8_lossy(p).into_owned())
+    );
+    let (mut reader, writer) = tokio::io::split(tls_stream);
+    let (sink, mut writer_task) = spawn_writer(writer);
 
     // First frame must be an AuthRequest, within 10 seconds, small.
     let given = match timeout(
         Duration::from_secs(10),
-        read_frame_limited_counted(&mut reader, PRE_AUTH_MAX_FRAME),
+        read_frame_limited(&mut reader, PRE_AUTH_MAX_FRAME),
     )
     .await
     {
-        Ok(Ok(Some((Frame::AuthRequest { token }, bytes)))) => {
-            stats.add_down(bytes as u64);
-            Some(token)
-        }
-        Ok(Ok(Some((_frame, bytes)))) => {
-            stats.add_down(bytes as u64);
-            None
-        }
+        Ok(Ok(Some(Frame::AuthRequest { token }))) => Some(token),
+        Ok(Ok(Some(_frame))) => None,
         Ok(Ok(None)) => {
             finish_writer(&sink, &mut writer_task).await;
             return;
@@ -1007,14 +1061,11 @@ async fn handle_connection(stream: TcpStream, peer: SocketAddr, state: Arc<Serve
     // The hello must match the credential's role.
     let hello = match timeout(
         Duration::from_secs(10),
-        read_frame_limited_counted(&mut reader, PRE_AUTH_MAX_FRAME),
+        read_frame_limited(&mut reader, PRE_AUTH_MAX_FRAME),
     )
     .await
     {
-        Ok(Ok(Some((f, bytes)))) => {
-            stats.add_down(bytes as u64);
-            f
-        }
+        Ok(Ok(Some(f))) => f,
         _ => {
             tracing::info!("peer {} sent no hello frame; closing", peer);
             finish_writer(&sink, &mut writer_task).await;
@@ -1053,7 +1104,6 @@ async fn handle_connection(stream: TcpStream, peer: SocketAddr, state: Arc<Serve
                 state.clone(),
                 operator_id,
                 peer,
-                stats.clone(),
             )
             .await;
             ping_task.abort();
@@ -1092,7 +1142,7 @@ fn spawn_ping(sink: FrameSink) -> tokio::task::JoinHandle<()> {
 }
 
 async fn run_client_session(
-    mut reader: OwnedReadHalf,
+    mut reader: ServerReadHalf,
     sink: FrameSink,
     mut writer_task: tokio::task::JoinHandle<()>,
     peer: SocketAddr,
@@ -1120,7 +1170,7 @@ async fn run_client_session(
         old.shutdown().await;
     }
     let ping_task = spawn_ping(sink.clone());
-    run_tunnel_loop(&mut reader, session.clone(), state.clone(), stats.clone()).await;
+    run_tunnel_loop(&mut reader, session.clone(), state.clone()).await;
     ping_task.abort();
     state.hub.unregister(id).await;
     session.shutdown().await;
@@ -1331,10 +1381,9 @@ async fn close_stream(session: &Arc<Session>, stream_id: u32, notify_client: boo
 /// Serve one tunnel client: forwards, streams, and relaying
 /// operator-request responses back to their operator.
 async fn run_tunnel_loop(
-    reader: &mut OwnedReadHalf,
+    reader: &mut ServerReadHalf,
     session: Arc<Session>,
     state: Arc<ServerState>,
-    stats: Arc<TrafficCounters>,
 ) {
     let peer = session.peer;
     loop {
@@ -1347,11 +1396,8 @@ async fn run_tunnel_loop(
         let frame = tokio::select! {
             biased;
             _ = &mut shutdown => break,
-            r = timeout(IDLE_TIMEOUT, read_frame_counted(reader)) => match r {
-                Ok(Ok(Some((f, bytes)))) => {
-                    stats.add_down(bytes as u64);
-                    f
-                }
+            r = timeout(IDLE_TIMEOUT, read_frame(reader)) => match r {
+                Ok(Ok(Some(f))) => f,
                 Ok(Ok(None)) => {
                     tracing::info!("client {} closed control connection", peer);
                     break;
@@ -1953,21 +1999,17 @@ async fn touch_pending(session: &Arc<Session>, kind: PendingKind, wire_id: u32) 
 
 /// Serve one operator connection.
 async fn run_operator_loop(
-    reader: &mut OwnedReadHalf,
+    reader: &mut ServerReadHalf,
     tx: FrameSink,
     state: Arc<ServerState>,
     operator_id: u32,
     peer: SocketAddr,
-    stats: Arc<TrafficCounters>,
 ) {
     let hub = state.hub.clone();
     let op_state = Arc::new(OperatorState::default());
     loop {
-        let frame = match timeout(IDLE_TIMEOUT, read_frame_counted(reader)).await {
-            Ok(Ok(Some((f, bytes)))) => {
-                stats.add_down(bytes as u64);
-                f
-            }
+        let frame = match timeout(IDLE_TIMEOUT, read_frame(reader)).await {
+            Ok(Ok(Some(f))) => f,
             Ok(Ok(None)) => break,
             Ok(Err(e)) => {
                 tracing::info!("operator {} read error: {}", peer, e);
@@ -2362,6 +2404,13 @@ mod tests {
     const OPERATOR_TOKEN: &str = "operator-token-for-tests-0123456789abc";
 
     fn test_options(listen: SocketAddr) -> ServerOptions {
+        // Unique cert dir per call: the generated identity must
+        // never land in the repo working tree.
+        let cert_dir = std::env::temp_dir().join(format!(
+            "yuanqi-server-test-{}-{}",
+            std::process::id(),
+            crate::client::random_suffix()
+        ));
         ServerOptions {
             listen,
             client_token: Some(CLIENT_TOKEN.to_string()),
@@ -2370,6 +2419,10 @@ mod tests {
             allow_privileged_ports: false,
             client_tokens: HashMap::new(),
             client_ports: HashMap::new(),
+            tls: ServerTlsOptions {
+                cert_dir: Some(cert_dir),
+                ..Default::default()
+            },
         }
     }
 
@@ -2432,9 +2485,30 @@ mod tests {
         addr: SocketAddr,
         token: &str,
         hello: Frame,
-    ) -> (tokio::net::tcp::OwnedReadHalf, tokio::net::tcp::OwnedWriteHalf, bool) {
-        let stream = TcpStream::connect(addr).await.unwrap();
-        let (mut r, mut w) = stream.into_split();
+    ) -> (
+        crate::tls::ClientReadHalf,
+        crate::tls::ClientWriteHalf,
+        bool,
+    ) {
+        // Confirmed-first-use with an approving prompt and a
+        // throwaway known-hosts file, like a first CLI connect.
+        let known_hosts = std::env::temp_dir().join(format!(
+            "yuanqi-server-test-kh-{}-{}.toml",
+            std::process::id(),
+            crate::client::random_suffix()
+        ));
+        let options = crate::tls::ClientTlsOptions {
+            known_hosts: Some(known_hosts),
+            prompt: Some(crate::tls::trust_prompt(|_req| async {
+                crate::tls::TrustDecision::Trust
+            })),
+            ..Default::default()
+        };
+        let (stream, _peer, _info) =
+            crate::tls::connect_tls(&addr.to_string(), &options, None)
+                .await
+                .unwrap();
+        let (mut r, mut w) = tokio::io::split(stream);
         write_frame(&mut w, &Frame::AuthRequest { token: token.to_string() })
             .await
             .unwrap();
@@ -2499,6 +2573,43 @@ mod tests {
                 other => panic!("expected ForwardAck, got {:?}", other),
             }
         }
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn plaintext_handshake_failures_count_toward_ban() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let probe = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = probe.local_addr().unwrap();
+        drop(probe);
+        let server = tokio::spawn(run_server(test_options(addr)));
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        // Ten plaintext attempts: each is rejected at the TLS
+        // handshake and recorded as an auth failure.
+        for _ in 0..AUTH_BAN_THRESHOLD {
+            let mut plain = TcpStream::connect(addr).await.unwrap();
+            plain.write_all(b"\x00\x00\x00\x05\x01junk").await.unwrap();
+            let mut buf = [0u8; 64];
+            let _ = timeout(Duration::from_secs(5), plain.read(&mut buf)).await;
+            drop(plain);
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        // Now even a well-formed TLS client from this IP is refused
+        // (banned), before any auth exchange.
+        let known_hosts = std::env::temp_dir().join(format!(
+            "yuanqi-server-test-kh-{}-{}.toml",
+            std::process::id(),
+            crate::client::random_suffix()
+        ));
+        let options = crate::tls::ClientTlsOptions {
+            known_hosts: Some(known_hosts),
+            prompt: Some(crate::tls::trust_prompt(|_req| async {
+                crate::tls::TrustDecision::Trust
+            })),
+            ..Default::default()
+        };
+        let result = crate::tls::connect_tls(&addr.to_string(), &options, None).await;
+        assert!(result.is_err(), "banned IP must be refused");
         server.abort();
     }
 }

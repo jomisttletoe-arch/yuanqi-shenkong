@@ -79,6 +79,84 @@ cross-compiled and has not been run-tested on real Windows.
      apply to the next desktop session. The remote client must have
      screen sharing enabled (the GUI checkbox or `--desktop`).
 
+## TLS 加密与服务器身份 / TLS
+
+所有连接（操作端和本机客户端）都走 TLS 加密，服务端身份用证书指纹
+核对。**破坏性变更**：旧版明文服务端连不上，必须升级服务端；没有
+明文回退。
+
+All connections (operator and this-machine client) are
+TLS-encrypted, and the server identity is checked by certificate
+fingerprint. **Breaking change**: old plaintext servers cannot
+connect — upgrade the server; there is no plaintext fallback.
+
+- **首次连接**：如果服务器指纹还没有保存过、且自动验证（公共根证书
+  或你填的 CA 证书）没有通过，会弹窗显示服务器出示的指纹
+  （`SHA256:AA:BB:…`，可选中复制）。到服务器上核对服务端启动时打印
+  的指纹，逐字一致才点 **信任并保存 Trust & save**；不一致或不认识
+  这台服务器就点 **取消 Cancel**。确认之前不会发送 token。弹窗约
+  180 秒无人处理会自动取消（等于点取消）。操作端和本机客户端同时
+  连同一台服务器时只弹一次窗，一次确认两边都生效。
+  **First connection**: if the server fingerprint is not saved
+  yet and automatic verification (public roots, or your CA
+  certificate) did not settle it, a dialog shows the fingerprint
+  the server presented (`SHA256:AA:BB:...`, selectable). Compare
+  it character for character with the fingerprint the server
+  prints at startup; only then click **信任并保存 Trust & save**.
+  If it differs, or you do not recognize the server, click
+  **取消 Cancel**. No token is sent before you decide. An
+  unanswered dialog cancels itself after about 180 seconds.
+  Connecting as operator and client to the same server at once
+  asks once; one decision covers both.
+- **已连接状态**：顶栏会出现 `TLS 已加密 SHA256:…` 状态牌；左侧连接
+  卡片的 TLS 区显示协议版本、密码套件、信任方式（已保存指纹核对 /
+  首次确认并保存 / CA 验证）和完整指纹（可选中复制）。
+  **Connected state**: a `TLS 已加密 SHA256:...` pill appears in
+  the top bar, and the TLS section of the connection card shows
+  the protocol version, cipher suite, trust method (pinned /
+  confirmed first use / CA verified) and the full selectable
+  fingerprint.
+- **TLS 设置**（左侧连接卡片，下次连接/启动时生效，全部可选）：
+  - 期望指纹 Expected fingerprint：填了就只认这个指纹，格式不对会
+    在连接前直接报错；留空走首次连接弹窗确认。
+  - CA 证书文件 CA certificate (PEM)：自建 CA 时填 PEM 文件路径
+    （有浏览按钮），验证严格、失败不回退；留空用公共根证书。
+  - 服务器名 Server name：证书里的名字与服务器地址主机名不同时填；
+    留空用地址里的主机名。
+  - 已保存指纹文件 Known-hosts file：留空用默认位置
+    （OS 配置目录下 `yuanqi-shenkong/known_hosts.toml`），界面上会
+    显示实际使用的路径。
+  **TLS settings** (connection card, apply to the next
+  connect/start, all optional): expected fingerprint (only that
+  fingerprint is accepted; a malformed value is rejected before
+  connecting; empty means first-use confirmation), CA certificate
+  PEM path (strict verification, no fallback; empty means public
+  roots), server name override (empty derives it from the
+  address), and known-hosts file (empty means the default
+  `yuanqi-shenkong/known_hosts.toml` in the OS config directory;
+  the effective path is shown).
+- **已保存指纹与忘记**：连接卡片显示当前服务器已保存的指纹。
+  **忘记已保存指纹 Forget saved fingerprint** 会先弹窗确认——只有
+  确认服务器有意更换了证书/身份（重装、轮换）时才忘记；忘记后下次
+  连接会像首次连接一样重新弹窗核对。
+  **Saved fingerprint & forget**: the card shows the saved pin
+  for the current server. Forgetting asks for confirmation
+  first — only do it after verifying an intentional certificate
+  rotation; the next connection then asks again like a first
+  connection.
+- **指纹不一致**：服务器出示的指纹与已保存/填写的对不上时，连接被
+  直接拒绝、不发送 token、本机客户端也不会自动重连，弹窗会列出两个
+  指纹。没有「仍然连接」按钮。先到服务器核对它打印的指纹；确认是
+  有意轮换后，再忘记旧指纹并重新连接核对新指纹；不是你换的就不要
+  连接，先排查是否有人冒充服务器。
+  **Fingerprint mismatch**: the connection is refused, no token
+  is sent, the client does not auto-reconnect, and a dialog lists
+  both fingerprints. There is no connect-anyway button. Verify
+  the fingerprint on the server first; only after confirming an
+  intentional rotation, forget the old pin and reconnect. If you
+  did not rotate it, do not connect — investigate a possible
+  impostor server.
+
 ## 设置 / Settings
 
 设置存在 OS 配置目录的 `yuanqi-shenkong/gui.toml`：
@@ -114,6 +192,13 @@ preserved across saves instead of being silently dropped.
 values and never commit the real file.
 
 ## 注意 / Notes
+
+- 顶栏 logo 是透明底动图（行星绕轨道，约 2.88 秒一圈），解码失败时
+  自动回退静态 logo；程序/窗口/任务栏图标始终是动图第一帧的静态版。
+  The top-bar logo is a transparent animated GIF (planet in
+  orbit, ~2.88 s per loop) with a static-logo fallback if decoding
+  fails; the program/window/taskbar icon stays the static first frame
+  of the animation.
 
 - 中文字体：程序启动时从系统加载 CJK 字体（Linux 的 Noto Sans CJK、
   Windows 的微软雅黑），找不到时中文显示为空白框，但功能不受影响。

@@ -1,11 +1,18 @@
 // 元启深空 (yuanqi-shenkong) — Android client: tunnel client.
 //
 // Original code written for this project. Mirrors the Rust core's
-// src/client.rs: one persistent control connection to the server,
-// authenticate with the client token, announce a name, register
-// forwards, dial the local service whenever the server opens a stream,
-// answer pings, and reconnect with backoff (1s, doubling, max 30s;
-// 60s after an auth rejection) when the connection drops.
+// src/client.rs: one persistent TLS control connection to the server
+// (see Tls.kt for the trust model; no plaintext fallback, and the
+// client token is only sent after trust is decided), authenticate with
+// the client token, announce a name, register forwards, dial the local
+// service whenever the server opens a stream, answer pings, and
+// reconnect with backoff (1s, doubling, max 30s; 60s after an auth
+// rejection) when the connection drops. TLS trust failures (fingerprint
+// mismatch, rejected first use, expired/invalid certificate) are fatal:
+// the client stops instead of retrying. The local forwarded-service
+// sockets are plain local TCP by design — that leg talks to a LAN
+// service in its own protocol; only the server control connection is
+// TLS.
 //
 // Serving remote-control requests is opt-in and default off, exactly
 // like the Rust client (--enable-shell / --enable-files / --desktop):
@@ -60,8 +67,12 @@ data class ServeOptions(
     val fileRoot: File? = null
 )
 
-/** Coarse connection state for the UI status pill. */
-enum class ConnState { STOPPED, CONNECTING, CONNECTED, RECONNECTING, AUTH_FAILED }
+/**
+ * Coarse connection state for the UI status pill. [TLS_FAILED] is
+ * terminal (stopped, not retrying) until the user fixes the trust
+ * problem and connects again.
+ */
+enum class ConnState { STOPPED, CONNECTING, CONNECTED, RECONNECTING, AUTH_FAILED, TLS_FAILED }
 
 /**
  * The tunnel client: this phone joins the server as a client so the
@@ -78,6 +89,7 @@ class TunnelClient(
     private val clientName: String,
     private val forwards: List<ForwardSpec>,
     private val serve: ServeOptions = ServeOptions(),
+    private val tlsOptions: TlsOptions = TlsOptions(),
     private val listener: Listener
 ) {
     interface Listener {
@@ -87,9 +99,14 @@ class TunnelClient(
         fun onForwardAck(remotePort: Int, ok: Boolean, message: String)
         /** Coarse state changed (for a prominent status indicator). */
         fun onState(next: ConnState) {}
+        /**
+         * Fatal TLS trust failure; the client has stopped and will not
+         * retry. No token was sent on the failed connection.
+         */
+        fun onTlsFailure(error: TlsException) {}
     }
 
-    /** Wire-byte counters for the traffic graph (headers included). */
+    /** Frame-byte counters for the traffic graph (decrypted, headers included). */
     val traffic = TrafficMeter()
 
     private val running = AtomicBoolean(false)
@@ -99,6 +116,11 @@ class TunnelClient(
 
     @Volatile
     var state: ConnState = ConnState.STOPPED
+        private set
+
+    /** TLS facts of the current/last control connection, if any. */
+    @Volatile
+    var tlsInfo: TlsInfo? = null
         private set
 
     /** Open local sockets, by stream id. */
@@ -148,6 +170,7 @@ class TunnelClient(
     private fun runLoop() {
         var delayMs = 1000L
         val maxDelayMs = 30_000L
+        var tlsFailed = false
         while (running.get()) {
             var authRejected = false
             try {
@@ -157,6 +180,16 @@ class TunnelClient(
                     listener.onStatus("control connection closed; reconnecting")
                     setState(ConnState.RECONNECTING)
                 }
+            } catch (e: TlsException) {
+                // Fatal trust failure (fingerprint mismatch, rejected
+                // first use, expired/invalid certificate): stop, do not
+                // retry in a loop, and keep the failure state visible
+                // until the user fixes it and connects again.
+                tlsFailed = true
+                running.set(false)
+                listener.onStatus("TLS trust failure, not retrying: ${e.message}")
+                listener.onTlsFailure(e)
+                setState(ConnState.TLS_FAILED)
             } catch (e: AuthRejected) {
                 authRejected = true
                 if (running.get()) {
@@ -181,18 +214,48 @@ class TunnelClient(
             }
             delayMs = if (authRejected) 1000L else minOf(delayMs * 2, maxDelayMs)
         }
-        setState(ConnState.STOPPED)
-        listener.onStatus("tunnel client stopped")
+        if (!tlsFailed) setState(ConnState.STOPPED)
+        listener.onStatus(
+            if (tlsFailed) "tunnel client stopped (TLS trust failure)"
+            else "tunnel client stopped"
+        )
     }
 
-    /** One control session: connect, auth, register, serve until it breaks. */
+    /**
+     * One control session: TLS connect + trust decision, auth,
+     * register, serve until it breaks. The auth frame (with the token)
+     * is sent only after [TlsConnector] returns, i.e. after trust is
+     * established.
+     */
     @Throws(IOException::class)
     private fun runSession() {
-        val socket = Socket()
-        socket.connect(InetSocketAddress(serverHost, serverPort), 10_000)
+        val connection = TlsConnector.connect(serverHost, serverPort, tlsOptions) { tlsSocket ->
+            // Registered early so stop() can close it mid-handshake.
+            controlSocket = tlsSocket
+        }
+        val socket = connection.socket
         controlSocket = socket
-        val out = traffic.countingOut(socket.getOutputStream())
-        val input = DataInputStream(traffic.countingIn(socket.getInputStream()))
+        tlsInfo = connection.info
+        if (!running.get()) {
+            // Stopped while the handshake / first-use prompt was in
+            // flight: never send the token on a stopped client.
+            closeQuietly(socket)
+            if (controlSocket === socket) controlSocket = null
+            throw IOException("tunnel client stopped while connecting")
+        }
+        // Counting wraps the SSLSocket streams, so the meter counts
+        // decrypted frame bytes (headers included), not TLS ciphertext
+        // or handshake bytes. See TrafficMeter.
+        val out: java.io.OutputStream
+        val input: DataInputStream
+        try {
+            out = traffic.countingOut(socket.getOutputStream())
+            input = DataInputStream(traffic.countingIn(socket.getInputStream()))
+        } catch (e: IOException) {
+            closeQuietly(socket)
+            if (controlSocket === socket) controlSocket = null
+            throw e
+        }
         val writeLock = Any()
         fun send(frame: Frame) {
             synchronized(writeLock) { FrameCodec.writeFrame(out, frame) }
@@ -212,7 +275,11 @@ class TunnelClient(
             // session and triggers reconnect. Ping stays at 20s.
             socket.soTimeout = FRAME_DEADLINE_MS
             setState(ConnState.CONNECTED)
-            listener.onStatus("authenticated with $serverHost:$serverPort")
+            listener.onStatus(
+                "authenticated with ${connection.info.endpoint} over " +
+                    "${connection.info.protocol} (${connection.info.trustMethod}, " +
+                    "${connection.info.shortFingerprint()})"
+            )
 
             // Announce ourselves so an operator can pick this client by name.
             send(Frame.ClientHello(clientName.take(128)))
@@ -350,6 +417,8 @@ class TunnelClient(
             return
         }
         val streamId = frame.streamId
+        // Plain local TCP to the LAN service (its own protocol); only
+        // the server control connection above is TLS.
         val local = Socket()
         try {
             local.connect(InetSocketAddress(fwd.localHost, fwd.localPort), 10_000)
