@@ -1271,3 +1271,33 @@ delivered rate samples intermediate states the slower loop
 skipped — bandwidth rises because more frames actually arrive,
 which is the point. No discarded-delta / keyframe-recovery
 lines in any run; sequence numbers contiguous.
+
+## Light UI theme (desktop GUI + Android)
+
+Verified 2026-12-05. Both UIs moved from the deep-blue/gold/cyan
+theme to a plain light theme in the style of mainstream
+remote-control / utility software: white and light-grey
+surfaces, dark text, one conventional blue for primary
+buttons, small corner radii, hairline borders; gradients and
+glow removed. Layout follows the usual habits: top bar with
+logo + status, list-style configuration profiles (desktop:
+highlighted rows in the left column; Android: single-choice
+list with the active row checked), standard switches and form
+fields, bottom navigation on Android, Shell/Files/Desktop tab
+strip on desktop. The logo is unchanged (static first frame,
+animated loop in-app), and the live traffic graph stays.
+
+- Desktop GUI screenshot-verified on Xvfb (1400x900, real
+  window, tab clicks and left-column scroll driven by XTest):
+  connect/shell, files, desktop, clients/this-machine and the
+  log bar all render light with readable dark text; shots in
+  `shots-ui/light-0*.png` (local only, not committed). Note:
+  this VM needed `libxkbcommon-x11` + `libxcb-xkb` extracted
+  under /tmp for the GUI to start under Xvfb at all.
+- Android: source-level only, no APK built (standing
+  decision). All resource XML well-formed and every
+  `@color/@drawable/@layout` reference resolves (checked by
+  script); profile picker is now a `ListView` wired in
+  `ConnectFragment` (tap row to switch, active row checked).
+  Light status/navigation bars requested in the theme. Not
+  run on a device or emulator.

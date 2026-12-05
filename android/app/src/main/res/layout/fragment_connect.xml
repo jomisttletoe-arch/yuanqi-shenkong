@@ -75,11 +75,16 @@
             android:layout_height="wrap_content"
             android:text="配置档案" />
 
-        <Spinner
-            android:id="@+id/spinner_profile"
+        <!-- List-style profile picker: one row per profile, the
+             active row checked/highlighted, tap to switch. -->
+        <ListView
+            android:id="@+id/list_profile"
             android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:layout_marginTop="6dp" />
+            android:layout_height="144dp"
+            android:layout_marginTop="6dp"
+            android:choiceMode="singleChoice"
+            android:divider="@android:color/transparent"
+            android:dividerHeight="6dp" />
 
         <EditText
             android:id="@+id/edit_profile_name"
@@ -188,7 +193,6 @@
                 android:textIsSelectable="true"
                 android:text="服务器指纹：尚未取得（连接后显示）"
                 android:textColor="@color/ys_cyan"
-                android:textIsSelectable="true"
                 android:textSize="12sp" />
 
             <TextView

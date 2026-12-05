@@ -2,7 +2,7 @@
 //
 // Original code written for this project. A small custom Canvas view:
 // two rate curves over a bounded ~2-minute window (one sample per
-// second), upload in gold, download in cyan — the logo's colours —
+// second), upload in orange, download in blue —
 // each with a translucent fill under the line, faint grid lines, and
 // the current scale labelled by the surrounding card. The view holds
 // no history of its own; the activity feeds it a snapshot of the
@@ -27,7 +27,7 @@ class TrafficGraphView @JvmOverloads constructor(
     private var samples: List<TrafficSample> = emptyList()
 
     private val gridPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.argb(46, 167, 163, 199)
+        color = Color.argb(60, 100, 116, 139)
         strokeWidth = 1f
         style = Paint.Style.STROKE
     }
@@ -46,11 +46,11 @@ class TrafficGraphView @JvmOverloads constructor(
         strokeCap = Paint.Cap.ROUND
     }
     private val upFillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.argb(52, 232, 184, 75)
+        color = Color.argb(40, 217, 119, 6)
         style = Paint.Style.FILL
     }
     private val downFillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.argb(46, 45, 212, 232)
+        color = Color.argb(40, 37, 99, 235)
         style = Paint.Style.FILL
     }
 

@@ -23,7 +23,6 @@ import android.os.Looper
 import android.view.LayoutInflater
 import android.view.View
 import android.view.ViewGroup
-import android.widget.AdapterView
 import android.widget.ArrayAdapter
 import android.widget.EditText
 import android.widget.Toast
@@ -200,25 +199,19 @@ class ConnectFragment : Fragment() {
     private fun refreshProfilePicker() {
         val state = activity().state
         val adapter = ArrayAdapter(
-            requireContext(), R.layout.item_spinner, state.profileNames()
+            requireContext(), R.layout.item_profile, state.profileNames()
         )
-        adapter.setDropDownViewResource(R.layout.item_spinner_dropdown)
-        binding.spinnerProfile.adapter = adapter
-        binding.spinnerProfile.setSelection(state.activeProfileIndex(), false)
+        binding.listProfile.adapter = adapter
+        binding.listProfile.setItemChecked(state.activeProfileIndex(), true)
         binding.editProfileName.setText(state.activeProfileName())
         binding.buttonDeleteProfile.isEnabled = state.profileNames().size > 1
-        binding.spinnerProfile.onItemSelectedListener =
-            object : AdapterView.OnItemSelectedListener {
-                override fun onItemSelected(
-                    parent: AdapterView<*>?, view: View?, position: Int, id: Long
-                ) {
-                    if (position != activity().state.activeProfileIndex()) {
-                        switchProfile(position)
-                    }
-                }
-
-                override fun onNothingSelected(parent: AdapterView<*>?) {}
+        binding.listProfile.setOnItemClickListener { _, _, position, _ ->
+            if (position != activity().state.activeProfileIndex()) {
+                switchProfile(position)
+            } else {
+                binding.listProfile.setItemChecked(position, true)
             }
+        }
     }
 
     /** Switching profiles disconnects both roles first, so

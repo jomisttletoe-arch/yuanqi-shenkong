@@ -4,8 +4,8 @@
 //! The backend samples cumulative byte counters once a second and
 //! sends them as `BackendEvent::Traffic`; this view feeds them
 //! into a bounded [`RateHistory`] (120 samples = 2 minutes) and
-//! paints both curves with egui's painter — cyan download, gold
-//! upload, matching the logo palette. The card is rendered at the
+//! paints both curves with egui's painter — blue download, orange
+//! upload. The card is rendered at the
 //! top of the central panel whenever either role is connected, so
 //! the graph is always visible while connected; when idle it shows
 //! the flat history and the session totals instead of vanishing.
@@ -83,9 +83,9 @@ impl TrafficView {
 
             // Current rates + totals, big enough to read at a glance.
             ui.horizontal(|ui| {
-                rate_readout(ui, "↓ 下载 down", current.down_bps, theme::CYAN);
+                rate_readout(ui, "↓ 下载 down", current.down_bps, theme::PRIMARY);
                 ui.add_space(18.0);
-                rate_readout(ui, "↑ 上传 up", current.up_bps, theme::GOLD);
+                rate_readout(ui, "↑ 上传 up", current.up_bps, theme::UPLOAD);
                 ui.add_space(18.0);
                 ui.vertical(|ui| {
                     ui.label(RichText::new("本次合计 total").small().color(theme::MUTED));
@@ -137,14 +137,14 @@ impl TrafficView {
         });
     }
 
-    /// Paint the two rate curves (download cyan, upload gold) over
+    /// Paint the two rate curves (download blue, upload orange) over
     /// the retained window, newest sample at the right edge.
     fn graph(&self, ui: &mut Ui) {
         let height = 110.0;
         let width = ui.available_width();
         let (rect, _resp) = ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::hover());
         let painter = ui.painter_at(rect);
-        painter.rect_filled(rect, CornerRadius::same(8), theme::BG);
+        painter.rect_filled(rect, CornerRadius::same(6), theme::CARD);
         painter.rect_stroke(
             rect,
             CornerRadius::same(8),
@@ -193,7 +193,7 @@ impl TrafficView {
             rect.bottom() - frac * (rect.height() - 8.0) - 2.0
         };
 
-        for (pick_down, color) in [(true, theme::CYAN), (false, theme::GOLD)] {
+        for (pick_down, color) in [(true, theme::PRIMARY), (false, theme::UPLOAD)] {
             if samples.len() < 2 {
                 break;
             }

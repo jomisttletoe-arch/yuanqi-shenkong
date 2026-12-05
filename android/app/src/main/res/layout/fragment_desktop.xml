@@ -179,7 +179,7 @@
                 android:layout_width="0dp"
                 android:layout_height="wrap_content"
                 android:layout_weight="1"
-                android:hint="帧率 fps（默认 5）"
+                android:hint="帧率 fps 1-60（默认 5）"
                 android:inputType="number" />
 
             <EditText
@@ -189,7 +189,7 @@
                 android:layout_height="wrap_content"
                 android:layout_marginLeft="8dp"
                 android:layout_weight="1"
-                android:hint="质量（默认 70）"
+                android:hint="质量/压缩级别（默认 70）"
                 android:inputType="number" />
         </LinearLayout>
 

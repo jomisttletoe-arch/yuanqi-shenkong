@@ -2538,7 +2538,7 @@ impl eframe::App for GuiApp {
         egui::TopBottomPanel::top("top")
             .frame(
                 egui::Frame::new()
-                    .fill(theme::BG)
+                    .fill(theme::CARD)
                     .inner_margin(egui::Margin::symmetric(14, 10)),
             )
             .show(ctx, |ui| {
@@ -2551,7 +2551,7 @@ impl eframe::App for GuiApp {
                     if let Some(logo) = logo {
                         // Transparent-background logo (animated,
                         // static fallback): no corner clipping, it
-                        // blends into the deep-blue top bar.
+                        // blends into the light top bar.
                         ui.add(
                             egui::Image::new(logo).fit_to_exact_size(egui::vec2(46.0, 46.0)),
                         );
@@ -2568,7 +2568,7 @@ impl eframe::App for GuiApp {
                                 "Yuanqi Shenkong · 内网穿透 · 远程控制 · 远程桌面",
                             )
                             .small()
-                            .color(theme::GOLD),
+                            .color(theme::MUTED),
                         );
                     });
                     ui.add_space(18.0);
@@ -2630,7 +2630,7 @@ impl eframe::App for GuiApp {
                         theme::status_pill(
                             ui,
                             &format!("目标 {}", self.selected_client_name()),
-                            theme::CYAN,
+                            theme::PRIMARY,
                         );
                     }
                 });
@@ -2651,7 +2651,7 @@ impl eframe::App for GuiApp {
         egui::TopBottomPanel::bottom("bottom")
             .frame(
                 egui::Frame::new()
-                    .fill(theme::BG)
+                    .fill(theme::CARD)
                     .inner_margin(egui::Margin::symmetric(14, 8)),
             )
             .show(ctx, |ui| {
@@ -2792,15 +2792,31 @@ impl GuiApp {
             let names: Vec<String> =
                 self.profiles.names().iter().map(|n| n.to_string()).collect();
             let active = self.profiles.active_index();
+            // List-style profile picker: one row per profile,
+            // the active row highlighted, click to switch.
             let mut chosen = active;
-            egui::ComboBox::from_id_salt("profile-picker")
-                .selected_text(names.get(active).cloned().unwrap_or_default())
-                .width(ui.available_width())
-                .show_ui(ui, |ui| {
-                    for (i, name) in names.iter().enumerate() {
-                        ui.selectable_value(&mut chosen, i, name);
-                    }
-                });
+            for (i, name) in names.iter().enumerate() {
+                let (fill, fg) = if i == active {
+                    (theme::CARD_LIVE, theme::TEXT)
+                } else {
+                    (theme::CARD, theme::TEXT)
+                };
+                let label = if i == active {
+                    format!("● {}", name)
+                } else {
+                    format!("○ {}", name)
+                };
+                let resp = ui.add(
+                    egui::Button::new(egui::RichText::new(label).color(fg))
+                        .fill(fill)
+                        .stroke(egui::Stroke::new(1.0_f32, theme::BORDER))
+                        .corner_radius(egui::CornerRadius::same(6))
+                        .min_size(egui::vec2(ui.available_width(), 30.0)),
+                );
+                if resp.clicked() {
+                    chosen = i;
+                }
+            }
             if chosen != active {
                 self.switch_profile(chosen);
             }
@@ -2853,7 +2869,8 @@ impl GuiApp {
             ui.label(
                 egui::RichText::new("Operator token（操作端：控制别的机器时用）")
                     .small()
-                    .color(theme::CYAN),
+                    .strong()
+                    .color(theme::TEXT),
             );
             ui.add_enabled(
                 !connecting,
@@ -2866,7 +2883,8 @@ impl GuiApp {
             ui.label(
                 egui::RichText::new("Client token（本机客户端：本机被连接时用）")
                     .small()
-                    .color(theme::GOLD),
+                    .strong()
+                    .color(theme::TEXT),
             );
             ui.add_enabled(
                 !connecting,
@@ -2921,7 +2939,7 @@ impl GuiApp {
                                     .strong()
                                     .color(theme::ON_ACCENT),
                             )
-                            .fill(theme::CYAN)
+                            .fill(theme::PRIMARY)
                             .corner_radius(egui::CornerRadius::same(8)),
                         );
                         if resp.clicked() {
@@ -2992,7 +3010,7 @@ impl GuiApp {
                             route
                         );
                         let text = egui::RichText::new(label).color(if selected {
-                            theme::CYAN
+                            theme::PRIMARY
                         } else {
                             theme::TEXT
                         });
@@ -3086,8 +3104,8 @@ impl GuiApp {
                                 .strong()
                                 .color(theme::ON_ACCENT),
                         )
-                        .fill(theme::GOLD)
-                        .corner_radius(egui::CornerRadius::same(8)),
+                        .fill(theme::PRIMARY)
+                        .corner_radius(egui::CornerRadius::same(6)),
                     );
                     if resp.clicked() {
                         self.start_client();
@@ -3561,7 +3579,7 @@ impl GuiApp {
                                 .strong()
                                 .color(theme::ON_ACCENT),
                         )
-                        .fill(theme::CYAN)
+                        .fill(theme::PRIMARY)
                         .corner_radius(egui::CornerRadius::same(8)),
                     );
                     if resp.clicked() {
@@ -3715,7 +3733,7 @@ impl GuiApp {
                         egui::Button::new(
                             egui::RichText::new("确认忘记 Forget")
                                 .strong()
-                                .color(theme::BG),
+                                .color(theme::ON_ACCENT),
                         )
                         .fill(theme::RED)
                         .corner_radius(egui::CornerRadius::same(8)),
@@ -4041,11 +4059,11 @@ impl GuiApp {
                     "bad desktop format {:?} in settings — pick diff, jpeg or png above",
                     self.cfg.desktop_format
                 ))
-                .color(egui::Color32::LIGHT_RED),
+                .color(theme::RED),
             );
         }
         if !self.desktop_error.is_empty() {
-            ui.label(egui::RichText::new(&self.desktop_error).color(egui::Color32::LIGHT_RED));
+            ui.label(egui::RichText::new(&self.desktop_error).color(theme::RED));
         }
         if self.desktop_session.is_none() {
             self.desktop_focused = false;
@@ -4084,7 +4102,7 @@ impl GuiApp {
             ui.painter().rect_stroke(
                 rect,
                 0.0,
-                egui::Stroke::new(2.0_f32, egui::Color32::LIGHT_BLUE),
+                egui::Stroke::new(2.0_f32, theme::PRIMARY),
                 egui::StrokeKind::Inside,
             );
             ctx.memory_mut(|mem| {
@@ -4303,7 +4321,7 @@ fn fingerprint_label(ui: &mut egui::Ui, fp: &Fingerprint) {
             egui::RichText::new(fp.to_string())
                 .monospace()
                 .small()
-                .color(theme::CYAN),
+                .color(theme::PRIMARY),
         )
         .selectable(true)
         .wrap(),
@@ -4657,7 +4675,7 @@ fn spec_list_editor(
             ui.label(
                 egui::RichText::new(sanitize(spec, 128))
                     .monospace()
-                    .color(theme::CYAN),
+                    .color(theme::PRIMARY),
             );
             if ui.small_button("删除").clicked() {
                 remove = Some(i);
