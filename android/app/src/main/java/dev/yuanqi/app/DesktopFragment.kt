@@ -16,9 +16,22 @@
 // Frames are decoded off the UI thread and only the newest frame is
 // shown; a frame with an older sequence number than the one on screen
 // is skipped by OperatorClient already.
+//
+// Clipboard text sync (frame range 0x50-0x5F) lives here too, as an
+// explicit switch that is off by default: while off, this fragment
+// never reads or writes the system clipboard and registers no
+// listener. Turning it on baselines the current clip (it is not
+// pushed; copy again to send it), then copies on either side travel
+// as text up to 64 KiB of UTF-8. Text written from the peer is
+// remembered so the change listener does not echo it back. Android
+// only lets a foreground app read the clipboard, so sync works
+// while this app is in front.
 
 package dev.yuanqi.app
 
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.os.Bundle
@@ -36,7 +49,11 @@ import dev.yuanqi.core.DESKTOP_INPUT_KEY
 import dev.yuanqi.core.DESKTOP_INPUT_MOUSE_BUTTON
 import dev.yuanqi.core.DESKTOP_INPUT_MOUSE_MOVE
 import dev.yuanqi.core.Keymap
+import dev.yuanqi.core.MAX_CLIPBOARD_TEXT
 import dev.yuanqi.core.OperatorClient
+import java.nio.ByteBuffer
+import java.nio.charset.CodingErrorAction
+import java.nio.charset.StandardCharsets
 
 class DesktopFragment : Fragment() {
 
@@ -44,6 +61,16 @@ class DesktopFragment : Fragment() {
     private val binding get() = _binding!!
 
     private var sessionId: Int? = null
+
+    // Clipboard sync state. All touched on the UI thread except the
+    // listener callbacks, which post back here before touching it.
+    private var clipboardSessionId: Int? = null
+    private var clipboardOn = false
+    /** Last text seen either way; the loop-suppression baseline. */
+    private var clipboardLastSeen: String? = null
+    private var clipboardManager: ClipboardManager? = null
+    private var clipboardListener: ClipboardManager.OnPrimaryClipChangedListener? = null
+
     private var frameWidth = 0
     private var frameHeight = 0
     private var framesShown = 0
@@ -65,6 +92,9 @@ class DesktopFragment : Fragment() {
         binding.buttonStart.setOnClickListener { startDesktop() }
         binding.buttonStop.setOnClickListener { stopDesktop("已停止观看") }
         binding.buttonType.setOnClickListener { typeText() }
+        binding.switchClipboard.setOnCheckedChangeListener { _, checked ->
+            if (checked) startClipboardSync() else stopClipboardSync("剪贴板同步已关闭")
+        }
         binding.imageScreen.setOnTouchListener { _, event -> onScreenTouch(event) }
         updateTargetLabel()
     }
@@ -75,6 +105,7 @@ class DesktopFragment : Fragment() {
     }
 
     override fun onDestroyView() {
+        if (clipboardOn) stopClipboardSync(null)
         sessionId?.let { stopDesktop(null) }
         _binding = null
         super.onDestroyView()
@@ -207,6 +238,192 @@ class DesktopFragment : Fragment() {
             binding.textStatus.text = note
         }
         refreshButtons()
+    }
+
+    // -- clipboard sync -----------------------------------------------------
+
+    private fun clipboardStatus(text: String) {
+        if (_binding != null) binding.textClipboardStatus.text = text
+    }
+
+    /** Current primary clip as text, or null when there is none. */
+    private fun currentClipText(): String? {
+        val manager = clipboardManager ?: return null
+        val clip = manager.primaryClip ?: return null
+        if (clip.itemCount == 0) return null
+        return clip.getItemAt(0).coerceToText(requireContext())?.toString()
+    }
+
+    private fun startClipboardSync() {
+        val client = activity().state.selectedClient
+        if (client == null) {
+            binding.switchClipboard.isChecked = false
+            showError("还没选中设备：先去“设备”页点一台在线设备，再开剪贴板同步。")
+            return
+        }
+        if (clipboardOn) return
+        val manager = requireContext()
+            .getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+        clipboardManager = manager
+        clipboardOn = true
+        // Baseline only: what is already copied is not pushed.
+        // Copy it again after switching on to send it.
+        clipboardLastSeen = currentClipText()
+        val listener = ClipboardManager.OnPrimaryClipChangedListener {
+            onLocalClipChanged()
+        }
+        clipboardListener = listener
+        manager.addPrimaryClipChangedListener(listener)
+        clipboardStatus("正在等待对方确认…（对方也要开启剪贴板同步）")
+        Thread({
+            try {
+                val id = activity().operator().startClipboardSync(
+                    client.id,
+                    object : OperatorClient.ClipboardListener {
+                        override fun onState(enabled: Boolean, message: String) {
+                            activity().runOnUiThread {
+                                if (_binding == null) return@runOnUiThread
+                                if (enabled) {
+                                    clipboardStatus(
+                                        if (message.isEmpty() ||
+                                            message == "clipboard sync on"
+                                        ) {
+                                            "剪贴板同步已开启：复制即同步（上限64KiB）"
+                                        } else {
+                                            message
+                                        }
+                                    )
+                                } else {
+                                    stopClipboardSync(
+                                        if (message.isEmpty()) {
+                                            "对方已关闭剪贴板同步"
+                                        } else {
+                                            "剪贴板同步未开启：$message"
+                                        }
+                                    )
+                                }
+                            }
+                        }
+
+                        override fun onText(data: ByteArray) {
+                            activity().runOnUiThread {
+                                if (_binding == null) return@runOnUiThread
+                                applyRemoteClip(data)
+                            }
+                        }
+                    }
+                )
+                activity().runOnUiThread {
+                    if (clipboardOn) {
+                        clipboardSessionId = id
+                    } else {
+                        // Switched off while starting; stop it again.
+                        Thread({
+                            try {
+                                activity().operator().stopClipboardSync(id)
+                            } catch (ignored: Exception) {
+                            }
+                        }, "ys-clipboard-stop").start()
+                    }
+                }
+            } catch (e: Exception) {
+                activity().runOnUiThread {
+                    if (_binding == null) return@runOnUiThread
+                    stopClipboardSync("剪贴板同步启动失败：${e.message}")
+                }
+            }
+        }, "ys-clipboard-start").start()
+    }
+
+    private fun stopClipboardSync(note: String?) {
+        val wasOn = clipboardOn
+        clipboardOn = false
+        clipboardLastSeen = null
+        val listener = clipboardListener
+        if (listener != null) {
+            clipboardManager?.removePrimaryClipChangedListener(listener)
+            clipboardListener = null
+        }
+        clipboardManager = null
+        val id = clipboardSessionId
+        clipboardSessionId = null
+        if (id != null) {
+            Thread({
+                try {
+                    activity().operator().stopClipboardSync(id)
+                } catch (ignored: Exception) {
+                }
+            }, "ys-clipboard-stop").start()
+        }
+        if (_binding != null) {
+            if (binding.switchClipboard.isChecked) {
+                binding.switchClipboard.isChecked = false
+            }
+            if (note != null && wasOn) clipboardStatus(note)
+        }
+    }
+
+    /** The phone clipboard changed while sync is on. UI thread. */
+    private fun onLocalClipChanged() {
+        if (!clipboardOn) return
+        val text = currentClipText()
+        if (text == null) {
+            // No text (image, cleared): forget the baseline so
+            // copying the same text again re-sends it.
+            clipboardLastSeen = null
+            return
+        }
+        if (text == clipboardLastSeen) return // peer-written; no echo
+        clipboardLastSeen = text
+        val bytes = text.toByteArray(StandardCharsets.UTF_8).size
+        if (bytes > MAX_CLIPBOARD_TEXT) {
+            clipboardStatus("本机文本$bytes 字节，超过64KiB上限，已丢弃未发送")
+            return
+        }
+        val id = clipboardSessionId
+        if (id == null) {
+            clipboardStatus("对方还没确认，这次复制未发送")
+            return
+        }
+        Thread({
+            try {
+                activity().operator().sendClipboardText(id, text)
+                activity().runOnUiThread {
+                    if (_binding != null && clipboardOn) {
+                        clipboardStatus("已发送本机文本（$bytes 字节）")
+                    }
+                }
+            } catch (e: Exception) {
+                activity().runOnUiThread {
+                    if (_binding != null && clipboardOn) {
+                        clipboardStatus("发送失败：${e.message}")
+                    }
+                }
+            }
+        }, "ys-clipboard-send").start()
+    }
+
+    /** Text arrived from the client. UI thread. */
+    private fun applyRemoteClip(data: ByteArray) {
+        if (!clipboardOn) return
+        if (data.size > MAX_CLIPBOARD_TEXT) {
+            clipboardStatus("对方文本${data.size} 字节，超过64KiB上限，已丢弃")
+            return
+        }
+        val text = try {
+            StandardCharsets.UTF_8.newDecoder()
+                .onMalformedInput(CodingErrorAction.REPORT)
+                .onUnmappableCharacter(CodingErrorAction.REPORT)
+                .decode(ByteBuffer.wrap(data)).toString()
+        } catch (e: Exception) {
+            clipboardStatus("对方文本不是有效的UTF-8，已丢弃")
+            return
+        }
+        // Remember before writing: the change listener fires for
+        // our own write too, and must not echo it back.
+        clipboardLastSeen = text
+        clipboardManager?.setPrimaryClip(ClipData.newPlainText("yuanqi-shenkong", text))
+        clipboardStatus("已收到对方文本（${data.size} 字节），可直接粘贴")
     }
 
     private fun refreshButtons() {

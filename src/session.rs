@@ -67,7 +67,9 @@ const INCOMING_CHANNEL_CAP: usize = 64;
 const TRANSFER_DEADLINE: Duration = Duration::from_secs(600);
 
 /// Everything the session can report back to the GUI.
-#[derive(Debug)]
+///
+/// `Debug` is manual and redacted: clipboard text and shell
+/// output routinely hold secrets, so only lengths print.
 pub enum SessionEvent {
     /// The TLS control connection is up and authenticated.
     /// `tls` says what was verified (fingerprint, trust method,
@@ -153,9 +155,187 @@ pub enum SessionEvent {
     },
     /// A desktop session ended (client stopped, or we stopped it).
     DesktopStopped { session_id: u32 },
+    /// Clipboard sync state for a session: `enabled` is what the
+    /// client is actually doing (ack, refusal, drop notice, or
+    /// session end), `message` says why.
+    ClipboardSyncState {
+        session_id: u32,
+        enabled: bool,
+        message: String,
+    },
+    /// Clipboard text from the client, as raw UTF-8 bytes. The
+    /// consumer validates size/UTF-8 and loop-suppresses via
+    /// `clipboard::apply_remote` before writing it locally.
+    ClipboardText { session_id: u32, data: Vec<u8> },
     /// A request failed locally before it reached the server (bad
     /// path, unreadable file, ...).
     Error(String),
+}
+
+impl std::fmt::Debug for SessionEvent {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            SessionEvent::Connected { tls } => {
+                f.debug_struct("Connected").field("tls", tls).finish()
+            }
+            SessionEvent::Disconnected(reason) => {
+                write!(f, "Disconnected({:?})", reason)
+            }
+            SessionEvent::Clients(clients) => {
+                write!(f, "Clients({} clients)", clients.len())
+            }
+            SessionEvent::ShellStarted { session_id } => {
+                write!(f, "ShellStarted {{ session_id: {} }}", session_id)
+            }
+            SessionEvent::ShellOutput {
+                session_id,
+                stderr,
+                text,
+            } => write!(
+                f,
+                "ShellOutput {{ session_id: {}, stderr: {}, text_len: {} }}",
+                session_id,
+                stderr,
+                text.len()
+            ),
+            SessionEvent::ShellExit {
+                session_id,
+                code,
+                message,
+            } => write!(
+                f,
+                "ShellExit {{ session_id: {}, code: {}, message_len: {} }}",
+                session_id,
+                code,
+                message.len()
+            ),
+            SessionEvent::FileList {
+                request_id,
+                ok,
+                message,
+                entries,
+            } => write!(
+                f,
+                "FileList {{ request_id: {}, ok: {}, message_len: {}, entries: {} }}",
+                request_id,
+                ok,
+                message.len(),
+                entries.len()
+            ),
+            SessionEvent::DownloadStarted {
+                request_id,
+                total,
+                path,
+            } => write!(
+                f,
+                "DownloadStarted {{ request_id: {}, total: {}, path: {:?} }}",
+                request_id, total, path
+            ),
+            SessionEvent::DownloadProgress {
+                request_id,
+                received,
+                total,
+            } => write!(
+                f,
+                "DownloadProgress {{ request_id: {}, received: {}, total: {} }}",
+                request_id, received, total
+            ),
+            SessionEvent::DownloadDone {
+                request_id,
+                ok,
+                message,
+                path,
+            } => write!(
+                f,
+                "DownloadDone {{ request_id: {}, ok: {}, message_len: {}, path: {:?} }}",
+                request_id,
+                ok,
+                message.len(),
+                path
+            ),
+            SessionEvent::UploadStarted { request_id, total } => write!(
+                f,
+                "UploadStarted {{ request_id: {}, total: {} }}",
+                request_id, total
+            ),
+            SessionEvent::UploadProgress {
+                request_id,
+                sent,
+                total,
+            } => write!(
+                f,
+                "UploadProgress {{ request_id: {}, sent: {}, total: {} }}",
+                request_id, sent, total
+            ),
+            SessionEvent::UploadDone {
+                request_id,
+                ok,
+                message,
+            } => write!(
+                f,
+                "UploadDone {{ request_id: {}, ok: {}, message_len: {} }}",
+                request_id,
+                ok,
+                message.len()
+            ),
+            SessionEvent::DesktopStarted {
+                session_id,
+                width,
+                height,
+            } => write!(
+                f,
+                "DesktopStarted {{ session_id: {}, width: {}, height: {} }}",
+                session_id, width, height
+            ),
+            SessionEvent::DesktopFailed {
+                session_id,
+                message,
+            } => write!(
+                f,
+                "DesktopFailed {{ session_id: {}, message_len: {} }}",
+                session_id,
+                message.len()
+            ),
+            SessionEvent::DesktopFrame {
+                session_id,
+                seq,
+                width,
+                height,
+                format,
+                data,
+            } => write!(
+                f,
+                "DesktopFrame {{ session_id: {}, seq: {}, width: {}, height: {}, format: {}, data_len: {} }}",
+                session_id,
+                seq,
+                width,
+                height,
+                format,
+                data.len()
+            ),
+            SessionEvent::DesktopStopped { session_id } => {
+                write!(f, "DesktopStopped {{ session_id: {} }}", session_id)
+            }
+            SessionEvent::ClipboardSyncState {
+                session_id,
+                enabled,
+                message,
+            } => write!(
+                f,
+                "ClipboardSyncState {{ session_id: {}, enabled: {}, message_len: {} }}",
+                session_id,
+                enabled,
+                message.len()
+            ),
+            SessionEvent::ClipboardText { session_id, data } => write!(
+                f,
+                "ClipboardText {{ session_id: {}, data_len: {} }}",
+                session_id,
+                data.len()
+            ),
+            SessionEvent::Error(message) => write!(f, "Error({:?})", message),
+        }
+    }
 }
 
 /// Commands the GUI sends to the dispatcher task.
@@ -201,6 +381,17 @@ enum SessionCmd {
     DesktopKeyframeRequest {
         session_id: u32,
         last_good_seq: u32,
+    },
+    ClipboardStart {
+        session_id: u32,
+        client_id: u32,
+    },
+    ClipboardStop {
+        session_id: u32,
+    },
+    ClipboardText {
+        session_id: u32,
+        data: Vec<u8>,
     },
     CancelShell {
         session_id: u32,
@@ -445,6 +636,48 @@ impl OperatorSession {
         })
     }
 
+    /// Start clipboard text sync with `client_id`. Returns the
+    /// session id at once; the client's answer arrives as
+    /// `ClipboardSyncState` (enabled, or refused with a reason —
+    /// including an older peer that never answers, which the
+    /// dispatcher reports after the ack deadline). The caller is
+    /// responsible for its own opt-in switch and for only
+    /// sending text while sync is on.
+    pub fn start_clipboard_sync(&self, client_id: u32) -> Result<u32> {
+        let mut session_id = random_u32();
+        while session_id == 0 {
+            session_id = random_u32();
+        }
+        self.send(SessionCmd::ClipboardStart {
+            session_id,
+            client_id,
+        })?;
+        Ok(session_id)
+    }
+
+    /// Stop a clipboard sync session. Local tracking ends at
+    /// once; the client is told to stop watching its clipboard.
+    pub fn stop_clipboard_sync(&self, session_id: u32) -> Result<()> {
+        self.send(SessionCmd::ClipboardStop { session_id })
+    }
+
+    /// Send new local clipboard text to a sync session. Text
+    /// over the 64 KiB cap is refused here as well as in the
+    /// caller's engine, so it can never reach the wire.
+    pub fn send_clipboard_text(&self, session_id: u32, text: &str) -> Result<()> {
+        if text.len() > crate::protocol::MAX_CLIPBOARD_TEXT {
+            anyhow::bail!(
+                "clipboard text is {} bytes (max {}); not synced",
+                text.len(),
+                crate::protocol::MAX_CLIPBOARD_TEXT
+            );
+        }
+        self.send(SessionCmd::ClipboardText {
+            session_id,
+            data: text.as_bytes().to_vec(),
+        })
+    }
+
     /// Stop tracking a shell run locally: further output is dropped
     /// and a synthetic `ShellExit { code: -1, message: "cancelled" }`
     /// is emitted. The wire protocol has no shell-cancel frame, so
@@ -678,6 +911,10 @@ async fn dispatcher(
     let mut pending_downloads: HashMap<u32, PendingDownload> = HashMap::new();
     let mut uploads: HashMap<u32, UploadWait> = HashMap::new();
     let mut desktop_sessions: HashMap<u32, DesktopState> = HashMap::new();
+    // Clipboard sync sessions: ack deadline until the client
+    // confirms (an older peer never answers; the deadline turns
+    // that into a visible refusal instead of a hanging switch).
+    let mut clipboard_sessions: HashMap<u32, Option<Instant>> = HashMap::new();
     // Desktop frames not yet accepted by the event channel.
     let mut pending_desktop: VecDeque<SessionEvent> = VecDeque::new();
     let mut disconnected_sent = false;
@@ -724,6 +961,7 @@ async fn dispatcher(
                     &mut pending_downloads,
                     &mut downloads,
                     &mut desktop_sessions,
+                    &mut clipboard_sessions,
                 ).await;
             }
             _ = desktop_notify.notified() => {
@@ -869,6 +1107,70 @@ async fn dispatcher(
                             .await;
                         }
                     }
+                    SessionCmd::ClipboardStart {
+                        session_id,
+                        client_id,
+                    } => {
+                        if let std::collections::hash_map::Entry::Vacant(slot) =
+                            clipboard_sessions.entry(session_id)
+                        {
+                            slot.insert(Some(
+                                Instant::now() + Duration::from_secs(10),
+                            ));
+                            if !send_frame(
+                                &sink,
+                                Frame::ClipboardSyncStart {
+                                    session_id,
+                                    client_id,
+                                },
+                            )
+                            .await
+                            {
+                                clipboard_sessions.remove(&session_id);
+                                send_event(
+                                    &event_tx,
+                                    SessionEvent::ClipboardSyncState {
+                                        session_id,
+                                        enabled: false,
+                                        message: "control writer gone".to_string(),
+                                    },
+                                )
+                                .await;
+                            }
+                        } else {
+                            send_event(
+                                &event_tx,
+                                SessionEvent::ClipboardSyncState {
+                                    session_id,
+                                    enabled: false,
+                                    message: "clipboard session id already in use".to_string(),
+                                },
+                            )
+                            .await;
+                        }
+                    }
+                    SessionCmd::ClipboardStop { session_id } => {
+                        if clipboard_sessions.remove(&session_id).is_some() {
+                            send_frame(
+                                &sink,
+                                Frame::ClipboardSyncState {
+                                    session_id,
+                                    enabled: false,
+                                    message: String::new(),
+                                },
+                            )
+                            .await;
+                        }
+                    }
+                    SessionCmd::ClipboardText { session_id, data } => {
+                        if clipboard_sessions.contains_key(&session_id) {
+                            let _ = timeout(
+                                Duration::from_secs(5),
+                                sink.send_control(Frame::ClipboardSet { session_id, data }),
+                            )
+                            .await;
+                        }
+                    }
                     SessionCmd::CancelShell { session_id } => {
                         if shell_sessions.remove(&session_id).is_some() {
                             send_event(&event_tx, SessionEvent::ShellExit {
@@ -934,6 +1236,7 @@ async fn dispatcher(
                             &mut downloads,
                             &mut uploads,
                             &mut desktop_sessions,
+                            &mut clipboard_sessions,
                             &mut pending_desktop,
                         ).await;
                     }
@@ -986,6 +1289,7 @@ async fn sweep_deadlines(
     pending_downloads: &mut HashMap<u32, PendingDownload>,
     downloads: &mut HashMap<u32, DownloadState>,
     desktop_sessions: &mut HashMap<u32, DesktopState>,
+    clipboard_sessions: &mut HashMap<u32, Option<Instant>>,
 ) {
     let now = Instant::now();
     let expired: Vec<u32> = shell_sessions
@@ -1081,6 +1385,34 @@ async fn sweep_deadlines(
         )
         .await;
     }
+    let expired: Vec<u32> = clipboard_sessions
+        .iter()
+        .filter(|(_, deadline)| deadline.map(|d| d <= now).unwrap_or(false))
+        .map(|(id, _)| *id)
+        .collect();
+    for session_id in expired {
+        clipboard_sessions.remove(&session_id);
+        send_frame(
+            sink,
+            Frame::ClipboardSyncState {
+                session_id,
+                enabled: false,
+                message: String::new(),
+            },
+        )
+        .await;
+        send_event(
+            event_tx,
+            SessionEvent::ClipboardSyncState {
+                session_id,
+                enabled: false,
+                message: "no answer from the client (clipboard sync may not be \
+                    supported by that client or server version)"
+                    .to_string(),
+            },
+        )
+        .await;
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1094,6 +1426,7 @@ async fn handle_incoming(
     downloads: &mut HashMap<u32, DownloadState>,
     uploads: &mut HashMap<u32, UploadWait>,
     desktop_sessions: &mut HashMap<u32, DesktopState>,
+    clipboard_sessions: &mut HashMap<u32, Option<Instant>>,
     pending_desktop: &mut VecDeque<SessionEvent>,
 ) {
     match frame {
@@ -1391,6 +1724,40 @@ async fn handle_incoming(
                     )
                     .await;
                 }
+            }
+        }
+        Frame::ClipboardSyncState {
+            session_id,
+            enabled,
+            message,
+        } => {
+            if clipboard_sessions.contains_key(&session_id) {
+                if enabled {
+                    // Ack (or drop notice): session is live.
+                    if let Some(deadline) = clipboard_sessions.get_mut(&session_id) {
+                        *deadline = None;
+                    }
+                } else {
+                    clipboard_sessions.remove(&session_id);
+                }
+                send_event(
+                    event_tx,
+                    SessionEvent::ClipboardSyncState {
+                        session_id,
+                        enabled,
+                        message: sanitize_for_log(&message),
+                    },
+                )
+                .await;
+            }
+        }
+        Frame::ClipboardSet { session_id, data } => {
+            if clipboard_sessions.contains_key(&session_id) {
+                send_event(
+                    event_tx,
+                    SessionEvent::ClipboardText { session_id, data },
+                )
+                .await;
             }
         }
         Frame::DesktopStop { session_id }

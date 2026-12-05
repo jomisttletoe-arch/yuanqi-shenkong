@@ -230,6 +230,10 @@ pub struct GuiApp {
     desktop_frames: u64,
     desktop_error: String,
     desktop_focused: bool,
+    /// Operator clipboard sync switch (default off, not
+    /// persisted) and its status line.
+    clipboard_on: bool,
+    clipboard_status: String,
     window_focused: bool,
     desktop_last_pos: Option<(u16, u16)>,
     desktop_last_move_sent: Option<Instant>,
@@ -325,6 +329,8 @@ impl GuiApp {
             desktop_frames: 0,
             desktop_error: String::new(),
             desktop_focused: false,
+            clipboard_on: false,
+            clipboard_status: String::new(),
             window_focused: true,
             desktop_last_pos: None,
             desktop_last_move_sent: None,
@@ -469,6 +475,18 @@ impl GuiApp {
     /// client first. Held remote keys/buttons are released.
     fn reset_target_state(&mut self, stop_remote: bool) {
         self.release_all_input();
+        if self.clipboard_on {
+            self.clipboard_on = false;
+            self.clipboard_status.clear();
+            if stop_remote {
+                if let Some(client_id) = self.selected_client {
+                    self.send(BackendCmd::SetClipboardSync {
+                        client_id,
+                        enabled: false,
+                    });
+                }
+            }
+        }
         if let Some(session_id) = self.desktop_session.take() {
             if stop_remote {
                 self.send(BackendCmd::StopDesktop { session_id });
@@ -696,6 +714,7 @@ impl GuiApp {
             desktop,
             enable_shell: self.cfg.shell_enabled,
             enable_files: self.cfg.files_enabled,
+            clipboard_sync: self.cfg.clipboard_enabled,
             tls,
         }) {
             self.client_state = ClientState::Starting;
@@ -1510,6 +1529,11 @@ impl GuiApp {
                         format!("cannot decode frame: {}", sanitize(&message, 256));
                 }
             }
+            BackendEvent::ClipboardStatus { on, message } => {
+                self.clipboard_on = on;
+                self.clipboard_status = sanitize(&message, 512);
+                self.push_log(format!("clipboard: {}", self.clipboard_status));
+            }
         }
     }
 
@@ -1776,6 +1800,10 @@ impl GuiApp {
                     self.desktop_texture = None;
                     self.desktop_focused = false;
                 }
+            }
+            SessionEvent::ClipboardSyncState { .. } | SessionEvent::ClipboardText { .. } => {
+                // Intercepted in the backend (engine + watcher
+                // live there); the UI only sees ClipboardStatus.
             }
             SessionEvent::Error(msg) => {
                 // Request-queue failures from the backend clear the
@@ -2603,7 +2631,15 @@ impl GuiApp {
                 &mut self.cfg.desktop_enabled,
                 "分享屏幕 Desktop（--desktop）",
             );
-            if self.cfg.shell_enabled || self.cfg.files_enabled || self.cfg.desktop_enabled {
+            ui.checkbox(
+                &mut self.cfg.clipboard_enabled,
+                "剪贴板文本同步 Clipboard（--clipboard，对方也要开启）",
+            );
+            if self.cfg.shell_enabled
+                || self.cfg.files_enabled
+                || self.cfg.desktop_enabled
+                || self.cfg.clipboard_enabled
+            {
                 ui.add_space(4.0);
                 theme::warning_banner(
                     ui,
@@ -3467,6 +3503,45 @@ impl GuiApp {
             .weak()
             .small(),
         );
+        // Clipboard sync switch: independent of the desktop
+        // session (works without screen sharing), default off.
+        // The remote client must also have opted in
+        // (--clipboard); refusal shows in the status line and
+        // flips the switch back off.
+        ui.horizontal(|ui| {
+            let mut on = self.clipboard_on;
+            let resp = ui.add_enabled(
+                self.operator_connected() && self.selected_client.is_some(),
+                egui::Checkbox::new(
+                    &mut on,
+                    "剪贴板同步 Clipboard sync（文本，上限64KiB）",
+                ),
+            );
+            if resp.changed() {
+                if let Some(client_id) = self.selected_client {
+                    self.clipboard_on = on;
+                    self.clipboard_status = if on {
+                        "等待对方确认… waiting for the client to confirm".to_string()
+                    } else {
+                        "剪贴板同步已关闭 clipboard sync off".to_string()
+                    };
+                    if !self.send(BackendCmd::SetClipboardSync {
+                        client_id,
+                        enabled: on,
+                    }) {
+                        self.clipboard_on = false;
+                        self.clipboard_status = "backend unavailable".to_string();
+                    }
+                }
+            }
+            if !self.clipboard_status.is_empty() {
+                ui.label(
+                    egui::RichText::new(&self.clipboard_status)
+                        .weak()
+                        .small(),
+                );
+            }
+        });
         if !format_ok {
             ui.label(
                 egui::RichText::new(format!(

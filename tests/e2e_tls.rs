@@ -71,6 +71,8 @@ async fn wrong_fingerprint_rejected_and_client_stops() {
         desktop: None,
         enable_shell: false,
         enable_files: false,
+        clipboard_sync: false,
+        clipboard_backend: None,
         stats: None,
         tls,
     };

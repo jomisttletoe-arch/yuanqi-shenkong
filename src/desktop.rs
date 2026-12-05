@@ -61,9 +61,13 @@
 //!   produces keysyms; the Windows side maps the common ones to
 //!   virtual-key codes, and drops the rest with a log line.
 
+use crate::clipboard::{
+    apply_remote, enable_with_baseline, spawn_watcher, ClipboardBackend, ClipboardWatcher,
+    RemoteOutcome, SyncEngine, SystemClipboard, CLIPBOARD_POLL_INTERVAL,
+};
 use crate::protocol::{read_frame, write_frame, Frame};
 use crate::sink::FrameSink;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -788,7 +792,8 @@ mod platform {
     /// holder could panic is inside an X call, and the calls below
     /// do not panic, so a poisoned lock still means the X state is
     /// usable — wedging the desktop forever would be worse.
-    fn x_lock() -> std::sync::MutexGuard<'static, ()> {
+    pub(crate) fn x_lock() -> std::sync::MutexGuard<'static, ()> {
+        ensure_threads_init();
         X_LOCK.lock().unwrap_or_else(|e| e.into_inner())
     }
 
@@ -1855,6 +1860,16 @@ mod platform {
     }
 }
 
+/// The process-wide Xlib lock (Linux only), shared with the
+/// clipboard backend in `clipboard.rs`: every Xlib call in the
+/// process must run under it (see the `INIT_THREADS` comment in
+/// the platform module). Holding it also guarantees
+/// `XInitThreads` and the recording error handler are installed.
+#[cfg(target_os = "linux")]
+pub(crate) fn x11_lock() -> std::sync::MutexGuard<'static, ()> {
+    platform::x_lock()
+}
+
 /// Start the blocking capture loop for one desktop session. Runs on a
 /// blocking thread (X11 / GDI calls block) inside the helper process.
 /// Frames go to the bounded `tx` with `try_send` (drop when full);
@@ -1989,6 +2004,11 @@ struct ServiceInner {
     sessions: HashMap<u32, SessionEntry>,
     helper: Option<HelperHandle>,
     closing: bool,
+    /// Live clipboard sync sessions (wire ids). Independent of
+    /// desktop sessions: clipboard sync works with or without
+    /// screen sharing, but shares the helper process so X11
+    /// clipboard access is isolated the same way (audit H6).
+    clipboard_sessions: HashSet<u32>,
 }
 
 /// Desktop sessions for one control connection, backed by a helper
@@ -1998,18 +2018,36 @@ pub struct DesktopService {
     sink: FrameSink,
     inner: Arc<Mutex<ServiceInner>>,
     next_generation: AtomicU64,
+    /// Injected clipboard backend (tests / embedding). When set,
+    /// clipboard sync runs in-process against it; when `None`
+    /// (production), it runs in the helper against the system
+    /// clipboard.
+    clipboard_backend: Option<Arc<dyn ClipboardBackend>>,
+    clipboard_engine: Arc<Mutex<SyncEngine>>,
+    clipboard_watcher: Mutex<Option<ClipboardWatcher>>,
 }
 
 impl DesktopService {
     pub fn new(sink: FrameSink) -> DesktopService {
+        DesktopService::with_clipboard_backend(sink, None)
+    }
+
+    pub fn with_clipboard_backend(
+        sink: FrameSink,
+        clipboard_backend: Option<Arc<dyn ClipboardBackend>>,
+    ) -> DesktopService {
         DesktopService {
             sink,
             inner: Arc::new(Mutex::new(ServiceInner {
                 sessions: HashMap::new(),
                 helper: None,
                 closing: false,
+                clipboard_sessions: HashSet::new(),
             })),
             next_generation: AtomicU64::new(1),
+            clipboard_backend,
+            clipboard_engine: Arc::new(Mutex::new(SyncEngine::new())),
+            clipboard_watcher: Mutex::new(None),
         }
     }
 
@@ -2202,6 +2240,246 @@ impl DesktopService {
         request_keyframe(&self.inner, session_id, last_good_seq);
     }
 
+    /// Enable clipboard sync for one session. The caller (client
+    /// dispatch) has already checked the owner's opt-in; this
+    /// starts the watcher (helper process in production, the
+    /// injected backend in-process) and the acknowledgement
+    /// `ClipboardSyncState` is sent through the sink. `Err` is a
+    /// refusal message for that state frame.
+    pub async fn clipboard_enable(&self, session_id: u32) -> Result<(), String> {
+        if let Some(backend) = &self.clipboard_backend {
+            let first = {
+                let mut inner = self.inner.lock().unwrap();
+                if inner.closing {
+                    return Err("desktop service is shutting down".to_string());
+                }
+                let first = inner.clipboard_sessions.is_empty();
+                inner.clipboard_sessions.insert(session_id);
+                first
+            };
+            if first {
+                let engine = self.clipboard_engine.clone();
+                let backend2 = backend.clone();
+                let baseline = tokio::task::spawn_blocking(move || {
+                    enable_with_baseline(&engine, backend2.as_ref())
+                })
+                .await
+                .map_err(|e| format!("clipboard baseline task failed: {}", e))?;
+                if let Err(e) = baseline {
+                    self.inner
+                        .lock()
+                        .unwrap()
+                        .clipboard_sessions
+                        .remove(&session_id);
+                    return Err(e);
+                }
+                self.spawn_clipboard_watcher(backend.clone());
+            }
+            tracing::info!("clipboard sync session {} enabled", session_id);
+            let _ = self
+                .sink
+                .send_control(Frame::ClipboardSyncState {
+                    session_id,
+                    enabled: true,
+                    message: "clipboard sync on".to_string(),
+                })
+                .await;
+            return Ok(());
+        }
+        let cmd_tx = {
+            let mut inner = self.inner.lock().unwrap();
+            if inner.closing {
+                return Err("desktop service is shutting down".to_string());
+            }
+            let cmd_tx = self.ensure_helper(&mut inner)?;
+            inner.clipboard_sessions.insert(session_id);
+            cmd_tx
+        };
+        let frame = Frame::ClipboardSyncState {
+            session_id,
+            enabled: true,
+            message: String::new(),
+        };
+        match tokio::time::timeout(Duration::from_secs(5), cmd_tx.send(frame)).await {
+            Ok(Ok(())) => {
+                tracing::info!("clipboard sync session {} enabling", session_id);
+                Ok(())
+            }
+            _ => {
+                self.inner
+                    .lock()
+                    .unwrap()
+                    .clipboard_sessions
+                    .remove(&session_id);
+                Err("desktop helper is not responding".to_string())
+            }
+        }
+    }
+
+    /// Disable clipboard sync for one session. No acknowledgement
+    /// is sent: the operator asked for the stop and the server
+    /// has already dropped the pending entry. When the last
+    /// session goes, the watcher stops and the clipboard is no
+    /// longer read or written.
+    pub async fn clipboard_disable(&self, session_id: u32) {
+        let (was_present, now_empty, cmd_tx) = {
+            let mut inner = self.inner.lock().unwrap();
+            let was_present = inner.clipboard_sessions.remove(&session_id);
+            (
+                was_present,
+                inner.clipboard_sessions.is_empty(),
+                inner.helper.as_ref().map(|h| h.cmd_tx.clone()),
+            )
+        };
+        if !was_present {
+            return;
+        }
+        tracing::info!("clipboard sync session {} disabled", session_id);
+        if self.clipboard_backend.is_some() {
+            if now_empty {
+                self.clipboard_engine.lock().unwrap().disable();
+                if let Some(mut watcher) = self.clipboard_watcher.lock().unwrap().take() {
+                    watcher.stop();
+                }
+            }
+            return;
+        }
+        if let Some(cmd_tx) = cmd_tx {
+            let frame = Frame::ClipboardSyncState {
+                session_id,
+                enabled: false,
+                message: String::new(),
+            };
+            let _ = tokio::time::timeout(Duration::from_secs(2), cmd_tx.send(frame)).await;
+        }
+    }
+
+    /// Apply clipboard text received from the operator. Unknown
+    /// or disabled sessions are ignored without touching the
+    /// clipboard; oversize/invalid payloads are dropped with a
+    /// notice state frame back to the operator.
+    pub async fn clipboard_set(&self, session_id: u32, data: Vec<u8>) {
+        let live = self
+            .inner
+            .lock()
+            .unwrap()
+            .clipboard_sessions
+            .contains(&session_id);
+        if !live {
+            tracing::info!(
+                "clipboard text for unknown/disabled session {}; ignored",
+                session_id
+            );
+            return;
+        }
+        if let Some(backend) = &self.clipboard_backend {
+            let engine = self.clipboard_engine.clone();
+            let backend2 = backend.clone();
+            let outcome = tokio::task::spawn_blocking(move || {
+                apply_remote(&engine, backend2.as_ref(), &data)
+            })
+            .await;
+            let notice = match outcome {
+                Ok(Ok(RemoteOutcome::TooLarge { len })) => Some(
+                    crate::clipboard::ClipboardError::TooLarge { len }.to_string(),
+                ),
+                Ok(Ok(RemoteOutcome::InvalidUtf8)) => {
+                    Some(crate::clipboard::ClipboardError::InvalidUtf8.to_string())
+                }
+                Ok(Err(e)) => Some(e),
+                Err(e) => Some(format!("clipboard write task failed: {}", e)),
+                _ => None,
+            };
+            if let Some(message) = notice {
+                tracing::info!("clipboard session {}: {}", session_id, message);
+                let _ = self
+                    .sink
+                    .send_control(Frame::ClipboardSyncState {
+                        session_id,
+                        enabled: true,
+                        message,
+                    })
+                    .await;
+            }
+            return;
+        }
+        let cmd_tx = {
+            let inner = self.inner.lock().unwrap();
+            inner.helper.as_ref().map(|h| h.cmd_tx.clone())
+        };
+        if let Some(cmd_tx) = cmd_tx {
+            let frame = Frame::ClipboardSet { session_id, data };
+            // Droppable under pressure rather than blocking the
+            // client dispatch loop; the operator's next copy
+            // supersedes this one.
+            if cmd_tx.try_send(frame).is_err() {
+                tracing::warn!(
+                    "clipboard session {}: helper channel full/closed; text dropped",
+                    session_id
+                );
+            }
+        }
+    }
+
+    /// Watcher for the injected-backend path: local changes go
+    /// to every live clipboard session through the sink, drops
+    /// and read errors as notice state frames.
+    fn spawn_clipboard_watcher(&self, backend: Arc<dyn ClipboardBackend>) {
+        let inner = self.inner.clone();
+        let sink = self.sink.clone();
+        let sessions = move || -> Vec<u32> {
+            inner
+                .lock()
+                .unwrap()
+                .clipboard_sessions
+                .iter()
+                .copied()
+                .collect()
+        };
+        let sessions_notice = sessions.clone();
+        let sink_notice = sink.clone();
+        let handle = tokio::runtime::Handle::try_current().ok();
+        let handle_notice = handle.clone();
+        let watcher = spawn_watcher(
+            backend,
+            self.clipboard_engine.clone(),
+            CLIPBOARD_POLL_INTERVAL,
+            move |text| {
+                let Some(handle) = &handle else { return };
+                for session_id in sessions() {
+                    let sink = sink.clone();
+                    let data = text.clone().into_bytes();
+                    handle.spawn(async move {
+                        let _ = tokio::time::timeout(
+                            Duration::from_secs(5),
+                            sink.send_control(Frame::ClipboardSet { session_id, data }),
+                        )
+                        .await;
+                    });
+                }
+            },
+            move |message| {
+                let Some(handle) = &handle_notice else { return };
+                for session_id in sessions_notice() {
+                    let sink = sink_notice.clone();
+                    let message = message.clone();
+                    handle.spawn(async move {
+                        let _ = tokio::time::timeout(
+                            Duration::from_secs(5),
+                            sink.send_control(Frame::ClipboardSyncState {
+                                session_id,
+                                enabled: true,
+                                message,
+                            }),
+                        )
+                        .await;
+                    });
+                }
+            },
+        );
+        *self.clipboard_watcher.lock().unwrap() = Some(watcher);
+    }
+
     /// End every session and the helper process. Bounded: the
     /// helper gets a short grace period to exit on stdin EOF, then
     /// is killed.
@@ -2213,8 +2491,13 @@ impl DesktopService {
                 entry.queue.close();
                 entry.forwarder.abort();
             }
+            inner.clipboard_sessions.clear();
             inner.helper.take()
         };
+        self.clipboard_engine.lock().unwrap().disable();
+        if let Some(mut watcher) = self.clipboard_watcher.lock().unwrap().take() {
+            watcher.stop();
+        }
         if let Some(helper) = helper {
             drop(helper.cmd_tx); // writer task closes helper stdin
             let child = {
@@ -2430,6 +2713,31 @@ async fn helper_reader(
                 let _ =
                     tokio::time::timeout(Duration::from_secs(5), sink.send_control(frame)).await;
             }
+            Frame::ClipboardSet { session_id, .. }
+            | Frame::ClipboardSyncState { session_id, .. } => {
+                // Forward only for live clipboard sessions. A
+                // state frame with enabled=false is terminal
+                // (refusal / helper-side failure): drop the
+                // session so later text for it is ignored.
+                let live = {
+                    let mut inner = inner.lock().unwrap();
+                    let live = inner.clipboard_sessions.contains(&session_id);
+                    if live
+                        && matches!(
+                            frame,
+                            Frame::ClipboardSyncState { enabled: false, .. }
+                        )
+                    {
+                        inner.clipboard_sessions.remove(&session_id);
+                    }
+                    live
+                };
+                if live {
+                    let _ =
+                        tokio::time::timeout(Duration::from_secs(5), sink.send_control(frame))
+                            .await;
+                }
+            }
             other => {
                 tracing::info!("desktop helper sent unexpected frame: {:?}", other);
             }
@@ -2437,7 +2745,7 @@ async fn helper_reader(
     }
     // Helper is gone (X IO error, crash, kill, or our shutdown).
     kill_child(&child);
-    let (closing, ended) = {
+    let (closing, ended, clipboard_ended) = {
         let mut inner = inner.lock().unwrap();
         inner.helper = None;
         let ended: Vec<(u32, bool)> = inner
@@ -2449,7 +2757,8 @@ async fn helper_reader(
                 (id, entry.acked)
             })
             .collect();
-        (inner.closing, ended)
+        let clipboard_ended: Vec<u32> = inner.clipboard_sessions.drain().collect();
+        (inner.closing, ended, clipboard_ended)
     };
     if !closing && !ended.is_empty() {
         tracing::warn!(
@@ -2469,6 +2778,15 @@ async fn helper_reader(
                     .await;
             }
             let _ = sink.send_control(Frame::DesktopStop { session_id }).await;
+        }
+        for session_id in clipboard_ended {
+            let _ = sink
+                .send_control(Frame::ClipboardSyncState {
+                    session_id,
+                    enabled: false,
+                    message: "desktop helper exited".to_string(),
+                })
+                .await;
         }
     }
 }
@@ -2555,8 +2873,10 @@ async fn input_forwarder(
 // ---------------------------------------------------------------------------
 // Helper process entry point (hidden `desktop-helper` subcommand,
 // wired in main.rs). Protocol: wire frames on stdin/stdout.
-//   in : DesktopStart / DesktopStop / DesktopInput
-//   out: DesktopStartAck / DesktopFrame / DesktopStop
+//   in : DesktopStart / DesktopStop / DesktopInput /
+//        ClipboardSyncState / ClipboardSet
+//   out: DesktopStartAck / DesktopFrame / DesktopStop /
+//        ClipboardSyncState / ClipboardSet
 // Logging must go to stderr in this mode (stdout is the pipe).
 // ---------------------------------------------------------------------------
 
@@ -2584,6 +2904,50 @@ struct HelperSession {
     /// Set by a keyframe request (or a dropped frame below); the
     /// capture loop consumes it on the next frame.
     keyframe: Arc<AtomicBool>,
+}
+
+/// Watcher for the helper's system clipboard: local changes go
+/// to every enabled session, drops/read errors as notice state
+/// frames. Sends use `blocking_send` from the watcher thread;
+/// the writer task drains the channel to the parent.
+fn spawn_helper_clipboard_watcher(
+    backend: Arc<dyn ClipboardBackend>,
+    engine: Arc<Mutex<SyncEngine>>,
+    sessions: Arc<Mutex<HashSet<u32>>>,
+    wr_tx: mpsc::Sender<Frame>,
+) -> ClipboardWatcher {
+    let sessions_notice = sessions.clone();
+    let wr_tx_notice = wr_tx.clone();
+    spawn_watcher(
+        backend,
+        engine,
+        CLIPBOARD_POLL_INTERVAL,
+        move |text| {
+            let ids: Vec<u32> = sessions.lock().unwrap().iter().copied().collect();
+            for session_id in ids {
+                let frame = Frame::ClipboardSet {
+                    session_id,
+                    data: text.clone().into_bytes(),
+                };
+                if wr_tx.blocking_send(frame).is_err() {
+                    break;
+                }
+            }
+        },
+        move |message| {
+            let ids: Vec<u32> = sessions_notice.lock().unwrap().iter().copied().collect();
+            for session_id in ids {
+                let frame = Frame::ClipboardSyncState {
+                    session_id,
+                    enabled: true,
+                    message: message.clone(),
+                };
+                if wr_tx_notice.blocking_send(frame).is_err() {
+                    break;
+                }
+            }
+        },
+    )
 }
 
 async fn helper_main() -> anyhow::Result<()> {
@@ -2632,6 +2996,13 @@ async fn helper_main() -> anyhow::Result<()> {
     });
 
     let mut sessions: HashMap<u32, HelperSession> = HashMap::new();
+    // Clipboard sync state: one engine + watcher for the whole
+    // machine, fanning out to every enabled session. The system
+    // clipboard is only touched after the first enable.
+    let clipboard_sessions: Arc<Mutex<HashSet<u32>>> = Arc::new(Mutex::new(HashSet::new()));
+    let clipboard_engine: Arc<Mutex<SyncEngine>> = Arc::new(Mutex::new(SyncEngine::new()));
+    let clipboard_backend: Arc<dyn ClipboardBackend> = Arc::new(SystemClipboard::new());
+    let mut clipboard_watcher: Option<ClipboardWatcher> = None;
     loop {
         tokio::select! {
             cmd = cmd_rx.recv() => {
@@ -2704,6 +3075,107 @@ async fn helper_main() -> anyhow::Result<()> {
                             ),
                         }
                     }
+                    Some(Some(Frame::ClipboardSyncState { session_id, enabled, .. })) => {
+                        if enabled {
+                            let first = {
+                                let mut set = clipboard_sessions.lock().unwrap();
+                                let first = set.is_empty();
+                                set.insert(session_id);
+                                first
+                            };
+                            if first {
+                                // Baseline read (blocking X11/Win32
+                                // call) on a blocking thread; the
+                                // dispatch loop waits, so input
+                                // events queue briefly on enable.
+                                let engine = clipboard_engine.clone();
+                                let backend = clipboard_backend.clone();
+                                let baseline = tokio::task::spawn_blocking(move || {
+                                    enable_with_baseline(&engine, backend.as_ref())
+                                }).await;
+                                match baseline {
+                                    Ok(Ok(())) => {
+                                        clipboard_watcher = Some(spawn_helper_clipboard_watcher(
+                                            clipboard_backend.clone(),
+                                            clipboard_engine.clone(),
+                                            clipboard_sessions.clone(),
+                                            wr_tx.clone(),
+                                        ));
+                                    }
+                                    Ok(Err(e)) => {
+                                        clipboard_sessions.lock().unwrap().remove(&session_id);
+                                        let _ = wr_tx.send(Frame::ClipboardSyncState {
+                                            session_id,
+                                            enabled: false,
+                                            message: e,
+                                        }).await;
+                                        continue;
+                                    }
+                                    Err(e) => {
+                                        clipboard_sessions.lock().unwrap().remove(&session_id);
+                                        let _ = wr_tx.send(Frame::ClipboardSyncState {
+                                            session_id,
+                                            enabled: false,
+                                            message: format!("clipboard baseline task failed: {}", e),
+                                        }).await;
+                                        continue;
+                                    }
+                                }
+                            }
+                            tracing::info!("clipboard sync session {} enabled", session_id);
+                            let _ = wr_tx.send(Frame::ClipboardSyncState {
+                                session_id,
+                                enabled: true,
+                                message: "clipboard sync on".to_string(),
+                            }).await;
+                        } else {
+                            let now_empty = {
+                                let mut set = clipboard_sessions.lock().unwrap();
+                                set.remove(&session_id);
+                                set.is_empty()
+                            };
+                            tracing::info!("clipboard sync session {} disabled", session_id);
+                            if now_empty {
+                                clipboard_engine.lock().unwrap().disable();
+                                if let Some(mut watcher) = clipboard_watcher.take() {
+                                    watcher.stop();
+                                }
+                            }
+                        }
+                    }
+                    Some(Some(Frame::ClipboardSet { session_id, data })) => {
+                        if !clipboard_sessions.lock().unwrap().contains(&session_id) {
+                            tracing::info!(
+                                "clipboard text for unknown/disabled session {}; ignored",
+                                session_id
+                            );
+                            continue;
+                        }
+                        let engine = clipboard_engine.clone();
+                        let backend = clipboard_backend.clone();
+                        let outcome = tokio::task::spawn_blocking(move || {
+                            apply_remote(&engine, backend.as_ref(), &data)
+                        }).await;
+                        let notice = match outcome {
+                            Ok(Ok(RemoteOutcome::TooLarge { len })) => Some(
+                                crate::clipboard::ClipboardError::TooLarge { len }.to_string(),
+                            ),
+                            Ok(Ok(RemoteOutcome::InvalidUtf8)) => Some(
+                                crate::clipboard::ClipboardError::InvalidUtf8.to_string(),
+                            ),
+                            Ok(Err(e)) => Some(e),
+                            Err(e) => Some(format!("clipboard write task failed: {}", e)),
+                            _ => None,
+                        };
+                        if let Some(message) = notice {
+                            tracing::info!("clipboard session {}: {}", session_id, message);
+                            let _ = wr_tx.send(Frame::ClipboardSyncState {
+                                session_id,
+                                enabled: true,
+                                message,
+                            }).await;
+                        }
+                    }
                     Some(Some(other)) => {
                         tracing::info!("desktop helper got unexpected frame: {:?}", other);
                     }
@@ -2735,6 +3207,10 @@ async fn helper_main() -> anyhow::Result<()> {
     }
     for (_, s) in sessions.drain() {
         let _ = s.stop_tx.send(());
+    }
+    clipboard_engine.lock().unwrap().disable();
+    if let Some(mut watcher) = clipboard_watcher.take() {
+        watcher.stop();
     }
     drop(wr_tx);
     let _ = tokio::time::timeout(Duration::from_secs(1), writer).await;

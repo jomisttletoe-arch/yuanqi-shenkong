@@ -1,12 +1,12 @@
 # 元启深空桌面 GUI / Desktop GUI
 
-桌面客户端：连接服务器、管理已连接客户端、跑远程命令、传文件、看远程桌面。
+桌面客户端：连接服务器、管理已连接客户端、跑远程命令、传文件、看远程桌面、双向同步文本剪贴板。
 纯 Rust（egui/eframe），与命令行工具共用同一份协议代码。
 由元启深空自研，出自微信公众号「元启深空」。
 
 A native desktop app for the tunnel tool: connect as a client, manage
-connected clients, run remote shell commands, transfer files, and watch
-a remote desktop. Pure Rust (egui/eframe), sharing the exact same
+connected clients, run remote shell commands, transfer files, watch
+a remote desktop, and sync text clipboard both ways. Pure Rust (egui/eframe), sharing the exact same
 protocol code as the CLI — no second implementation.
 Developed in-house by Yuanqi Shenkong, from the WeChat Official
 Account 元启深空.
@@ -48,9 +48,10 @@ cross-compiled and has not been run-tested on real Windows.
    session and clears shell/file state, so input never lands on the
    wrong machine.
 3. **Start client** 把本机也作为客户端连上去。Forwards 卡片里四组列表都在明面上：TCP 转发、UDP 转发、HTTP 域名、HTTPS 域名（域名需服务器先开网关端口），外加客户端自限速（字节/秒，空或0不限）。服务器仪表盘在服务器端用 `--dashboard` 开启（默认 http://127.0.0.1:7500，只读）。
-   本机开放什么由三个复选框决定，默认全关：**Allow remote shell**
+   本机开放什么由四个复选框决定，默认全关：**Allow remote shell**
    （远程命令）、**Allow remote file access**（file root 下文件）、
-   **Share this screen**（分享屏幕）。file root 的绝对路径会显示在
+   **Share this screen**（分享屏幕）、**剪贴板文本同步 Clipboard**
+   （允许操作端与本机双向同步文本剪贴板，对方也要开启）。file root 的绝对路径会显示在
    输入框下面，确认共享的正是你想共享的目录。
    **Start client** also connects this machine as a tunnel client.
    The Forwards card shows all four lists up front: TCP forwards,
@@ -59,9 +60,11 @@ cross-compiled and has not been run-tested on real Windows.
    bytes/second (empty or 0 = unlimited). The server dashboard is
    enabled server-side with `--dashboard` (default
    http://127.0.0.1:7500, read-only). What operators may do here is set by
-   three checkboxes, all off by default: **Allow remote shell**,
-   **Allow remote file access** (under the file root), and
-   **Share this screen**. The file root's absolute path is shown
+   four checkboxes, all off by default: **Allow remote shell**,
+   **Allow remote file access** (under the file root),
+   **Share this screen**, and **Clipboard** text sync (lets an
+   operator sync text clipboard with this machine both ways; the
+   operator must also turn it on). The file root's absolute path is shown
    under its field so you can confirm exactly what is shared.
 4. 标签页：
    - **Shell**：在选中客户端上跑命令，看输出和退出码；可设超时，
@@ -76,7 +79,12 @@ cross-compiled and has not been run-tested on real Windows.
      键盘（含 Ctrl/Alt/Shift、标点、Tab/Escape）、鼠标左右中键、拖动、
      滚轮都会发给远端；点别处或切走窗口会自动释放按住的键。
      fps/quality/format 改动对下一个桌面会话生效。远端须开启屏幕
-     分享（GUI 勾选或客户端 `--desktop`）。
+     分享（GUI 勾选或客户端 `--desktop`）。Desktop 页还有
+     **剪贴板同步**开关（默认关，与桌面会话独立）：选中客户端须开启
+     剪贴板同步（GUI 勾选或 `--clipboard`），打开后两边复制的文本
+     互相同步（上限 64 KiB），开关旁显示状态与字节数；开启时已有
+     的剪贴板内容不推送，重新复制一次才同步。剪贴板可能含密码，
+     只在信任的两端开启、用完关掉。
      Watch the selected client's screen; click the picture to focus
      it (blue ring), then keyboard (including Ctrl/Alt/Shift,
      punctuation, Tab/Escape), all mouse buttons, dragging and the
@@ -84,6 +92,14 @@ cross-compiled and has not been run-tested on real Windows.
      windows releases any held keys. fps/quality/format changes
      apply to the next desktop session. The remote client must have
      screen sharing enabled (the GUI checkbox or `--desktop`).
+     The Desktop tab also has a **Clipboard sync** switch (off by
+     default, independent of the desktop session): the selected
+     client must have clipboard sync enabled (the GUI checkbox or
+     `--clipboard`); once on, text copied on either side syncs to
+     the other (64 KiB cap), with status and byte counts beside
+     the switch. Existing clipboard content is not pushed on
+     enable; copy it again to sync it. Clipboards hold passwords —
+     enable only between ends you trust and turn it off when done.
 
 ## TLS 加密与服务器身份 / TLS
 

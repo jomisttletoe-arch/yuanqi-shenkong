@@ -76,6 +76,19 @@ class OperatorClient(
         fun onRgbFrame(seq: Int, width: Int, height: Int, rgb: ByteArray) {}
     }
 
+    /** Clipboard text sync sink. Callbacks come from the read thread. */
+    interface ClipboardListener {
+        /**
+         * The client answered / reported state. [enabled] true is the
+         * acknowledgement (or a notice while sync stays on, e.g. a
+         * dropped oversize text); false means sync is off (refused,
+         * stopped, or the client went away).
+         */
+        fun onState(enabled: Boolean, message: String)
+        /** Text copied on the client. Never log the content. */
+        fun onText(data: ByteArray)
+    }
+
     /** Frame-byte counters for the traffic graph (decrypted, headers included). */
     val traffic = TrafficMeter()
 
@@ -122,6 +135,9 @@ class OperatorClient(
 
     /** Diff reconstruction state, by session id. */
     private val desktopDiffDecoders = ConcurrentHashMap<Int, DiffDecoder>()
+
+    /** Live clipboard sync listeners, by session id. */
+    private val clipboardListeners = ConcurrentHashMap<Int, ClipboardListener>()
 
     /** True while the operator connection is up. */
     fun isConnected(): Boolean = socket?.isConnected == true && socket?.isClosed == false
@@ -187,6 +203,7 @@ class OperatorClient(
         closeQuietly(socket)
         socket = null
         out = null
+        clipboardListeners.clear()
         failAllPending(IOException("operator disconnected"))
     }
 
@@ -468,6 +485,50 @@ class OperatorClient(
         }
     }
 
+    // -- clipboard ----------------------------------------------------------
+
+    /**
+     * Start clipboard text sync with client [clientId]. Returns the
+     * session id; the client's answer arrives on [listener]. Sync is
+     * opt-in at both ends: a client whose owner did not enable it
+     * refuses with onState(false, ...). Nothing is read or sent by
+     * this class on its own — the caller owns the system clipboard
+     * and only calls [sendClipboardText] while its switch is on.
+     */
+    @Throws(IOException::class)
+    fun startClipboardSync(clientId: Int, listener: ClipboardListener): Int {
+        ensureConnected()
+        val sessionId = nextId.getAndIncrement()
+        clipboardListeners[sessionId] = listener
+        try {
+            send(Frame.ClipboardSyncStart(sessionId, clientId))
+        } catch (e: IOException) {
+            clipboardListeners.remove(sessionId)
+            throw e
+        }
+        return sessionId
+    }
+
+    /** Send text copied on this phone to the synced client. */
+    @Throws(IOException::class)
+    fun sendClipboardText(sessionId: Int, text: String) {
+        ensureConnected()
+        val data = text.toByteArray(Charsets.UTF_8)
+        if (data.size > MAX_CLIPBOARD_TEXT) {
+            throw IOException("clipboard text exceeds the 64 KiB cap")
+        }
+        send(Frame.ClipboardSet(sessionId, data))
+    }
+
+    /** Stop a clipboard sync session started by [startClipboardSync]. */
+    fun stopClipboardSync(sessionId: Int) {
+        clipboardListeners.remove(sessionId)
+        try {
+            send(Frame.ClipboardSyncState(sessionId, false, ""))
+        } catch (ignored: IOException) {
+        }
+    }
+
     // -- internals ----------------------------------------------------------
 
     private fun ensureConnected() {
@@ -581,6 +642,16 @@ class OperatorClient(
                 desktopListeners.remove(frame.sessionId)
                 desktopLastSeq.remove(frame.sessionId)
                 desktopDiffDecoders.remove(frame.sessionId)
+            }
+            is Frame.ClipboardSyncState -> {
+                val listener = clipboardListeners[frame.sessionId]
+                if (!frame.enabled) {
+                    clipboardListeners.remove(frame.sessionId)
+                }
+                listener?.onState(frame.enabled, frame.message)
+            }
+            is Frame.ClipboardSet -> {
+                clipboardListeners[frame.sessionId]?.onText(frame.data)
             }
             else -> { /* tunnel-only or unknown frame; ignore */ }
         }

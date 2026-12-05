@@ -1158,3 +1158,37 @@ reconstructed PNG. Keyboard/mouse injection unchanged.
   VM; the 5 fps default is comfortable, 30 fps on noisy content
   will drop frames (latest-frame policy + keyframe recovery
   apply) rather than queue stale pictures.
+
+## Clipboard text sync (iteration item 2)
+
+Verified 2026-12-05 on Linux x86_64 (this VM).
+
+- `cargo test --release --workspace`: 192 passed, 0 failed
+  (GUI 32, core lib 123, e2e: breadth 9, clipboard 2, mtls 6,
+  operator 10, tls 6, tunnel 4). New coverage: protocol
+  round-trip/strict-decode/caps + redacted Debug (3), sync
+  engine (10: off never touches clipboard, baseline on enable,
+  oversize dropped once, echo suppression, invalid UTF-8,
+  two-endpoint round trip, failed-write no-echo, watcher),
+  e2e over real TLS with an injected in-memory clipboard
+  (refusal when the client switch is off with zero clipboard
+  reads/writes; round trip both ways, no echo, oversize notice,
+  stop ends sends).
+- `cargo clippy --release --workspace --all-targets -- -D warnings`:
+  clean. `rustfmt --edition 2021 --check tests/common/mod.rs
+  tests/e2e_*.rs examples/bench.rs`: clean.
+- Windows: `cargo check --release --workspace --all-targets
+  --target x86_64-pc-windows-gnu` passes (Win32 clipboard FFI
+  included); local link not possible (no MinGW linker on this
+  VM), CI windows-gnu job links CLI + GUI. Not run on real
+  Windows.
+- Linux X11 clipboard verified for real under Xvfb: two
+  `SystemClipboard` backends exchanged text both ways
+  (selection ownership transfer, UTF8_STRING, empty text)
+  via a throwaway example, since removed.
+- Android: pure-Kotlin core (incl. clipboard frames in
+  `Protocol.kt` and `OperatorClient` clipboard API) compiles
+  with standalone kotlinc 1.9.24. No APK built, no device run;
+  `DesktopFragment` clipboard switch is source-level only.
+  Manifest still declares only `INTERNET` (clipboard needs no
+  permission).

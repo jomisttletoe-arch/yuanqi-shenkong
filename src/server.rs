@@ -88,6 +88,8 @@ pub const MAX_SHELL_PER_CLIENT: usize = 8;
 pub const MAX_FILE_PER_CLIENT: usize = 8;
 /// Per-client concurrent desktop sessions cap.
 pub const MAX_DESKTOP_PER_CLIENT: usize = 4;
+/// Per-client concurrent clipboard sync sessions cap.
+pub const MAX_CLIPBOARD_PER_CLIENT: usize = 4;
 /// Pending operator requests expire after this long without activity.
 pub const PENDING_TTL: Duration = Duration::from_secs(120);
 /// A control connection with no inbound frame for this long is closed.
@@ -652,6 +654,7 @@ enum PendingKind {
     FileGet,
     FilePut,
     Desktop,
+    Clipboard,
 }
 
 impl PendingKind {
@@ -677,6 +680,8 @@ struct OperatorState {
     uploads: StdMutex<HashMap<u32, (Arc<Session>, u32)>>,
     /// original session_id -> (target session, wire session_id)
     desktop_sessions: StdMutex<HashMap<u32, (Arc<Session>, u32)>>,
+    /// original session_id -> (target session, wire session_id)
+    clipboard_sessions: StdMutex<HashMap<u32, (Arc<Session>, u32)>>,
 }
 
 impl OperatorState {
@@ -688,6 +693,12 @@ impl OperatorState {
     }
     fn remove_desktop(&self, original_id: u32) {
         self.desktop_sessions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&original_id);
+    }
+    fn remove_clipboard(&self, original_id: u32) {
+        self.clipboard_sessions
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(&original_id);
@@ -1064,6 +1075,7 @@ fn cleanup_operator_routing(kind: PendingKind, entry: &PendingEntry) {
     match kind {
         PendingKind::FilePut => entry.operator_state.remove_upload(entry.original_id),
         PendingKind::Desktop => entry.operator_state.remove_desktop(entry.original_id),
+        PendingKind::Clipboard => entry.operator_state.remove_clipboard(entry.original_id),
         _ => {}
     }
 }
@@ -1112,6 +1124,11 @@ fn pending_error_frame(
         }
         PendingKind::Desktop => Frame::DesktopStop {
             session_id: original_id,
+        },
+        PendingKind::Clipboard => Frame::ClipboardSyncState {
+            session_id: original_id,
+            enabled: false,
+            message,
         },
     }
 }
@@ -1197,20 +1214,24 @@ impl Hub {
     async fn sweep_operator(&self, operator_id: u32) {
         let clients: Vec<Arc<Session>> = self.clients.lock().await.values().cloned().collect();
         for session in clients {
-            let desktop_wire_ids: Vec<u32> = {
+            let (desktop_wire_ids, clipboard_wire_ids): (Vec<u32>, Vec<u32>) = {
                 let mut pending = session.pending.lock().await;
                 let mut stops = Vec::new();
+                let mut clipboard_stops = Vec::new();
                 pending.retain(|(op, kind, wire), _| {
                     if *op == operator_id {
                         if *kind == PendingKind::Desktop {
                             stops.push(*wire);
+                        }
+                        if *kind == PendingKind::Clipboard {
+                            clipboard_stops.push(*wire);
                         }
                         false
                     } else {
                         true
                     }
                 });
-                stops
+                (stops, clipboard_stops)
             };
             for wire_id in desktop_wire_ids {
                 let tx = session.tx.clone();
@@ -1229,6 +1250,25 @@ impl Hub {
                     session.id
                 );
             }
+            for wire_id in clipboard_wire_ids {
+                let tx = session.tx.clone();
+                tokio::spawn(async move {
+                    let _ = timeout(
+                        Duration::from_secs(2),
+                        tx.send_control(Frame::ClipboardSyncState {
+                            session_id: wire_id,
+                            enabled: false,
+                            message: String::new(),
+                        }),
+                    )
+                    .await;
+                });
+                tracing::info!(
+                    "clipboard sync session {} on client {} stopped (operator disconnected)",
+                    wire_id,
+                    session.id
+                );
+            }
         }
     }
 
@@ -1241,7 +1281,13 @@ impl Hub {
                 let now = Instant::now();
                 let keys: Vec<PendingKey> = pending
                     .iter()
-                    .filter(|(_, e)| now.duration_since(e.last_activity) > PENDING_TTL)
+                    // Clipboard sync is a long-lived session like
+                    // desktop, but may sit idle for hours between
+                    // copies; it ends on disconnect/stop, not TTL.
+                    .filter(|((_, kind, _), e)| {
+                        *kind != PendingKind::Clipboard
+                            && now.duration_since(e.last_activity) > PENDING_TTL
+                    })
                     .map(|(k, _)| *k)
                     .collect();
                 keys.into_iter()
@@ -1801,7 +1847,9 @@ fn rewrite_id(frame: &mut Frame, original_id: u32) {
         | Frame::ShellExit { session_id, .. }
         | Frame::DesktopStartAck { session_id, .. }
         | Frame::DesktopFrame { session_id, .. }
-        | Frame::DesktopStop { session_id } => *session_id = original_id,
+        | Frame::DesktopStop { session_id }
+        | Frame::ClipboardSyncState { session_id, .. }
+        | Frame::ClipboardSet { session_id, .. } => *session_id = original_id,
         Frame::FileListResult { request_id, .. }
         | Frame::FileGetMeta { request_id, .. }
         | Frame::FileData { request_id, .. }
@@ -1869,6 +1917,7 @@ async fn relay_to_operator(
             | Frame::FileResult { .. }
             | Frame::DesktopStartAck { ok: false, .. }
             | Frame::DesktopStop { .. }
+            | Frame::ClipboardSyncState { enabled: false, .. }
     );
     if terminal_cleanup {
         cleanup_operator_routing(kind, &entry);
@@ -2440,6 +2489,36 @@ async fn run_tunnel_loop(
                     session_id,
                     Frame::DesktopStop { session_id },
                     true,
+                )
+                .await;
+            }
+            Frame::ClipboardSyncState {
+                session_id,
+                enabled,
+                message,
+            } => {
+                // enabled=false is terminal (refused / failed);
+                // enabled=true is the ack or a drop notice.
+                relay_to_operator(
+                    &session,
+                    &[PendingKind::Clipboard],
+                    session_id,
+                    Frame::ClipboardSyncState {
+                        session_id,
+                        enabled,
+                        message: trunc_msg(&message),
+                    },
+                    !enabled,
+                )
+                .await;
+            }
+            Frame::ClipboardSet { session_id, data } => {
+                relay_to_operator(
+                    &session,
+                    &[PendingKind::Clipboard],
+                    session_id,
+                    Frame::ClipboardSet { session_id, data },
+                    false,
                 )
                 .await;
             }
@@ -3855,12 +3934,14 @@ async fn start_pending(
             .filter(|(_, k, _)| match kind {
                 PendingKind::Shell => *k == PendingKind::Shell,
                 PendingKind::Desktop => *k == PendingKind::Desktop,
+                PendingKind::Clipboard => *k == PendingKind::Clipboard,
                 _ => k.is_file(),
             })
             .count();
         let cap = match kind {
             PendingKind::Shell => MAX_SHELL_PER_CLIENT,
             PendingKind::Desktop => MAX_DESKTOP_PER_CLIENT,
+            PendingKind::Clipboard => MAX_CLIPBOARD_PER_CLIENT,
             _ => MAX_FILE_PER_CLIENT,
         };
         if count >= cap {
@@ -4390,6 +4471,132 @@ async fn run_operator_loop(
                         session_id,
                         session.id
                     );
+                }
+            }
+            Frame::ClipboardSyncStart {
+                session_id,
+                client_id,
+            } => match hub.get(client_id).await {
+                None => {
+                    send_operator(
+                        &tx,
+                        Frame::ClipboardSyncState {
+                            session_id,
+                            enabled: false,
+                            message: format!("no connected client with id {}", client_id),
+                        },
+                    )
+                    .await;
+                }
+                Some(session) => {
+                    tracing::info!(
+                        "operator {} starts clipboard sync on client {} (session {})",
+                        peer,
+                        client_id,
+                        session_id
+                    );
+                    let result = start_pending(
+                        &session,
+                        PendingKind::Clipboard,
+                        operator_id,
+                        &tx,
+                        &op_state,
+                        session_id,
+                        |wire_id| Frame::ClipboardSyncState {
+                            session_id: wire_id,
+                            enabled: true,
+                            message: String::new(),
+                        },
+                    )
+                    .await;
+                    match result {
+                        Ok(wire_id) => {
+                            op_state
+                                .clipboard_sessions
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .insert(session_id, (session, wire_id));
+                        }
+                        Err(message) => {
+                            send_operator(
+                                &tx,
+                                Frame::ClipboardSyncState {
+                                    session_id,
+                                    enabled: false,
+                                    message: trunc_msg(&message),
+                                },
+                            )
+                            .await;
+                        }
+                    }
+                }
+            },
+            Frame::ClipboardSyncState {
+                session_id,
+                enabled,
+                ..
+            } => {
+                if enabled {
+                    // Enabling goes through ClipboardSyncStart so
+                    // the server can allocate routing state; a
+                    // bare enabled=true has nowhere to go.
+                    tracing::info!(
+                        "operator {} sent clipboard enable without start (session {}); ignored",
+                        peer,
+                        session_id
+                    );
+                } else {
+                    let target = op_state
+                        .clipboard_sessions
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .remove(&session_id);
+                    if let Some((session, wire_id)) = target {
+                        session.pending.lock().await.retain(|(_, k, wire), _| {
+                            !(*k == PendingKind::Clipboard && *wire == wire_id)
+                        });
+                        let client_tx = session.tx.clone();
+                        tokio::spawn(async move {
+                            let _ = timeout(
+                                Duration::from_secs(2),
+                                client_tx.send_control(Frame::ClipboardSyncState {
+                                    session_id: wire_id,
+                                    enabled: false,
+                                    message: String::new(),
+                                }),
+                            )
+                            .await;
+                        });
+                        tracing::info!(
+                            "operator {} stops clipboard sync session {} on client {}",
+                            peer,
+                            session_id,
+                            session.id
+                        );
+                    }
+                }
+            }
+            Frame::ClipboardSet { session_id, data } => {
+                let target = op_state
+                    .clipboard_sessions
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get(&session_id)
+                    .cloned();
+                if let Some((session, wire_id)) = target {
+                    touch_pending(&session, PendingKind::Clipboard, wire_id).await;
+                    // Control channel: clipboard text must stay
+                    // ordered with the state frames around it.
+                    // Bounded wait; a wedged client drops this
+                    // update, the next copy supersedes it.
+                    let _ = timeout(
+                        Duration::from_secs(5),
+                        session.tx.send_control(Frame::ClipboardSet {
+                            session_id: wire_id,
+                            data,
+                        }),
+                    )
+                    .await;
                 }
             }
             Frame::Ping => {

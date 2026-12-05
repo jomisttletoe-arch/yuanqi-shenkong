@@ -57,7 +57,7 @@ jobs:
         # repo-wide; reformatting them would bury real changes in
         # churn. New code under tests/ and examples/ is kept
         # rustfmt-clean and checked here.
-        run: rustfmt --edition 2021 --check tests/common/mod.rs tests/e2e_tunnel.rs tests/e2e_operator.rs tests/e2e_tls.rs tests/e2e_breadth.rs examples/bench.rs
+        run: rustfmt --edition 2021 --check tests/common/mod.rs tests/e2e_tunnel.rs tests/e2e_operator.rs tests/e2e_tls.rs tests/e2e_breadth.rs tests/e2e_mtls.rs tests/e2e_clipboard.rs examples/bench.rs
 
       - name: Clippy (warnings are errors)
         run: cargo clippy --release --workspace --all-targets -- -D warnings

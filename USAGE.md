@@ -195,9 +195,9 @@ office-pc = [9000]
 
 Firewall note: the control port (e.g. 7000) must be reachable by clients and operators, and so must every forwarded public port. Control connections are TLS-encrypted, the server identity is confirmed by fingerprint pin or CA verification, and the token is still required — but TLS does not replace a firewall and access controls, so still expose the control port only to sources that need it. A forwarded public port exposes the local service itself; that service's own protocol (plain HTTP, say) does not become secure because the tunnel is encrypted.
 
-服务端日志每行记录一个事件（客户端连接、鉴权结果、转发状态、每次操作请求）。日志不记录 token、shell 命令文本、文件内容或桌面帧内容。需要更详细的信息可设置环境变量 `RUST_LOG=debug`。
+服务端日志每行记录一个事件（客户端连接、鉴权结果、转发状态、每次操作请求）。日志不记录 token、shell 命令文本、文件内容、桌面帧内容或剪贴板文本（剪贴板只记字节数）。需要更详细的信息可设置环境变量 `RUST_LOG=debug`。
 
-The server logs one line per event (client connections, auth results, forward status, every operator request). Logs never contain tokens, shell command text, file contents, or desktop frame contents. Set `RUST_LOG=debug` for more detail.
+The server logs one line per event (client connections, auth results, forward status, every operator request). Logs never contain tokens, shell command text, file contents, desktop frame contents, or clipboard text (clipboard activity logs byte counts only). Set `RUST_LOG=debug` for more detail.
 
 ### 鉴权限速与连接上限 · Auth Rate Limiting and Connection Caps
 
@@ -388,17 +388,19 @@ Forwarded streams support TCP half-close: a sender that shuts down its write sid
 
 ### 远程控制开关（默认全关）· Remote-Control Switches (All Off by Default)
 
-远程 shell、文件访问、远程桌面在客户端默认全部关闭，各自独立开启。只想转发端口就一个都别开，操作端对这台机器就什么远程功能都用不了。
+远程 shell、文件访问、远程桌面、剪贴板同步在客户端默认全部关闭，各自独立开启。只想转发端口就一个都别开，操作端对这台机器就什么远程功能都用不了。
 
-Remote shell, file access, and remote desktop are all off by default on the client and are enabled independently. If you only want port forwarding, enable none of them and operators get no remote-control surface on this machine at all.
+Remote shell, file access, remote desktop, and clipboard sync are all off by default on the client and are enabled independently. If you only want port forwarding, enable none of them and operators get no remote-control surface on this machine at all.
 
 - `--enable-shell`：允许操作端在这台机器上执行命令。没开时 shell 请求被立即拒绝，操作端看到拒绝原因，命令以非零状态退出（退出码 1），不会挂起。
 - `--enable-files`：允许操作端列目录、下载、上传（限定在文件根目录内）。没开时这些请求被立即拒绝并说明原因。
 - `--desktop`：允许操作端看屏幕、发键盘鼠标（见下）。
+- `--clipboard`：允许操作端与这台机器双向同步文本剪贴板（见下「剪贴板同步开关」）。没开时同步请求被立即拒绝，剪贴板不会被读也不会被写。
 
 - `--enable-shell`: allow operators to run commands on this machine. Without it, a shell request is refused immediately; the operator sees the reason and the command exits non-zero (exit code 1) and never hangs.
 - `--enable-files`: allow operators to list, download, and upload (confined to the file root). Without it, those requests are refused immediately with a reason.
 - `--desktop`: allow operators to watch the screen and send keyboard/mouse input (see below).
+- `--clipboard`: allow an operator to sync text clipboard both ways with this machine (see "Clipboard Sync Switch" below). Without it, a sync request is refused immediately and the clipboard is neither read nor written.
 
 ```sh
 yuanqi-shenkong client --server YOUR-SERVER:7000 --token YOUR-SECRET-TOKEN \
@@ -422,6 +424,35 @@ yuanqi-shenkong client --server YOUR-SERVER:7000 --token YOUR-SECRET-TOKEN \
 Linux 上远程桌面需要 X11 与 libXtst（桌面系统一般自带；最小化系统可用 `apt install libxtst6`）。没有显示设备（无 X server、无 Xvfb）的机器上，客户端会拒绝桌面会话并说明原因。
 
 On Linux, remote desktop needs X11 and libXtst (present on most desktop systems; on a minimal system, `apt install libxtst6`). On a machine with no display (no X server, no Xvfb), the client refuses the desktop session with a reason.
+
+### 剪贴板同步开关 · Clipboard Sync Switch
+
+文本剪贴板可以双向同步：一台机器上复制，另一台直接粘贴。它是独立会话，不依赖远程桌面——不开 `--desktop` 也能用。两端都要显式开启，默认全关；没开启时程序不读、不写剪贴板，也不发任何剪贴板帧。
+
+Text clipboard can sync both ways: copy on one machine, paste on the other. It is its own session and does not depend on remote desktop — it works without `--desktop`. Both ends must explicitly opt in; everything is off by default, and while off the program never reads or writes the clipboard and sends no clipboard frames.
+
+客户端主人一侧（被同步的那台机器）启动时加 `--clipboard`，或配置文件 `[client]` 里写 `clipboard = true`，或在图形界面「本机客户端」卡里勾选。改这个开关需要重启客户端，配置热重载不接受它。操作端一侧（发起同步的那台）在桌面图形界面 Desktop 页打开「剪贴板同步」开关（先连接操作端、选中目标客户端），或在安卓应用桌面页打开同名开关；开关旁的状态提示会显示等待确认、已开启、已发送/已收到字节数、被拒绝或丢弃的原因。命令行没有剪贴板子命令：同步要常驻盯着本机剪贴板，图形界面和安卓应用才是入口。
+
+On the client-owner side (the machine being synced), start the client with `--clipboard`, set `clipboard = true` under `[client]`, or tick it in the GUI's This machine card. Changing this switch needs a client restart; config hot reload rejects it. On the operator side (the machine starting the sync), turn on the Clipboard sync switch on the GUI's Desktop tab (connect as operator and select the target client first) or the same switch on the Android app's Desktop tab; the status line beside it shows waiting-for-confirmation, on, bytes sent/received, and refusal or drop reasons. There is no CLI clipboard subcommand: sync has to watch the local clipboard continuously, so the GUI and the Android app are the entry points.
+
+```sh
+yuanqi-shenkong client --server YOUR-SERVER:7000 --token YOUR-SECRET-TOKEN \
+  --name my-laptop --clipboard
+```
+
+- **开启时不推送已有内容**：打开开关只是把当前剪贴板记为基准，之后新复制的文本才同步。想发已复制的内容，开启后再复制一次。
+- **上限 64 KiB**（UTF-8 字节数，不是字符数）。超限或不是有效 UTF-8 的文本整段丢弃并在状态提示里说明，绝不截断、绝不断连。空文本合法，会清空对方剪贴板；复制图片等非文本内容不同步，也不会清空对方。
+- **防回环**：从对方写入的文本不会再回发。
+- **平台**：Linux 走 X11 的 CLIPBOARD selection，需要 X server 或 Xvfb；纯 Wayland 会话下开启会被拒绝并说明原因。Windows 走系统剪贴板。安卓走 ClipboardManager，安卓只允许前台应用读剪贴板，所以同步在应用在前台时工作，退到后台就暂停。每台客户端最多同时 4 个剪贴板同步会话。
+- **旧版本**：剪贴板帧是新帧类型，旧端忽略不断连；操作端等不到确认会在约 10 秒后提示对方版本可能不支持。服务端也要是新版才能路由剪贴板会话。被拒绝时先核对：目标客户端启动时加了 `--clipboard` 没有，服务端是不是新版。
+- **安全**：剪贴板里可能有密码。只在信任的操作端/客户端之间开启，用完关掉。日志与状态提示只记字节数和原因，绝不记录文本内容。
+
+- **Enabling does not push existing content**: turning the switch on only baselines the current clipboard; text copied afterwards is what syncs. To send what you already copied, copy it again after switching on.
+- **64 KiB cap** (UTF-8 bytes, not characters). Oversize or invalid-UTF-8 text is dropped whole with the reason in the status line — never truncated, never a disconnect. Empty text is valid and clears the peer's clipboard; copying an image or other non-text syncs nothing and does not clear the peer.
+- **Loop suppression**: text written from the peer is never sent back.
+- **Platforms**: Linux uses the X11 CLIPBOARD selection and needs an X server or Xvfb; in a pure Wayland session, enabling is refused with a reason. Windows uses the system clipboard. Android uses ClipboardManager, and Android only lets a foreground app read the clipboard, so sync works while the app is in front and pauses in the background. At most 4 clipboard sync sessions per client at once.
+- **Old versions**: clipboard frames are a new frame type; an old peer ignores them and stays connected, and the operator reports after about 10 seconds without an acknowledgement that the peer version may not support it. The server must also be a new build to route clipboard sessions. When refused, check first: was the target client started with `--clipboard`, and is the server a new build?
+- **Security**: clipboards hold passwords. Enable sync only between operators and clients you trust, and turn it off when done. Logs and status lines record byte counts and reasons only, never the text.
 
 ### 断线重连 · Auto-Reconnect
 
@@ -453,6 +484,7 @@ desktop = true            # 是否共享屏幕（默认 false） / share the scr
 desktop_fps = 5
 desktop_quality = 70
 desktop_format = "diff"
+clipboard = false         # 剪贴板文本同步开关（默认 false，操作端也要开启） / clipboard text sync opt-in (default false; operator must also turn it on)
 # tls_fingerprint = "SHA256:..."  # 可选 预期服务端指纹，精确匹配才连 / optional expected server fingerprint, exact match only
 # tls_known_hosts = "path/to/known_hosts.toml"  # 可选 pin保存文件 / optional pin store
 # tls_ca_cert = "path/to/ca.pem"  # 可选 自定义CA，严格校验不兜底 / optional custom CA, strict, no fallback
@@ -467,9 +499,9 @@ The config file holds your token — never commit it to a repository and never s
 
 ### 每台客户端的资源上限 · Per-Client Resource Caps
 
-内置上限，超出的请求会被拒绝并说明原因：转发 64 条（TCP+UDP+域名合计）、并发流 512 条、并发 shell 8 个、并发文件传输 8 个、桌面会话 4 个。待处理的操作请求 120 秒过期。慢消费者不会让内存无限增长：转发/文件/shell 数据在队列满时暂停读取来源；中继路径队列满时关闭那一条流或传输并记日志，控制通道不受影响；桌面只保留最新一帧，旧帧直接丢弃。
+内置上限，超出的请求会被拒绝并说明原因：转发 64 条（TCP+UDP+域名合计）、并发流 512 条、并发 shell 8 个、并发文件传输 8 个、桌面会话 4 个、剪贴板同步会话 4 个。待处理的操作请求 120 秒过期（剪贴板同步会话是长会话，不受此限）。慢消费者不会让内存无限增长：转发/文件/shell 数据在队列满时暂停读取来源；中继路径队列满时关闭那一条流或传输并记日志，控制通道不受影响；桌面只保留最新一帧，旧帧直接丢弃。
 
-Built-in caps; requests beyond them are refused with a reason: 64 forwards (TCP+UDP+domains combined), 512 concurrent streams, 8 concurrent shell runs, 8 concurrent file transfers, 4 desktop sessions. Pending operator requests expire after 120 seconds. A slow consumer cannot grow memory without bound: forward/file/shell producers pause reading their source when the queue is full; on relay paths a full queue closes that one stream or transfer and logs it, leaving the control channel unaffected; desktop keeps only the latest frame and drops stale ones.
+Built-in caps; requests beyond them are refused with a reason: 64 forwards (TCP+UDP+domains combined), 512 concurrent streams, 8 concurrent shell runs, 8 concurrent file transfers, 4 desktop sessions, 4 clipboard sync sessions. Pending operator requests expire after 120 seconds (clipboard sync sessions are long-lived and exempt). A slow consumer cannot grow memory without bound: forward/file/shell producers pause reading their source when the queue is full; on relay paths a full queue closes that one stream or transfer and logs it, leaving the control channel unaffected; desktop keeps only the latest frame and drops stale ones.
 
 ## 隧道广度：UDP、域名路由、热重载、限速、仪表盘 · Tunnel Breadth: UDP, Domain Routing, Hot Reload, Rate Limits, Dashboard
 
@@ -755,11 +787,11 @@ The GUI has two separate token fields: **Client token** (used when this machine 
 
 1. 在左侧“连接”卡填 Server（`host:port`，如 `YOUR-SERVER:7000`）、Operator token 和 Client token。Operator token 用于控制别的机器，Client token 用于本机被连接；两个 token 必须不同。点连接操作端按钮后，顶部状态药丸会显示连接结果；服务端没配置操作端 token、或这里填的是客户端 token，都会被拒绝并在界面上显示错误。
 2. 左侧 **Clients** 列表会显示当前已连接的客户端，点一个选中它，后面的 Shell / Files / Desktop 都作用在选中的这台上。目标客户端没开启对应功能（shell / files / desktop）时，请求会被拒绝并在界面上说明原因。
-3. **启动本机客户端 Start client** 把本机也作为客户端连上去：用 Client token 登录，按左侧 Forwards 卡转发：卡片里四组列表都在明面上——TCP 转发、UDP 转发（格式与命令行 `--forward` / `--udp-forward` 相同）、HTTP 域名、HTTPS 域名（`域名:本机地址:本机端口`，需服务端先开网关端口），外加客户端自限速输入（字节/秒，空或 0 不限）；改完后重启本机客户端生效。卡片下方有仪表盘提示：仪表盘在服务端用 `--dashboard` 开启，默认 http://127.0.0.1:7500 只读查看。本机是否允许别人远程 shell / 传文件 / 看屏幕，由“本机客户端”卡里三个默认关闭的开关决定（shell、files、desktop，与命令行的 `--enable-shell` / `--enable-files` / `--desktop` 对应），开启时会显示提醒。这样同一台机器既能当操作端看别人，也能被别人连。
+3. **启动本机客户端 Start client** 把本机也作为客户端连上去：用 Client token 登录，按左侧 Forwards 卡转发：卡片里四组列表都在明面上——TCP 转发、UDP 转发（格式与命令行 `--forward` / `--udp-forward` 相同）、HTTP 域名、HTTPS 域名（`域名:本机地址:本机端口`，需服务端先开网关端口），外加客户端自限速输入（字节/秒，空或 0 不限）；改完后重启本机客户端生效。卡片下方有仪表盘提示：仪表盘在服务端用 `--dashboard` 开启，默认 http://127.0.0.1:7500 只读查看。本机是否允许别人远程 shell / 传文件 / 看屏幕 / 同步剪贴板，由“本机客户端”卡里四个默认关闭的开关决定（shell、files、desktop、clipboard，与命令行的 `--enable-shell` / `--enable-files` / `--desktop` / `--clipboard` 对应），开启时会显示提醒。这样同一台机器既能当操作端看别人，也能被别人连。
 
 1. In the Connection card on the left, enter the Server (`host:port`, e.g. `YOUR-SERVER:7000`), Operator token, and Client token. The operator token controls other machines; the client token is for this machine being connected to; they must differ. After connecting as operator, the header status pills show the result. If the server has no operator token configured, or you entered the client token here, the connection is rejected and the error is shown in the UI.
 2. The **Clients** list on the left shows the currently connected clients; click one to select it. Shell / Files / Desktop then act on the selected machine. If the target client has not enabled the matching feature (shell / files / desktop), the request is refused with the reason shown in the UI.
-3. **Start client** also connects this machine as a tunnel client: it logs in with the Client token and forwards what the Forwards card on the left lists — all four lists are up front: TCP forwards and UDP forwards (same format as CLI `--forward` / `--udp-forward`), HTTP domains and HTTPS domains (`domain:local-host:local-port`, server gateway must be enabled), plus a client self rate-limit field (bytes/second, empty or 0 = unlimited); restart this-machine client after changing them. A hint under the card notes the dashboard: enabled server-side with `--dashboard`, read-only at http://127.0.0.1:7500 by default. Whether others may run shell commands, transfer files, or watch this machine's screen is controlled by three switches in the This machine card — shell, files, desktop, matching the CLI's `--enable-shell` / `--enable-files` / `--desktop` — all off by default, with a warning shown when enabled. One machine can thus operate others and be operated at the same time.
+3. **Start client** also connects this machine as a tunnel client: it logs in with the Client token and forwards what the Forwards card on the left lists — all four lists are up front: TCP forwards and UDP forwards (same format as CLI `--forward` / `--udp-forward`), HTTP domains and HTTPS domains (`domain:local-host:local-port`, server gateway must be enabled), plus a client self rate-limit field (bytes/second, empty or 0 = unlimited); restart this-machine client after changing them. A hint under the card notes the dashboard: enabled server-side with `--dashboard`, read-only at http://127.0.0.1:7500 by default. Whether others may run shell commands, transfer files, watch this machine's screen, or sync its clipboard is controlled by four switches in the This machine card — shell, files, desktop, clipboard, matching the CLI's `--enable-shell` / `--enable-files` / `--desktop` / `--clipboard` — all off by default, with a warning shown when enabled. One machine can thus operate others and be operated at the same time.
 
 ### TLS 状态与首次连接确认 · TLS Status and First-Connection Confirmation
 
@@ -776,11 +808,11 @@ On first connection to a self-signed server, a modal shows the full fingerprint:
 
 - **Shell**：输入命令，在选中客户端上执行，输出和退出码直接显示在窗口里。选中客户端没开 `--enable-shell`（或图形界面里没勾 shell）时会显示拒绝原因。
 - **Files**：浏览选中客户端的文件（相对它的文件根目录），可以下载到本机、把本机文件上传上去。选中客户端没开 `--enable-files` 时会被拒绝并说明原因。上传下载同样做大小 + SHA-256 全程校验，先落临时文件、校验通过才改名，失败只删临时文件，不毁原有同名文件。
-- **Desktop**：实时看选中客户端的屏幕。点一下画面获得焦点后，鼠标点击和打字会发给远端。远端客户端必须用 `--desktop` 启动才分享屏幕；没开的会拒绝并说明原因。帧默认无损差分（diff，只传变化区域），也可切 JPEG/PNG 全帧，默认 5 fps；大面积噪声画面可切 JPEG 省带宽。
+- **Desktop**：实时看选中客户端的屏幕。点一下画面获得焦点后，鼠标点击和打字会发给远端。远端客户端必须用 `--desktop` 启动才分享屏幕；没开的会拒绝并说明原因。帧默认无损差分（diff，只传变化区域），也可切 JPEG/PNG 全帧，默认 5 fps；大面积噪声画面可切 JPEG 省带宽。Desktop 页还有「剪贴板同步」开关（默认关，与桌面会话独立，不看屏幕也能开）：目标客户端须用 `--clipboard` 启动，开启后两边复制的文本互相同步（上限 64 KiB），开关旁显示状态与字节数；开启时已有的剪贴板内容不推送，复制一次新的才同步。
 
 - **Shell**: type a command, run it on the selected client, and see the output and exit code right in the window. If the selected client has not enabled `--enable-shell` (or the shell checkbox in its GUI), the refusal reason is shown.
 - **Files**: browse the selected client's files (relative to its file root), download them here, or upload local files. If the selected client has not enabled `--enable-files`, requests are refused with a reason. Uploads and downloads are verified end to end (size + SHA-256) via a temp file renamed only after verification; a failed transfer deletes only the temp file and never destroys an existing file of the same name.
-- **Desktop**: watch the selected client's screen live. Click the picture to focus it, then mouse clicks and typing are sent to the remote machine. The remote client must have been started with `--desktop` to share; one without it refuses with a reason. Frames are lossless diff by default (changed rectangles only), switchable to full-frame JPEG/PNG, at 5 fps by default; switch to JPEG to save bandwidth on large noisy areas.
+- **Desktop**: watch the selected client's screen live. Click the picture to focus it, then mouse clicks and typing are sent to the remote machine. The remote client must have been started with `--desktop` to share; one without it refuses with a reason. Frames are lossless diff by default (changed rectangles only), switchable to full-frame JPEG/PNG, at 5 fps by default; switch to JPEG to save bandwidth on large noisy areas. The Desktop tab also has a Clipboard sync switch (off by default, independent of the desktop session — it works without watching the screen): the target client must have been started with `--clipboard`; once on, text copied on either side syncs to the other (64 KiB cap), with status and byte counts beside the switch. Existing clipboard content is not pushed on enable; copy something new to sync it.
 
 ### 设置文件 · Settings File
 
@@ -808,16 +840,17 @@ desktop_enabled = false
 desktop_fps = 5
 desktop_quality = 70
 desktop_format = "diff"
+clipboard_enabled = false
 shell = "auto"
 # tls_client_cert = "path/to/client-cert.pem" # mTLS客户端证书路径 / mTLS client certificate path
 # tls_client_key = "path/to/client-key.pem"   # mTLS客户端私钥路径 / mTLS client key path
 ```
 
-其中 `token` 是 Client token，`operator_token` 是 Operator token。旧版配置文件只有 `token` 一项时，操作端连接会回退用它——但服务端已拆分凭证，回退值若是客户端 token 会被拒绝，所以请把 `operator_token` 补上。`shell_enabled` / `files_enabled` / `desktop_enabled` 默认都是 `false`。
+其中 `token` 是 Client token，`operator_token` 是 Operator token。旧版配置文件只有 `token` 一项时，操作端连接会回退用它——但服务端已拆分凭证，回退值若是客户端 token 会被拒绝，所以请把 `operator_token` 补上。`shell_enabled` / `files_enabled` / `desktop_enabled` / `clipboard_enabled` 默认都是 `false`（`clipboard_enabled` 是本机作为客户端时是否允许剪贴板同步；操作端一侧的开关在 Desktop 页，每次手动打开、不保存）。
 
 仓库里 `gui/config.example.toml` 是占位示例，照着填自己的值；真实文件不要提交到任何仓库。
 
-Here `token` is the Client token and `operator_token` is the Operator token. An old config with only `token` falls back to it for operator connections — but with split server credentials that fallback is rejected if it holds the client token, so add `operator_token`. `shell_enabled` / `files_enabled` / `desktop_enabled` all default to `false`.
+Here `token` is the Client token and `operator_token` is the Operator token. An old config with only `token` falls back to it for operator connections — but with split server credentials that fallback is rejected if it holds the client token, so add `operator_token`. `shell_enabled` / `files_enabled` / `desktop_enabled` / `clipboard_enabled` all default to `false` (`clipboard_enabled` is whether this machine, as a client, allows clipboard sync; the operator-side switch is on the Desktop tab, turned on manually each time and not persisted).
 
 The repository's `gui/config.example.toml` is a placeholder example — fill in your own values, and never commit the real file.
 
@@ -857,7 +890,7 @@ The Connect screen has separate **client-token** and **operator-token** fields. 
 - **设备**：列出当前连在服务端上的客户端，点一台选中它，再一键进入终端、文件或桌面。
 - **终端**：在选中客户端上执行命令，可选 shell（`auto` / `sh` / `cmd` / `powershell`），stdout/stderr 流式显示，带退出码；目标未开启 shell 时明确显示拒绝原因。
 - **文件**：列选中客户端目录（相对其文件根目录），下载文件（大小 + SHA-256 校验），用系统文件选择器上传；目标未开启文件访问时明确拒绝。
-- **桌面**：看选中客户端的屏幕（对方须开启桌面共享）。默认无损差分（Diff），可切 JPEG/PNG 全帧；点按、拖动和输入框按键发送到远端。键位映射可切换 Linux X11 keysym / Windows 虚拟键码。
+- **桌面**：看选中客户端的屏幕（对方须开启桌面共享）。默认无损差分（Diff），可切 JPEG/PNG 全帧；点按、拖动和输入框按键发送到远端。键位映射可切换 Linux X11 keysym / Windows 虚拟键码。桌面页还有「剪贴板文本同步」开关（默认关，与看屏幕独立）：对方客户端须用 `--clipboard` 启动，开启后手机与对方复制的文本互相同步（上限 64 KiB，超限丢弃并提示），开关下显示状态；开启时已有的剪贴板内容不推送。安卓只允许前台应用读剪贴板，应用退到后台时同步暂停。剪贴板同步不需要任何新权限。
 
 The Connect tab has a TLS card showing TLS status and the server certificate's full fingerprint, with an expected-fingerprint field (if set, it must match exactly) and a forget button next to the saved fingerprint. The card also holds the mTLS client certificate: when the server has mutual TLS on, tap "import client certificate (.p12)", pick the file in the system file picker, and enter its password (leave empty if it has none). Convert a PEM pair to .p12 on a computer first: `openssl pkcs12 -export -inkey client-key.pem -in client-cert.pem -out client.p12`. After import the private key lives only in the device system key store, non-exportable, and the file password is not stored; the card shows the certificate subject, fingerprint, and expiry, and after connecting whether the server verified it. "Clear client certificate" removes it at any time. The certificate is a second factor; the token is still required. Import uses the system file picker and needs no new permission. First connection to a self-signed server pops a confirmation dialog: compare the fingerprint character by character with the server's startup log and confirm only on an exact match; confirming stores the pin and reconnects with pin verification, and the token is sent only on that connection. A mismatch against the saved pin shows a warning that can only be closed — no "connect anyway"; after confirming a legitimate server certificate rotation, forget the old pin and reconnect to re-confirm. When system-CA and hostname verification both pass (a public-CA certificate), it connects automatically with no dialog; for a private-CA certificate, use the expected fingerprint or first-use pin confirmation. The tunnel client and operator share these TLS settings and pins; an old plaintext server cannot talk to the new app, nor the new app to an old server — upgrade together.
 
@@ -865,7 +898,7 @@ The Connect tab has a TLS card showing TLS status and the server certificate's f
 - **Devices**: list clients currently connected to the server, tap one to select it, then jump to Terminal, Files, or Desktop in one tap.
 - **Terminal**: run a command on the selected client with shell choice (`auto` / `sh` / `cmd` / `powershell`), streamed stdout/stderr, and exit code; a target without shell enabled shows the refusal reason.
 - **Files**: list a selected client's directory relative to its file root, download with size + SHA-256 verification, and upload through the system file picker; a target without file access enabled is refused explicitly.
-- **Desktop**: watch the selected client's screen (the target must enable desktop sharing). Lossless Diff by default, switchable to full JPEG/PNG frames; tap, drag, and typed keys are sent remotely. The key map can switch between Linux X11 keysyms and Windows virtual-key codes.
+- **Desktop**: watch the selected client's screen (the target must enable desktop sharing). Lossless Diff by default, switchable to full JPEG/PNG frames; tap, drag, and typed keys are sent remotely. The key map can switch between Linux X11 keysyms and Windows virtual-key codes. The Desktop tab also has a clipboard text sync switch (off by default, independent of screen viewing): the target client must have been started with `--clipboard`; once on, text copied on the phone and on the target syncs both ways (64 KiB cap, oversize dropped with a notice), with status under the switch. Existing clipboard content is not pushed on enable. Android only lets a foreground app read the clipboard, so sync pauses while the app is in the background. Clipboard sync needs no new permission.
 
 ### 安卓权限 · Android Permissions
 
@@ -913,25 +946,25 @@ Older versions used one token for both clients and operators, with shell and fil
 
 ## 安全说明 · Security Notes
 
-- **操作端 token 权限很大：拿到它的人可以在每一台已连接且开启了对应功能的客户端上执行命令、移动文件、看屏幕。**把两个 token 都当 root 密码对待：至少 32 字符、随机生成、互不相同、不分享、不提交到仓库、泄露就立刻轮换。客户端 token 只够让一台机器作为隧道客户端连上来，不能拿来当操作端用；没开 `--enable-shell` / `--enable-files` / `--desktop` 的客户端，操作端对它什么远程功能都用不了。
+- **操作端 token 权限很大：拿到它的人可以在每一台已连接且开启了对应功能的客户端上执行命令、移动文件、看屏幕。**把两个 token 都当 root 密码对待：至少 32 字符、随机生成、互不相同、不分享、不提交到仓库、泄露就立刻轮换。客户端 token 只够让一台机器作为隧道客户端连上来，不能拿来当操作端用；没开 `--enable-shell` / `--enable-files` / `--desktop` / `--clipboard` 的客户端，操作端对它什么远程功能都用不了。剪贴板同步开启后两边复制的文本互相同步，剪贴板里可能有密码，只在信任的两端之间开启、用完关掉。
 - 服务端没配置操作端 token 时操作端连不上；不需要远程控制就别配。需要更细的隔离时，用 `[server.client_tokens]` 给每台客户端独立 token（共享客户端 token 随之失效，名字与凭证绑定），用 `[server.client_ports]` 限定每台客户端能注册的远程端口；特权远程端口（小于 1024）默认拒绝，远程端口 0 永远拒绝。
 - 鉴权失败按 IP 限速并临时封禁，连接数有上限，空闲连接会超时断开——这些是减速带，不是替代强 token 的理由。
 - 控制连接走 TLS 1.2/1.3 加密，服务端身份由指纹 pin 或 CA 校验确认，token 仍然必填——TLS 加密并确认服务端，不替代 token，也不替代防火墙和访问控制，控制端口仍建议只对需要连接的来源开放。首次连接确认指纹时务必与服务端启动日志逐字核对，随手确认等于把信任交给中间人；指纹不一致没有「仍然连接」，先带外核实是不是正常轮换，再手动删旧 pin。服务端私钥（`yuanqi-server-key.pem`，0600）绝不分享、不进日志、不提交仓库；证书和私钥一起安全备份，身份丢失重生成会让所有 pin 失效。证书过期一律拒绝，哪怕 pin 对得上。开启 mTLS 后，CA 私钥（`ca-key.pem`）和每台机器的客户端私钥同样绝不分享、不进日志、不提交，CA 私钥最好不放服务端；客户端证书没有吊销列表，吊销靠换 CA 重发，所以每台单独发证、有效期别贪长。
 - 转发出来的公网端口暴露的是本地服务本身：公网访问者到服务端这一段、客户端到本地服务这一段（本地 TCP）走的是服务自己的协议，明文 HTTP 就是明文，隧道只加密客户端↔服务端这一段。本地服务该上 HTTPS、该设密码、该限来源的，照样做，别指望隧道替它兜底。
 - 文件访问限定在客户端的文件根目录内，但 shell 以客户端自身的权限运行，工作目录就是文件根目录，标准输入关闭。只把客户端连接到你信任的服务端，只把操作端 token 交给信任这些机器的人。文件根目录也别指到整个磁盘，够用就行。
-- 远程 shell、文件、桌面都必须由客户端显式开启（`--enable-shell` / `--enable-files` / `--desktop`，或桌面 GUI / 安卓应用里的开关）。没开的客户端会拒绝请求并说明原因；安卓桌面共享始终关闭。
+- 远程 shell、文件、桌面、剪贴板同步都必须由客户端显式开启（`--enable-shell` / `--enable-files` / `--desktop` / `--clipboard`，或桌面 GUI / 安卓应用里的开关）。没开的客户端会拒绝请求并说明原因；安卓桌面共享始终关闭。
 - token 优先用环境变量（`YUANQI_TOKEN` / `YUANQI_OPERATOR_TOKEN`）或配置文件传，少写在命令行里。配置文件里有 token，不要提交、不要发给别人；Unix 上请设为仅本人可读（`chmod 600`），组/其他用户可读时程序会警告；图形界面的设置文件已设为仅本人可读。
-- 日志不记录 token、shell 命令文本、文件内容或桌面帧内容；客户端名、文件名进日志前会清洗控制字符。服务端记录每次操作请求，客户端记录每次 shell 执行和文件传输（只记元信息）。出了事，先看日志。
+- 日志不记录 token、shell 命令文本、文件内容、桌面帧内容或剪贴板文本（剪贴板只记字节数）；客户端名、文件名进日志前会清洗控制字符。服务端记录每次操作请求，客户端记录每次 shell 执行和文件传输（只记元信息）。出了事，先看日志。
 
-- **The operator token is powerful: anyone holding it can run commands, move files, and watch the screen on every connected client that has the matching feature enabled.** Treat both tokens like root passwords: at least 32 characters, randomly generated, different from each other, never shared, never committed, and rotated immediately if they leak. The client token only lets a machine connect as a tunnel client; it cannot be used as an operator credential. A client that never enabled `--enable-shell` / `--enable-files` / `--desktop` exposes no remote-control surface to operators at all.
+- **The operator token is powerful: anyone holding it can run commands, move files, and watch the screen on every connected client that has the matching feature enabled.** Treat both tokens like root passwords: at least 32 characters, randomly generated, different from each other, never shared, never committed, and rotated immediately if they leak. The client token only lets a machine connect as a tunnel client; it cannot be used as an operator credential. A client that never enabled `--enable-shell` / `--enable-files` / `--desktop` / `--clipboard` exposes no remote-control surface to operators at all. With clipboard sync on, text copied on either side syncs to the other — clipboards hold passwords, so enable it only between ends you trust and turn it off when done.
 - With no operator token configured on the server, operators cannot connect; do not configure one if you do not need remote control. For finer isolation, give each client its own token via `[server.client_tokens]` (the shared client token then stops working, and names are bound to credentials) and restrict registerable remote ports via `[server.client_ports]`; privileged remote ports (below 1024) are refused by default, and remote port 0 is always refused.
 - Auth failures are rate-limited per IP with temporary bans, connection counts are capped, and idle connections time out — speed bumps, not a substitute for strong tokens.
 - Control connections are encrypted with TLS 1.2/1.3, the server identity is confirmed by fingerprint pin or CA verification, and the token is still required — TLS encrypts and authenticates the server; it replaces neither the token nor a firewall and access controls, so still expose the control port only to sources that need it. On first connection, compare the fingerprint character by character with the server's startup log; confirming blindly hands your trust to a man in the middle. A mismatch has no "connect anyway": verify out of band that it is a legitimate rotation, then delete the old pin deliberately. Never share, log, or commit the server private key (`yuanqi-server-key.pem`, 0600); back up certificate and key together securely — losing the identity and regenerating invalidates every pin. An expired certificate is always refused, even when the pin matches. With mTLS on, the CA private key (`ca-key.pem`) and each machine's client key get the same treatment — never shared, logged, or committed, CA key preferably off the server — and with no revocation list, revoking means rotating the CA and re-issuing, so issue per machine and keep validity periods modest.
 - A forwarded public port exposes the local service itself: the public-visitor-to-server leg and the client-to-local-service leg (plain local TCP) carry the service's own protocol — plain HTTP stays plain HTTP. The tunnel encrypts only the client↔server leg. If the local service needs HTTPS, a password, or source restrictions, it still does; do not expect the tunnel to cover for it.
 - File access is confined to the client's file root, but the shell runs with the client's own privileges, with the file root as its working directory and stdin closed. Only connect a client to a server you trust, and only hand the operator token to people you trust with those machines. Do not point the file root at a whole disk; keep it as small as the job allows.
-- Remote shell, files, and desktop must each be explicitly enabled on the client (`--enable-shell` / `--enable-files` / `--desktop`, or the desktop GUI / Android switches). A client without the switch refuses the request with a reason; Android desktop sharing is always off.
+- Remote shell, files, desktop, and clipboard sync must each be explicitly enabled on the client (`--enable-shell` / `--enable-files` / `--desktop` / `--clipboard`, or the desktop GUI / Android switches). A client without the switch refuses the request with a reason; Android desktop sharing is always off.
 - Prefer passing tokens via the environment (`YUANQI_TOKEN` / `YUANQI_OPERATOR_TOKEN`) or a config file rather than the command line. Config files hold tokens: never commit them, never send them to anyone; on Unix keep them owner-only (`chmod 600`) — the program warns if they are group- or world-readable — and the GUI settings file is already written owner-only.
-- Logs never contain tokens, shell command text, file contents, or desktop frame contents; client names and file names are sanitized of control characters before logging. The server logs every operator request and the client logs every shell run and file transfer (metadata only). When something looks wrong, read the logs first.
+- Logs never contain tokens, shell command text, file contents, desktop frame contents, or clipboard text (clipboard activity logs byte counts only); client names and file names are sanitized of control characters before logging. The server logs every operator request and the client logs every shell run and file transfer (metadata only). When something looks wrong, read the logs first.
 
 ## 故障排查 · Troubleshooting / FAQ
 
@@ -966,6 +999,10 @@ Older versions used one token for both clients and operators, with shell and fil
 **远程桌面连不上 / 被拒绝。**先确认目标客户端启动时加了 `--desktop`；Linux 客户端还要有 X11 显示和 libXtst，没有显示设备的机器会拒绝并说明原因。帧率、质量超出范围会被钳制，不会报错。
 
 **Remote desktop will not connect / is refused.** First confirm the target client was started with `--desktop`; a Linux client also needs an X11 display and libXtst, and a machine with no display refuses with a reason. Out-of-range fps/quality values are clamped, not errors.
+
+**剪贴板同步开不起来 / 复制了没同步。**先分清两端开关：目标客户端启动时要加 `--clipboard`（或配置 `clipboard = true`、图形界面勾选），操作端要在图形界面 Desktop 页或安卓桌面页打开开关，只开一端会被拒绝并说明原因。等不到确认、提示版本可能不支持时，查服务端和目标客户端是不是新版（旧端忽略剪贴板帧不断连，但不会同步）。开启后已有的剪贴板内容不会自动推送，重新复制一次。文本超过 64 KiB（UTF-8 字节）会被整段丢弃并提示，拆小再复制。Linux 客户端没有 X11 显示（纯 Wayland、无 X server）时开启会被拒绝。安卓应用退到后台时读不到剪贴板，回到前台再复制。
+
+**Clipboard sync will not turn on / copies do not sync.** Check both switches: the target client must have been started with `--clipboard` (or `clipboard = true`, or the GUI checkbox), and the operator must turn on the switch on the GUI Desktop tab or the Android Desktop tab — one end alone is refused with a reason. If it waits and then reports the peer version may not support it, check that the server and target client are new builds (an old peer ignores clipboard frames and stays connected, but never syncs). Existing clipboard content is not pushed on enable; copy it again. Text over 64 KiB (UTF-8 bytes) is dropped whole with a notice — copy something smaller. A Linux client with no X11 display (pure Wayland, no X server) refuses to enable. The Android app cannot read the clipboard in the background; bring it to the front and copy again.
 
 **连接老是断。**先看是网络问题还是进程问题：客户端日志会记录每次断开和重连。服务端 60 秒没收到帧会断开空闲连接，客户端 45 秒没收到帧（包括 Pong）会主动重连——正常连接有 20 秒一次的 Ping，不该触发这两条；频繁触发说明链路在丢包或被中间设备掐了。服务端重启后客户端会自动重连；如果一直重连不上，检查服务端还在不在、控制端口通不通、token 有没有被改过（以及是不是触发了鉴权封禁）。
 
@@ -1015,6 +1052,7 @@ The limitations below are stated plainly:
 - **命令行桌面没有实时窗口。**帧存成图片文件；实时查看用图形界面。
 - **单文件 100 MiB 上限，shell 输出 10 MiB 上限、默认 60 秒超时（最长 3600 秒）。**超了会被杀掉并说明原因；大文件、长命令请拆分或调参。
 - **文件权限不随传输保留。**上传/下载落盘的文件用默认权限，执行位等不保留；需要时在目标机器上自己 `chmod`。
+- **剪贴板同步只同步文本。**图片、文件等非文本内容不同步；上限 64 KiB（UTF-8 字节），超限整段丢弃。Linux 需要 X11 显示（纯 Wayland 不可用），安卓只在应用前台时工作；Windows 剪贴板路径只交叉编译、未在真实 Windows 上验证（见下）。
 - **安卓端不能分享本机屏幕。**它可以作为隧道客户端、受限终端/文件目标和操作端查看电脑桌面，但不能把手机屏幕共享给别人，也不能接受远程触控。
 
 - **mTLS is off by default, and there is no certificate revocation list.** Without `--tls-client-ca`, TLS only encrypts the traffic and authenticates the server (fingerprint pin or CA verification), and clients/operators are identified by token. With it on, certificate and token are both required; but with no CRL, revoking one client certificate means rotating the CA and re-issuing the rest (or waiting for expiry). A leaked token hurts exactly as before — guard it like a root password.
@@ -1026,6 +1064,7 @@ The limitations below are stated plainly:
 - **The CLI desktop has no live window.** Frames are saved as image files; use the GUI for live viewing.
 - **100 MiB per-file cap; shell output cap 10 MiB, 60-second default timeout (3600 maximum).** Past either, the run is killed with a reason; split big files and long commands, or tune the parameters.
 - **File permissions are not preserved across transfers.** Uploaded/downloaded files land with default permissions; the executable bit and friends do not travel. `chmod` on the target machine if needed.
+- **Clipboard sync is text only.** Images, files, and other non-text content do not sync; the cap is 64 KiB (UTF-8 bytes) and oversize text is dropped whole. Linux needs an X11 display (pure Wayland cannot serve it), Android works only while the app is in the foreground, and the Windows clipboard path is cross-compiled only, never verified on real Windows (see above).
 - **Android cannot share its own screen.** It can join as a tunnel client, serve bounded terminal/files when opted in, and operate a computer desktop, but it cannot share the phone screen or accept remote touch input.
 
 ## 开发与测试 · Development and Testing

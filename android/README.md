@@ -137,7 +137,19 @@ and confirm the new fingerprint.
   PNG/JPEG frames when either end chose them, at the requested
   fps/quality. Tap = left click, drag = move pointer, type box
   sends key presses. Key-map toggle: X11 keysyms (Linux) or
-  Windows virtual-key codes (see `Keymap.kt`).
+  Windows virtual-key codes (see `Keymap.kt`). The Desktop tab
+  also has a **clipboard text sync** switch (frame range
+  `0x50–0x5F`, off by default, independent of screen viewing):
+  the target client must have been started with `--clipboard`;
+  once on, text copied on the phone and on the target syncs both
+  ways via `ClipboardManager` (64 KiB UTF-8 cap, oversize/invalid
+  dropped with a status notice, peer-written text never echoed
+  back, existing clip not pushed on enable). While the switch is
+  off the app never reads or writes the clipboard and registers
+  no listener. Android only lets a foreground app read the
+  clipboard, so sync pauses in the background. No new permission
+  is needed. 剪贴板文本同步默认关、两端都要开启，上限64KiB，
+  应用在前台时工作。
 
 ## Layout
 

@@ -242,6 +242,11 @@ pub struct ClientSection {
     pub desktop_fps: Option<u8>,
     pub desktop_quality: Option<u8>,
     pub desktop_format: Option<String>,
+    /// Opt in to clipboard text sync with operators (default
+    /// off). Independent of `desktop`: sync works with or
+    /// without screen sharing, but only when the operator also
+    /// turns it on for the session.
+    pub clipboard: Option<bool>,
     /// Opt in to serving remote shell requests (default off).
     pub enable_shell: Option<bool>,
     /// Opt in to serving remote file requests (default off).
@@ -361,6 +366,7 @@ impl fmt::Debug for ClientSection {
             .field("desktop_fps", &self.desktop_fps)
             .field("desktop_quality", &self.desktop_quality)
             .field("desktop_format", &self.desktop_format)
+            .field("clipboard", &self.clipboard)
             .field("enable_shell", &self.enable_shell)
             .field("enable_files", &self.enable_files)
             .field("tls_fingerprint", &self.tls_fingerprint)

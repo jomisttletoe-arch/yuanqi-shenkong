@@ -241,6 +241,12 @@ enum Command {
         /// default.
         #[arg(long)]
         enable_files: bool,
+        /// Allow clipboard text sync with operators. Off by
+        /// default; the operator must also turn it on per
+        /// session, and only text changes made after that travel
+        /// (64 KiB cap). Works with or without --desktop.
+        #[arg(long)]
+        clipboard: bool,
         #[command(flatten)]
         tls: TlsClientArgs,
     },
@@ -733,6 +739,7 @@ async fn main() -> Result<()> {
             desktop_format,
             enable_shell,
             enable_files,
+            clipboard,
             tls: tls_args,
         } => {
             let cli_cfg = file_cfg.as_ref().and_then(|c| c.client.as_ref());
@@ -823,6 +830,8 @@ async fn main() -> Result<()> {
                 enable_shell || cli_cfg.and_then(|c| c.enable_shell).unwrap_or(false);
             let enable_files =
                 enable_files || cli_cfg.and_then(|c| c.enable_files).unwrap_or(false);
+            let clipboard_sync =
+                clipboard || cli_cfg.and_then(|c| c.clipboard).unwrap_or(false);
             let tls_options = client_tls_options(
                 &tls_args,
                 cli_cfg.and_then(|c| c.tls_fingerprint.as_ref()),
@@ -846,6 +855,8 @@ async fn main() -> Result<()> {
                 desktop: desktop_cfg,
                 enable_shell,
                 enable_files,
+                clipboard_sync,
+                clipboard_backend: None,
                 stats: None,
                 tls: tls_options,
             })

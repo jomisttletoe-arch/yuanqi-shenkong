@@ -28,6 +28,10 @@ use std::path::PathBuf;
 use std::time::Duration;
 use tokio::sync::mpsc;
 use yuanqi_shenkong::client::{run_client_with_status, ClientEvent, ClientOptions};
+use yuanqi_shenkong::clipboard::{
+    apply_remote, enable_with_baseline, spawn_watcher, ClipboardWatcher,
+    RemoteOutcome, SyncEngine, SystemClipboard, CLIPBOARD_POLL_INTERVAL,
+};
 use yuanqi_shenkong::config::{validate_token, DomainForward, Forward};
 use yuanqi_shenkong::desktop::{DesktopConfig, DesktopFormat};
 use yuanqi_shenkong::diff::{DiffDecoder, DiffError};
@@ -101,6 +105,17 @@ pub enum BackendCmd {
         key: u32,
         pressed: u8,
     },
+    /// Operator clipboard sync switch for the selected client.
+    /// Default off; turning it on is the only thing that starts
+    /// reading the local clipboard.
+    SetClipboardSync {
+        client_id: u32,
+        enabled: bool,
+    },
+    /// Internal: the clipboard watcher saw a new local copy.
+    ClipboardLocalText {
+        text: String,
+    },
     StartClient {
         server: String,
         token: String,
@@ -113,6 +128,7 @@ pub enum BackendCmd {
         desktop: Option<DesktopConfig>,
         enable_shell: bool,
         enable_files: bool,
+        clipboard_sync: bool,
         /// TLS settings snapshot taken when Start was clicked.
         tls: TlsSettings,
     },
@@ -192,7 +208,17 @@ impl std::fmt::Debug for BackendCmd {
                 .debug_struct("DesktopInput")
                 .field("session_id", session_id)
                 .finish(),
-            BackendCmd::StartClient { server, name, .. } => f
+            BackendCmd::SetClipboardSync { client_id, enabled } => f
+                .debug_struct("SetClipboardSync")
+                .field("client_id", client_id)
+                .field("enabled", enabled)
+                .finish(),
+            // Clipboard text may hold secrets: length only.
+            BackendCmd::ClipboardLocalText { text } => f
+                .debug_struct("ClipboardLocalText")
+                .field("text_len", &text.len())
+                .finish(),
+        BackendCmd::StartClient { server, name, .. } => f
                 .debug_struct("StartClient")
                 .field("server", server)
                 .field("name", name)
@@ -251,6 +277,11 @@ pub enum BackendEvent {
     TrustPromptClosed {
         id: u64,
     },
+    /// Clipboard sync switch position + status line for the UI.
+    ClipboardStatus {
+        on: bool,
+        message: String,
+    },
 }
 
 /// Manual Debug: variant-level only, no payloads (shell output,
@@ -284,6 +315,12 @@ impl std::fmt::Debug for BackendEvent {
             BackendEvent::TrustPromptClosed { id } => {
                 write!(f, "TrustPromptClosed(id {})", id)
             }
+            BackendEvent::ClipboardStatus { on, message } => write!(
+                f,
+                "ClipboardStatus(on {}, message_len {})",
+                on,
+                message.len()
+            ),
         }
     }
 }
@@ -307,6 +344,8 @@ fn session_event_name(ev: &SessionEvent) -> &'static str {
         SessionEvent::DesktopFailed { .. } => "DesktopFailed",
         SessionEvent::DesktopFrame { .. } => "DesktopFrame",
         SessionEvent::DesktopStopped { .. } => "DesktopStopped",
+        SessionEvent::ClipboardSyncState { .. } => "ClipboardSyncState",
+        SessionEvent::ClipboardText { .. } => "ClipboardText",
         SessionEvent::Error(_) => "Error",
     }
 }
@@ -344,6 +383,7 @@ const CLIENT_STATUS_CAP: usize = 256;
 pub fn spawn_backend() -> BackendHandle {
     let (cmd_tx, cmd_rx) = mpsc::channel::<BackendCmd>(CMD_CHANNEL_CAP);
     let (event_tx, event_rx) = mpsc::channel::<BackendEvent>(EVENT_CHANNEL_CAP);
+    let cmd_tx_backend = cmd_tx.clone();
     std::thread::spawn(move || {
         let rt = match tokio::runtime::Builder::new_multi_thread()
             .enable_all()
@@ -358,7 +398,7 @@ pub fn spawn_backend() -> BackendHandle {
                 return;
             }
         };
-        rt.block_on(backend_main(cmd_rx, event_tx));
+        rt.block_on(backend_main(cmd_tx_backend, cmd_rx, event_tx));
     });
     BackendHandle { cmd_tx, event_rx }
 }
@@ -383,6 +423,7 @@ enum DecodeOutcome {
 type DecodeResult = (u32, DecodeOutcome);
 
 struct Backend {
+    cmd_tx: mpsc::Sender<BackendCmd>,
     event_tx: mpsc::Sender<BackendEvent>,
     session: Option<OperatorSession>,
     session_ev_rx: Option<mpsc::Receiver<SessionEvent>>,
@@ -410,6 +451,14 @@ struct Backend {
     /// First-use trust prompts for both roles (dedup/queue/
     /// timeout/cancel; see tls_ui.rs).
     trust_prompts: Arc<TrustPromptRegistry>,
+    /// Operator clipboard sync (default off): engine + watcher +
+    /// live session. The local clipboard is only read while the
+    /// switch is on.
+    clipboard_engine: Arc<std::sync::Mutex<SyncEngine>>,
+    clipboard_backend: Option<Arc<SystemClipboard>>,
+    clipboard_watcher: Option<ClipboardWatcher>,
+    clipboard_session: Option<u32>,
+    clipboard_client: Option<u32>,
 }
 
 impl Backend {
@@ -469,6 +518,7 @@ impl Backend {
         self.session_ev_rx = None;
         self.clear_desktop(None);
         self.pending_decoded = None;
+        stop_clipboard_local(self);
     }
 }
 
@@ -486,11 +536,13 @@ fn is_droppable(ev: &BackendEvent) -> bool {
 }
 
 async fn backend_main(
+    cmd_tx: mpsc::Sender<BackendCmd>,
     mut cmd_rx: mpsc::Receiver<BackendCmd>,
     event_tx: mpsc::Sender<BackendEvent>,
 ) {
     let trust_prompts = TrustPromptRegistry::new(event_tx.clone());
     let mut be = Backend {
+        cmd_tx,
         event_tx,
         session: None,
         session_ev_rx: None,
@@ -506,6 +558,11 @@ async fn backend_main(
         operator_stats: TrafficCounters::new(),
         client_stats: TrafficCounters::new(),
         trust_prompts,
+        clipboard_engine: Arc::new(std::sync::Mutex::new(SyncEngine::new())),
+        clipboard_backend: None,
+        clipboard_watcher: None,
+        clipboard_session: None,
+        clipboard_client: None,
     };
     let mut tick = tokio::time::interval(Duration::from_millis(100));
     let mut traffic_tick = tokio::time::interval(Duration::from_secs(1));
@@ -689,6 +746,7 @@ async fn backend_main(
     if let Some(task) = be.decode_task.take() {
         task.abort();
     }
+    stop_clipboard_local(&mut be);
     if let Some(sess) = be.session.take() {
         sess.disconnect();
     }
@@ -710,6 +768,112 @@ async fn join_opt<T>(
         Some(task) => task.await,
         None => std::future::pending().await,
     }
+}
+
+/// Clipboard sync state for the UI toggle + status line.
+/// `on` is the switch position the UI should show (pending ack
+/// counts as on; refusal/failure flips it back off).
+async fn emit_clipboard_status(be: &Backend, on: bool, message: String) {
+    be.emit(BackendEvent::ClipboardStatus { on, message }).await;
+}
+
+/// Stop local clipboard sync: watcher, engine, session tracking.
+/// Does not notify the client (callers that still have a session
+/// send the stop themselves) and does not emit status.
+fn stop_clipboard_local(be: &mut Backend) {
+    if let Some(mut watcher) = be.clipboard_watcher.take() {
+        watcher.stop();
+    }
+    be.clipboard_engine.lock().unwrap().disable();
+    be.clipboard_session = None;
+    be.clipboard_client = None;
+}
+
+async fn set_clipboard_sync(be: &mut Backend, client_id: u32, enabled: bool) {
+    if !enabled {
+        if let (Some(sess), Some(session_id)) = (&be.session, be.clipboard_session) {
+            let _ = sess.stop_clipboard_sync(session_id);
+        }
+        stop_clipboard_local(be);
+        emit_clipboard_status(be, false, "剪贴板同步已关闭 clipboard sync off".to_string())
+            .await;
+        return;
+    }
+    if be.clipboard_session.is_some() && be.clipboard_client == Some(client_id) {
+        return; // already on for this client
+    }
+    // Switching target: stop the old session first.
+    if let (Some(sess), Some(session_id)) = (&be.session, be.clipboard_session) {
+        let _ = sess.stop_clipboard_sync(session_id);
+    }
+    stop_clipboard_local(be);
+    let Some(sess) = be.session.clone() else {
+        emit_clipboard_status(
+            be,
+            false,
+            "操作端未连接 operator is not connected".to_string(),
+        )
+        .await;
+        return;
+    };
+    let backend = be
+        .clipboard_backend
+        .get_or_insert_with(|| Arc::new(SystemClipboard::new()))
+        .clone();
+    // Baseline read: only because the user just flipped the
+    // switch on. Failure (no display/clipboard) keeps sync off.
+    let engine = be.clipboard_engine.clone();
+    let backend2 = backend.clone();
+    let baseline = tokio::task::spawn_blocking(move || {
+        enable_with_baseline(&engine, backend2.as_ref())
+    })
+    .await;
+    match baseline {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => {
+            emit_clipboard_status(be, false, e).await;
+            return;
+        }
+        Err(e) => {
+            emit_clipboard_status(be, false, format!("clipboard task failed: {}", e)).await;
+            return;
+        }
+    }
+    let session_id = match sess.start_clipboard_sync(client_id) {
+        Ok(id) => id,
+        Err(e) => {
+            be.clipboard_engine.lock().unwrap().disable();
+            emit_clipboard_status(be, false, e.to_string()).await;
+            return;
+        }
+    };
+    be.clipboard_session = Some(session_id);
+    be.clipboard_client = Some(client_id);
+    // Watcher: local copies go through the command channel (the
+    // backend loop owns the operator session), notices straight
+    // to the UI as status.
+    let cmd_tx = be.cmd_tx.clone();
+    let event_tx = be.event_tx.clone();
+    be.clipboard_watcher = Some(spawn_watcher(
+        backend,
+        be.clipboard_engine.clone(),
+        CLIPBOARD_POLL_INTERVAL,
+        move |text| {
+            let _ = cmd_tx.blocking_send(BackendCmd::ClipboardLocalText { text });
+        },
+        move |message| {
+            let _ = event_tx.blocking_send(BackendEvent::ClipboardStatus {
+                on: true,
+                message,
+            });
+        },
+    ));
+    emit_clipboard_status(
+        be,
+        true,
+        "等待对方确认… waiting for the client to confirm".to_string(),
+    )
+    .await;
 }
 
 async fn handle_session_event(be: &mut Backend, ev: SessionEvent) {
@@ -760,6 +924,79 @@ async fn handle_session_event(be: &mut Backend, ev: SessionEvent) {
         SessionEvent::DesktopFailed { session_id, .. } => {
             be.clear_desktop(Some(session_id));
             be.emit(BackendEvent::Session(ev)).await;
+        }
+        SessionEvent::ClipboardSyncState {
+            session_id,
+            enabled,
+            message,
+        } => {
+            if be.clipboard_session == Some(session_id) {
+                if enabled {
+                    let text = if message == "clipboard sync on" {
+                        "已开启：之后复制的文本会双向同步（上限64KiB） clipboard sync on"
+                            .to_string()
+                    } else {
+                        message
+                    };
+                    emit_clipboard_status(be, true, text).await;
+                } else {
+                    stop_clipboard_local(be);
+                    emit_clipboard_status(be, false, message).await;
+                }
+            }
+        }
+        SessionEvent::ClipboardText { session_id, data } => {
+            if be.clipboard_session == Some(session_id) {
+                if let Some(backend) = be.clipboard_backend.clone() {
+                    let engine = be.clipboard_engine.clone();
+                    let outcome = tokio::task::spawn_blocking(move || {
+                        apply_remote(&engine, backend.as_ref(), &data)
+                    })
+                    .await;
+                    match outcome {
+                        Ok(Ok(RemoteOutcome::Write(text))) => {
+                            emit_clipboard_status(
+                                be,
+                                true,
+                                format!(
+                                    "已收到对方文本（{}字节） received {} bytes",
+                                    text.len(),
+                                    text.len()
+                                ),
+                            )
+                            .await;
+                        }
+                        Ok(Ok(RemoteOutcome::TooLarge { len })) => {
+                            emit_clipboard_status(
+                                be,
+                                true,
+                                yuanqi_shenkong::clipboard::ClipboardError::TooLarge { len }
+                                    .to_string(),
+                            )
+                            .await;
+                        }
+                        Ok(Ok(RemoteOutcome::InvalidUtf8)) => {
+                            emit_clipboard_status(
+                                be,
+                                true,
+                                yuanqi_shenkong::clipboard::ClipboardError::InvalidUtf8
+                                    .to_string(),
+                            )
+                            .await;
+                        }
+                        Ok(Err(e)) => emit_clipboard_status(be, true, e).await,
+                        Err(e) => {
+                            emit_clipboard_status(
+                                be,
+                                true,
+                                format!("clipboard write task failed: {}", e),
+                            )
+                            .await
+                        }
+                        _ => {}
+                    }
+                }
+            }
         }
         SessionEvent::Disconnected(_) => {
             // Forward first, then clear: the UI resets on this
@@ -824,9 +1061,16 @@ async fn handle_cmd(be: &mut Backend, cmd: BackendCmd) -> bool {
                 be.session_ev_rx = None;
                 be.clear_desktop(None);
                 be.pending_decoded = None;
+                stop_clipboard_local(be);
                 be.emit(BackendEvent::Session(SessionEvent::Disconnected(
                     "disconnected by user".to_string(),
                 )))
+                .await;
+                emit_clipboard_status(
+                    be,
+                    false,
+                    "剪贴板同步已关闭 clipboard sync off".to_string(),
+                )
                 .await;
             }
         }
@@ -912,6 +1156,28 @@ async fn handle_cmd(be: &mut Backend, cmd: BackendCmd) -> bool {
                 let _ = sess.send_desktop_input(session_id, kind, x, y, key, pressed);
             }
         }
+        BackendCmd::SetClipboardSync { client_id, enabled } => {
+            set_clipboard_sync(be, client_id, enabled).await;
+        }
+        BackendCmd::ClipboardLocalText { text } => {
+            if let (Some(sess), Some(session_id)) = (&be.session, be.clipboard_session) {
+                match sess.send_clipboard_text(session_id, &text) {
+                    Ok(()) => {
+                        emit_clipboard_status(
+                            be,
+                            true,
+                            format!(
+                                "已发送本机文本（{}字节） sent {} bytes",
+                                text.len(),
+                                text.len()
+                            ),
+                        )
+                        .await;
+                    }
+                    Err(e) => emit_clipboard_status(be, true, e.to_string()).await,
+                }
+            }
+        }
         BackendCmd::StartClient {
             server,
             token,
@@ -924,6 +1190,7 @@ async fn handle_cmd(be: &mut Backend, cmd: BackendCmd) -> bool {
             desktop,
             enable_shell,
             enable_files,
+            clipboard_sync,
             tls,
         } => {
             // Reap a finished task before the already-running
@@ -978,6 +1245,8 @@ async fn handle_cmd(be: &mut Backend, cmd: BackendCmd) -> bool {
                 desktop,
                 enable_shell,
                 enable_files,
+                clipboard_sync,
+                clipboard_backend: None,
                 stats: Some(be.client_stats.clone()),
                 tls: build_tls_options(&tls, Role::Client, &be.trust_prompts),
             };

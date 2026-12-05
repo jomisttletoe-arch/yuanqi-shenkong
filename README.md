@@ -5,10 +5,10 @@
 A self-contained intranet penetration (tunnel) and remote control tool, written from scratch in Rust. One binary, no Cloudflare, no third-party tunnel service, no dependency on any existing tunnel program.
 
 > 出自微信公众号「元启深空」。
-> 由元启深空自研。第一阶段是穿透；第二阶段是远程控制（远程 shell + 文件访问）；第三阶段是远程桌面；隧道广度（UDP 转发、HTTP/HTTPS 域名路由、配置热重载、限速、仪表盘）也已完成。客户端↔服务端、操作端↔服务端的所有控制连接默认走 TLS 1.2/1.3 加密，没有明文模式。
+> 由元启深空自研。第一阶段是穿透；第二阶段是远程控制（远程 shell + 文件访问）；第三阶段是远程桌面；隧道广度（UDP 转发、HTTP/HTTPS 域名路由、配置热重载、限速、仪表盘）也已完成。剪贴板文本双向同步也已加入（两端显式开启、默认关，见「剪贴板同步」）。客户端↔服务端、操作端↔服务端的所有控制连接默认走 TLS 1.2/1.3 加密，没有明文模式。
 
 > From the WeChat Official Account 元启深空.
-> Developed in-house by Yuanqi Shenkong. Phase 1 is the tunnel; phase 2 is remote control (remote shell + file access); phase 3 is remote desktop; tunnel breadth (UDP forwarding, HTTP/HTTPS domain routing, config hot reload, rate limiting, dashboard) is done too. Every client↔server and operator↔server control connection uses TLS 1.2/1.3 by default; there is no plaintext mode.
+> Developed in-house by Yuanqi Shenkong. Phase 1 is the tunnel; phase 2 is remote control (remote shell + file access); phase 3 is remote desktop; tunnel breadth (UDP forwarding, HTTP/HTTPS domain routing, config hot reload, rate limiting, dashboard) is done too. Bidirectional clipboard text sync is in as well (explicit opt-in at both ends, off by default; see "Clipboard Sync"). Every client↔server and operator↔server control connection uses TLS 1.2/1.3 by default; there is no plaintext mode.
 
 详细使用说明见 [USAGE.md](USAGE.md)（中英双语）：搭建、客户端、操作端、图形界面、安卓应用、安全说明与故障排查。
 
@@ -21,7 +21,7 @@ For the detailed usage guide, see [USAGE.md](USAGE.md) (Chinese + English): setu
 - 到达公网转发端口的每个连接，都会以编号流的形式复用在所属客户端的控制连接上；客户端拨通本地服务，双向转发字节。
 - 凭证是分开的：客户端用**客户端 token**（服务端 `--token`），操作端用**操作端 token**（服务端 `--operator-token`），两个 token 必须不同。角色由出示的是哪个 token 决定——拿客户端 token 以操作端身份连接会被拒绝，反之亦然。服务端没配置操作端 token 时，操作端一律连不上（安全默认）。控制连接断开后，客户端会按退避策略重连并重新注册转发。
 - **远程控制**走同一条控制连接：操作端（`shell` / `clients` / `ls` / `download` / `upload` / `desktop`）用操作端 token 连接服务端，按名称、id 或对端地址选中一台已连接的客户端，服务端把请求路由给该客户端并把应答传回。只有一台客户端在线时可以省略 `--client`；多于一台时必须显式写 `--client`，否则命令会报错并列出在线客户端。见下文。
-- 客户端的远程 shell、文件访问、远程桌面默认全部关闭，分别用 `--enable-shell`、`--enable-files`、`--desktop` 显式开启。没开启的功能被请求时，客户端会立即明确拒绝并说明原因，操作端不会干等。
+- 客户端的远程 shell、文件访问、远程桌面、剪贴板同步默认全部关闭，分别用 `--enable-shell`、`--enable-files`、`--desktop`、`--clipboard` 显式开启。没开启的功能被请求时，客户端会立即明确拒绝并说明原因，操作端不会干等。
 - **控制连接一律 TLS**：客户端↔服务端、操作端↔服务端都走 TLS 1.2/1.3（支持时协商 ALPN `yuanqi-shenkong/2`，旧端用 `/1`），默认开启、没有明文模式也没有明文回退。**这是破坏性变更**：旧版明文客户端/操作端连不上新版服务端，新版也连不上旧版明文服务端，升级时所有端一起升。服务端身份靠证书指纹固定（pinning）或 CA 校验确认，token 仍然必填——TLS 负责加密和确认服务端身份，不替代 token。还可可选开启双向 TLS（mTLS，默认关）：服务端要求每台客户端/操作端出示客户端证书，作为 token 之外的第二重身份。细节见下文「TLS 与首次连接」。
 
 - **Server** runs on a machine with a public address. It listens for client control connections and exposes forwarded ports.
@@ -29,7 +29,7 @@ For the detailed usage guide, see [USAGE.md](USAGE.md) (Chinese + English): setu
 - Every connection that arrives on a public forwarded port is multiplexed over the owning client's control connection as a numbered stream; the client dials the local service and pipes bytes both ways.
 - Credentials are split: clients present the **client token** (server `--token`), operators present the **operator token** (server `--operator-token`), and the two must differ. The role is bound to which token matched — connecting as an operator with the client token is rejected, and vice versa. If the server has no operator token configured, operators cannot connect at all (the secure default). If the control connection drops, the client reconnects with backoff and re-registers its forwards.
 - **Remote control** rides the same control connection: an operator (`shell` / `clients` / `ls` / `download` / `upload` / `desktop`) connects to the server with the operator token, picks a connected client by name, id, or peer address, and the server routes the request to that client and relays the answer back. `--client` may be omitted only when exactly one client is connected; with more than one, it is required and the command otherwise fails listing the connected clients. See below.
-- Remote shell, file access, and remote desktop on the client are all off by default and are opted into separately with `--enable-shell`, `--enable-files`, and `--desktop`. A request for a disabled feature is refused immediately with a reason; the operator never hangs waiting.
+- Remote shell, file access, remote desktop, and clipboard sync on the client are all off by default and are opted into separately with `--enable-shell`, `--enable-files`, `--desktop`, and `--clipboard`. A request for a disabled feature is refused immediately with a reason; the operator never hangs waiting.
 - **Control connections are always TLS**: client↔server and operator↔server both use TLS 1.2/1.3 (negotiating ALPN `yuanqi-shenkong/2` where supported, `/1` for older peers), on by default, with no plaintext mode and no plaintext fallback. **This is a breaking change**: old plaintext clients/operators cannot connect to a new server, and new peers cannot connect to an old plaintext server — upgrade every end together. The server's identity is confirmed by certificate-fingerprint pinning or CA verification, and the token is still required — TLS encrypts and authenticates the server; it does not replace the token. Mutual TLS (mTLS) can optionally be turned on (off by default): the server then requires every client/operator to present a client certificate as a second factor beside the token. See "TLS and First Connection" below.
 
 ## 快速开始 · Quick Start
@@ -183,9 +183,9 @@ Older versions used one token for both clients and operators. To migrate:
 7. The Android app has separate client-token and operator-token fields: the first joins the phone as a tunnel client, the second operates other devices; leave the operator token empty if the phone only joins. Remote terminal and remote files switches are off by default; verify the server TLS fingerprint in the first-connect dialog.
 8. **TLS is a breaking change**: control connections are always TLS now, with no plaintext fallback — old plaintext peers cannot connect to a new server, and new peers cannot connect to an old server. Upgrade the server, every client, and every operator (GUI and Android included) together; after upgrading, each machine verifies and confirms the server fingerprint on first connection (or pre-configure `--tls-fingerprint` / a CA certificate).
 
-日志每行记录一个事件（连接建立/关闭、鉴权、转发状态）。日志不记录 token、shell 命令文本、文件内容或桌面帧内容。需要更详细的信息可设置 `RUST_LOG=debug`。
+日志每行记录一个事件（连接建立/关闭、鉴权、转发状态）。日志不记录 token、shell 命令文本、文件内容、桌面帧内容或剪贴板文本（剪贴板只记字节数）。需要更详细的信息可设置 `RUST_LOG=debug`。
 
-Logs are one line per event (connection open/close, auth, forward status). Logs never contain tokens, shell command text, file contents, or desktop frame contents. Set `RUST_LOG=debug` for more detail.
+Logs are one line per event (connection open/close, auth, forward status). Logs never contain tokens, shell command text, file contents, desktop frame contents, or clipboard text (clipboard activity logs byte counts only). Set `RUST_LOG=debug` for more detail.
 
 ## TLS 与首次连接 · TLS and First Connection
 
@@ -420,6 +420,41 @@ Linux 上远程桌面需要 X11 与 libXtst（桌面系统一般自带；最小�
 
 On Linux, remote desktop needs X11 and libXtst (present on most desktop systems; on a minimal system, `apt install libxtst6`). On a machine with no display (no X server, no Xvfb), the client refuses the session with a reason.
 
+## 剪贴板同步 · Clipboard Sync
+
+操作端和一台客户端之间可以双向同步**文本**剪贴板：在一台机器上复制，另一台直接粘贴。它是独立会话，不依赖远程桌面，开不开屏幕共享都能用。两端都要显式开启，默认全关；没开启时程序不读、不写剪贴板，也不发任何剪贴板帧。
+
+Text clipboard can sync both ways between an operator and one client: copy on one machine, paste on the other. It is its own session and does not depend on remote desktop — it works with or without screen sharing. Both ends must explicitly opt in; everything is off by default, and while off the program never reads or writes the clipboard and sends no clipboard frames.
+
+- **客户端主人开启**（被同步的那台）：启动时加 `--clipboard`，或配置文件 `[client]` 里写 `clipboard = true`，或在图形界面「本机客户端」卡里勾选剪贴板同步。没开启的客户端会明确拒绝并说明原因，剪贴板不会被碰。改这个开关需要重启客户端（热重载不接受）。
+- **操作端开启**（发起同步的那台）：桌面图形界面 Desktop 页打开「剪贴板同步」开关（先连接操作端并选中目标客户端），或安卓应用桌面页打开同名开关。开关旁有状态提示：等待对方确认、已开启、已发送/已收到字节数、被拒绝或丢弃的原因。命令行没有剪贴板子命令——同步要常驻盯着本机剪贴板，图形界面和安卓应用才是入口。
+- **开启时不推送已有内容**：打开开关只是把当前剪贴板记为基准，之后新复制的文本才同步。想把已复制的内容发过去，开启后再复制一次。
+- **上限 64 KiB**（UTF-8 字节数，不是字符数）。超限或不是有效 UTF-8 的文本整段丢弃并提示，绝不截断、绝不断连。空文本是合法的，会清空对方剪贴板；本机复制了图片等非文本内容不会同步，也不会清空对方。
+- **防回环**：从对方写入的文本不会再回发，来回复制不会 ping-pong。
+- **平台**：Linux 走 X11 的 CLIPBOARD selection（需要 X server 或 Xvfb；纯 Wayland 会话下不可用，开启会被拒绝并说明），Windows 走系统剪贴板（CF_UNICODETEXT），安卓走 ClipboardManager（安卓只允许前台应用读剪贴板，所以同步在应用在前台时工作）。每台客户端最多同时 4 个剪贴板同步会话。
+- **旧版本兼容**：剪贴板帧是新帧类型（`0x50-0x5F`），旧端会忽略、不认识也不断连；操作端等不到确认会在约 10 秒后提示对方版本可能不支持。服务端也要是新版才能路由剪贴板会话。
+
+- **Client owner opt-in** (the machine being synced): start it with `--clipboard`, set `clipboard = true` under `[client]` in the config file, or tick clipboard sync in the GUI's This machine card. A client that has not opted in refuses with a reason and its clipboard is never touched. Changing this switch needs a client restart (hot reload rejects it).
+- **Operator opt-in** (the machine starting the sync): turn on the Clipboard sync switch on the GUI's Desktop tab (connect as operator and select the target client first), or the same switch on the Android app's Desktop tab. A status line beside the switch shows waiting-for-confirmation, on, bytes sent/received, and refusal or drop reasons. There is no CLI clipboard subcommand — sync has to watch the local clipboard continuously, so the GUI and the Android app are the entry points.
+- **Enabling does not push existing content**: turning the switch on only baselines the current clipboard; text copied afterwards is what syncs. To send what you already copied, copy it again after switching on.
+- **64 KiB cap** (UTF-8 bytes, not characters). Oversize or invalid-UTF-8 text is dropped whole with a notice — never truncated, never a disconnect. Empty text is valid and clears the peer's clipboard; copying an image or other non-text locally syncs nothing and does not clear the peer.
+- **Loop suppression**: text written from the peer is never sent back, so copies do not ping-pong.
+- **Platforms**: Linux uses the X11 CLIPBOARD selection (needs an X server or Xvfb; a pure Wayland session cannot serve it and enabling is refused with a reason), Windows uses the system clipboard (CF_UNICODETEXT), Android uses ClipboardManager (Android only lets a foreground app read the clipboard, so sync works while the app is in front). At most 4 clipboard sync sessions per client at once.
+- **Old-peer compatibility**: clipboard frames are a new frame range (`0x50-0x5F`); an old peer ignores them and stays connected, and the operator reports after about 10 seconds without an acknowledgement that the peer version may not support it. The server must also be a new build to route clipboard sessions.
+
+```sh
+# Client: allow clipboard text sync (off by default; the operator
+# must also turn it on). Works with or without --desktop.
+# 客户端：允许剪贴板文本同步（默认关；操作端也要开启）。
+# 与 --desktop 无关，开不开屏幕共享都能用。
+yuanqi-shenkong client --server YOUR-SERVER:7000 --token YOUR-SECRET-TOKEN \
+  --name my-laptop --clipboard
+```
+
+剪贴板里可能有密码。只在你信任的操作端/客户端之间开启，用完关掉。日志和状态提示只记字节数与原因，绝不记录剪贴板文本内容。
+
+Clipboards hold passwords. Enable sync only between operators and clients you trust, and turn it off when done. Logs and status lines record byte counts and reasons only, never clipboard text.
+
 ## 跨平台 · Cross-Platform
 
 | 平台 Platform | 状态 Status |
@@ -440,9 +475,9 @@ Build from source as above; release packages are produced by the scripts in `pac
 | `yuanqi-shenkong_<version>_amd64.deb` | CLI + 桌面 GUI（已构建时）+ 应用菜单图标 + 文档/许可证 / CLI + desktop GUI when built + launcher icons + docs/license | `sudo dpkg -i yuanqi-shenkong_0.1.0_amd64.deb`（或 `sudo apt install ./yuanqi-shenkong_0.1.0_amd64.deb`），然后直接运行 `yuanqi-shenkong` / install, then just run `yuanqi-shenkong` |
 | `yuanqi-shenkong-windows-x86_64.zip` | `yuanqi-shenkong.exe` + 带 logo 图标的 `yuanqi-gui.exe` + `.ico` + README/USAGE/LICENSE / CLI + GUI with logo icon + `.ico` + README/USAGE/LICENSE | 解压后双击 `yuanqi-gui.exe` 打开图形界面，或在命令行运行 `yuanqi-shenkong.exe` / unzip, then double-click `yuanqi-gui.exe` for the GUI, or run `yuanqi-shenkong.exe` from a command prompt |
 
-图形界面 `yuanqi-gui` 提供与命令行相同的能力（隧道客户端、远程 shell、文件浏览、远程桌面查看），无需记命令。深蓝界面顶部常驻操作端/本机客户端/目标状态，Shell / Files / Desktop 一键切换，连接后常驻显示最近 2 分钟上传/下载实时流量曲线、当前速率与合计。界面上有分开的 **Client token** 与 **Operator token** 两个字段（都至少 32 字符），以及 shell / files / desktop 三个默认关闭的开关，与命令行的 `--enable-shell` / `--enable-files` / `--desktop` 对应。连接卡显示 TLS 状态、完整指纹与信任方式，设置里可填预期指纹、CA 证书路径、服务器名与 known-hosts 路径，已保存指纹可一键忘记；首次连接弹确认框，指纹不一致只能关闭警告、连不上。桌面端流量统计按 TLS 密文在 socket 层计数。窗口、Linux 应用菜单和 Windows 程序图标均使用元启深空 logo。Linux 上远程桌面需要 X11 与 libXtst（见上文）。
+图形界面 `yuanqi-gui` 提供与命令行相同的能力（隧道客户端、远程 shell、文件浏览、远程桌面查看），无需记命令。深蓝界面顶部常驻操作端/本机客户端/目标状态，Shell / Files / Desktop 一键切换，连接后常驻显示最近 2 分钟上传/下载实时流量曲线、当前速率与合计。界面上有分开的 **Client token** 与 **Operator token** 两个字段（都至少 32 字符），以及 shell / files / desktop / clipboard 四个默认关闭的开关，与命令行的 `--enable-shell` / `--enable-files` / `--desktop` / `--clipboard` 对应；Desktop 页另有剪贴板同步开关与状态提示（操作端一侧）。连接卡显示 TLS 状态、完整指纹与信任方式，设置里可填预期指纹、CA 证书路径、服务器名与 known-hosts 路径，已保存指纹可一键忘记；首次连接弹确认框，指纹不一致只能关闭警告、连不上。桌面端流量统计按 TLS 密文在 socket 层计数。窗口、Linux 应用菜单和 Windows 程序图标均使用元启深空 logo。Linux 上远程桌面需要 X11 与 libXtst（见上文）。
 
-The GUI `yuanqi-gui` offers the same capabilities as the CLI (tunnel client, remote shell, file browsing, remote desktop viewing) without memorizing commands. Its dark-blue header always shows operator / this-machine client / target status; Shell, Files, and Desktop are one click away; while connected it keeps a live two-minute upload/download traffic graph, current rates, and totals on screen. It has separate **Client token** and **Operator token** fields (both at least 32 characters) and shell / files / desktop switches, all off by default, matching the CLI's `--enable-shell` / `--enable-files` / `--desktop`. The connection card shows TLS status, the full fingerprint, and the trust method; settings take an expected fingerprint, CA certificate path, server name, and known-hosts path, and a saved fingerprint can be forgotten with one click. First connection pops a confirmation modal; a fingerprint mismatch is a close-only warning and does not connect. Desktop traffic statistics count TLS ciphertext at the socket layer. The window, Linux launcher, and Windows program icons use the Yuanqi Shenkong logo. On Linux, remote desktop needs X11 and libXtst (see above).
+The GUI `yuanqi-gui` offers the same capabilities as the CLI (tunnel client, remote shell, file browsing, remote desktop viewing) without memorizing commands. Its dark-blue header always shows operator / this-machine client / target status; Shell, Files, and Desktop are one click away; while connected it keeps a live two-minute upload/download traffic graph, current rates, and totals on screen. It has separate **Client token** and **Operator token** fields (both at least 32 characters) and shell / files / desktop / clipboard switches, all off by default, matching the CLI's `--enable-shell` / `--enable-files` / `--desktop` / `--clipboard`; the Desktop tab also carries the operator-side clipboard sync switch with its status line. The connection card shows TLS status, the full fingerprint, and the trust method; settings take an expected fingerprint, CA certificate path, server name, and known-hosts path, and a saved fingerprint can be forgotten with one click. First connection pops a confirmation modal; a fingerprint mismatch is a close-only warning and does not connect. Desktop traffic statistics count TLS ciphertext at the socket layer. The window, Linux launcher, and Windows program icons use the Yuanqi Shenkong logo. On Linux, remote desktop needs X11 and libXtst (see above).
 
 ## 隧道广度：UDP、域名路由、热重载、限速、仪表盘 · Tunnel Breadth: UDP, Domain Routing, Hot Reload, Rate Limits, Dashboard
 
@@ -471,6 +506,7 @@ Inside the TLS connection, the control channel carries length-prefixed frames (`
 | `0x20-0x2F` | 文件访问（列目录 / 上传 / 下载）/ file access (list / upload / download) | 2 |
 | `0x30-0x3F` | 远程桌面（屏幕、键盘、鼠标）/ remote desktop (screen, keyboard, mouse) | 3 |
 | `0x40-0x4F` | 隧道广度（UDP 转发、域名路由、转发注销）/ tunnel breadth (UDP forwards, domain routing, unregister) | 广度 breadth |
+| `0x50-0x5F` | 剪贴板文本同步（两端显式开启、默认关）/ clipboard text sync (opt-in at both ends, off by default) | 迭代 iteration |
 | `0xF0-0xFF` | 保留 / reserved | — |
 
 转发流支持 TCP 半关闭：发送方关掉写端后仍能读到回复（HTTP/1.0 风格、管道式工具都靠这个），流在两个方向都结束后才关闭。
@@ -486,14 +522,14 @@ These limits are built in; the behaviour you may notice:
 - 鉴权失败按来源 IP 限速：失败响应会被延迟（指数退避，最长 30 秒），反复失败会触发该 IP 的临时封禁（10 分钟内失败 10 次，封 10 分钟）。token 写错时连接会越来越慢、然后暂时连不上——先核对 token，别反复重试。
 - 并发连接上限：服务端全局 1024 条、每个来源 IP 32 条，超出的连接会被拒绝。
 - 空闲超时：服务端 60 秒没收到任何帧就断开连接；客户端 45 秒没收到任何帧（包括 Pong）就结束会话并自动重连。正常连接有 20 秒一次的 Ping 保活，不会误断。
-- 每台客户端的资源上限：转发 64 条（TCP+UDP+域名合计）、并发流 512 条、并发 shell 8 个、并发文件传输 8 个、桌面会话 4 个；超出的请求会被拒绝并说明原因。待处理的操作请求 120 秒过期。UDP 会话每条转发 256 个、每台客户端 1024 个，60 秒空闲回收，数据报上限 32 KiB、每会话每秒 1000 个。
+- 每台客户端的资源上限：转发 64 条（TCP+UDP+域名合计）、并发流 512 条、并发 shell 8 个、并发文件传输 8 个、桌面会话 4 个、剪贴板同步会话 4 个；超出的请求会被拒绝并说明原因。待处理的操作请求 120 秒过期（剪贴板同步会话是长会话，不受此限，靠显式关闭或断线结束）。UDP 会话每条转发 256 个、每台客户端 1024 个，60 秒空闲回收，数据报上限 32 KiB、每会话每秒 1000 个。
 - 背压：慢消费者不会让内存无限增长。转发/文件/shell 数据在队列满时暂停读取来源；中继路径队列满时关闭那一条流或传输并记日志，控制通道本身不受影响；桌面只保留最新一帧，旧帧直接丢弃。
 - 同名客户端重复连接时，新连接会顶掉旧会话（日志里有警告）；配了每客户端 token 时，名字与凭证绑定，冒充不了。
 
 - Auth failures are rate-limited per source IP: failure responses are delayed (exponential backoff, up to 30 seconds), and repeated failures trigger a temporary ban of that IP (10 failures within 10 minutes bans it for 10 minutes). With a wrong token, connects get slower and then stop working for a while — check the token instead of retrying.
 - Concurrent connection caps: 1024 globally on the server, 32 per source IP; connections beyond that are refused.
 - Idle timeouts: the server drops a connection after 60 seconds without any frame; the client ends the session and reconnects after 45 seconds without any frame (Pong included). Healthy connections are kept alive by a Ping every 20 seconds and are not dropped.
-- Per-client resource caps: 64 forwards (TCP+UDP+domains combined), 512 concurrent streams, 8 concurrent shell runs, 8 concurrent file transfers, 4 desktop sessions; requests beyond a cap are refused with a reason. Pending operator requests expire after 120 seconds. UDP sessions cap at 256 per forward and 1024 per client, reap after 60s idle, and allow 32 KiB per datagram at 1000 datagrams/second per session.
+- Per-client resource caps: 64 forwards (TCP+UDP+domains combined), 512 concurrent streams, 8 concurrent shell runs, 8 concurrent file transfers, 4 desktop sessions, 4 clipboard sync sessions; requests beyond a cap are refused with a reason. Pending operator requests expire after 120 seconds (clipboard sync sessions are long-lived and exempt; they end on explicit stop or disconnect). UDP sessions cap at 256 per forward and 1024 per client, reap after 60s idle, and allow 32 KiB per datagram at 1000 datagrams/second per session.
 - Backpressure: a slow consumer cannot grow memory without bound. Forward/file/shell producers pause reading their source when the queue is full; on relay paths a full queue closes that one stream or transfer and logs it, leaving the control channel unaffected; desktop keeps only the latest frame and drops stale ones.
 - If a client reconnects under a name that is already connected, the new connection replaces the old session (logged as a warning); with per-client tokens the name is bound to the credential and cannot be impersonated.
 
@@ -504,6 +540,7 @@ These limits are built in; the behaviour you may notice:
 - **第三阶段（已完成）：**远程桌面——看屏幕加键盘鼠标（见上文）。
 - **TLS（已完成）：**所有控制连接 TLS 1.2/1.3，服务端自签名身份自动生成并持久化，客户端/操作端指纹 pinning 首次确认，支持 CA 证书与自定义 CA；无明文模式，旧版明文端不兼容（见「TLS 与首次连接」）。
 - **双向 TLS（已完成，可选默认关）：**服务端 `--tls-client-ca` 要求客户端证书，`cert` 子命令生成 CA 与每台机器的证书，证书与 token 双重要求（见「双向 TLS」）。
+- **剪贴板同步（已完成）：**文本双向同步，两端显式开启、默认关，64 KiB 上限、防回环，图形界面与安卓有开关（见「剪贴板同步」）。
 - **隧道广度（已完成）：**UDP 转发、HTTP/HTTPS 域名路由、配置热重载、令牌桶限速、只读仪表盘（见「隧道广度」）。新功能默认关或最小权限：网关与仪表盘默认不开，限速默认不限，域名须已鉴权客户端声明。
 
 - **Phase 1 (done):** TCP port forwarding, token auth, auto-reconnect, multiple forwards, concurrent connections.
@@ -511,27 +548,28 @@ These limits are built in; the behaviour you may notice:
 - **Phase 3 (done):** remote desktop — screen viewing plus keyboard and mouse (see above).
 - **TLS (done):** TLS 1.2/1.3 on every control connection, a generated persistent self-signed server identity, fingerprint pinning with first-use confirmation on clients/operators, and support for CA-issued certificates and custom CAs; no plaintext mode, and old plaintext peers are incompatible (see "TLS and First Connection").
 - **Mutual TLS (done, optional, off by default):** server `--tls-client-ca` requires client certificates, the `cert` subcommand generates the CA and per-machine certificates, and certificate + token are both required (see "Mutual TLS").
+- **Clipboard sync (done):** bidirectional text sync, opt-in at both ends, off by default, 64 KiB cap, loop suppression, switches in the GUI and Android app (see "Clipboard Sync").
 - **Tunnel breadth (done):** UDP forwarding, HTTP/HTTPS domain routing, config hot reload, token-bucket rate limiting, and a read-only dashboard (see "Tunnel Breadth"). New surfaces are off or minimum-privilege by default: gateways and dashboard off, rate limits unlimited, domains claimable only by authenticated clients.
 
 ## 安全说明 · Security Notes
 
-- **操作端 token 权限很大：拿到它的人可以在每一台已连接且开启了对应功能的客户端上执行命令、移动文件、看屏幕。**把两个 token 都当 root 密码对待：至少 32 字符、随机生成、互不相同、不分享、不提交、泄露就轮换。客户端 token 只够让一台机器作为隧道客户端连上来，不能拿来当操作端用；只转发端口的客户端如果没开 `--enable-shell` / `--enable-files` / `--desktop`，操作端对它什么远程功能都用不了。
+- **操作端 token 权限很大：拿到它的人可以在每一台已连接且开启了对应功能的客户端上执行命令、移动文件、看屏幕。**把两个 token 都当 root 密码对待：至少 32 字符、随机生成、互不相同、不分享、不提交、泄露就轮换。客户端 token 只够让一台机器作为隧道客户端连上来，不能拿来当操作端用；只转发端口的客户端如果没开 `--enable-shell` / `--enable-files` / `--desktop` / `--clipboard`，操作端对它什么远程功能都用不了。剪贴板同步开启后，操作端复制的文本会写进客户端剪贴板、客户端复制的文本会回到操作端——剪贴板里可能有密码，只在信任的两端之间开启，用完关掉。
 - 服务端没配置操作端 token 时操作端连不上；不需要远程控制就别配。需要更细的隔离时，用 `[server.client_tokens]` 给每台客户端独立 token（共享客户端 token 随之失效），用 `[server.client_ports]` 限定每台客户端能注册的远程端口；特权远程端口（小于 1024）默认拒绝。
 - 鉴权失败有限速和临时 IP 封禁，连接数有上限，但这只是减速带，不是替代强 token 的理由。
 - 控制连接走 TLS 1.2/1.3 加密，服务端身份由指纹 pin 或 CA 校验确认，token 仍然必填。首次连接确认指纹时，务必和服务端启动日志逐字核对——随手点确认等于把信任交给中间人。指纹不一致时没有「仍然连接」，先带外核实是不是正常轮换。服务端私钥（`yuanqi-server-key.pem`）绝不分享、不提交；证书过期会被拒绝，哪怕 pin 对得上。开启 mTLS 后，CA 私钥（`ca-key.pem`）和每台机器的客户端私钥同样绝不分享、不提交，CA 私钥最好不放服务端；客户端证书没有吊销列表，吊销靠换 CA 重发。TLS 不替代防火墙和访问控制：控制端口仍建议只对需要连接的来源开放。
 - 转发出来的公网端口暴露的是本地服务本身：那个服务自己的协议（比如明文 HTTP）不会因为隧道加密而变安全，公网访问者到服务端这一段、以及客户端到本地服务这一段本地 TCP，都是服务自身协议的明文或密文，隧道只加密客户端↔服务端这一段。本地服务该上 HTTPS、该设密码的，照样要做。
 - token 优先用环境变量（`YUANQI_TOKEN` / `YUANQI_OPERATOR_TOKEN`）或配置文件传，少写在命令行里（命令行参数对同机其他用户可能可见）。配置文件在 Unix 上请设为仅本人可读（`chmod 600`），组/其他用户可读时程序会警告。绝不要把真实的 token、密钥或服务器地址提交到本仓库。
-- 日志不记录 token、shell 命令文本、文件内容或桌面帧内容；客户端名、文件名进日志前会清洗控制字符。
+- 日志不记录 token、shell 命令文本、文件内容、桌面帧内容或剪贴板文本（剪贴板只记字节数）；客户端名、文件名进日志前会清洗控制字符。
 - 域名先到先得意味着先连上的已鉴权客户端能占用域名：多租户场景请用 `[server.client_domains]` 和每客户端 token 把每台客户端能声明的域名圈死。仪表盘远程访问务必设强 token 并配合防火墙；它只读，但会暴露客户端名与转发拓扑。
 - 文件访问限定在客户端的文件根目录内，但 shell 以客户端自身的权限运行，工作目录就是文件根目录——只把客户端连接到你信任的服务端，只把操作端 token 交给信任这些机器的人。
 
-- **The operator token is powerful: anyone holding it can run commands, move files, and watch the screen on every connected client that has the matching feature enabled.** Treat both tokens like root passwords: at least 32 characters, randomly generated, different from each other, never shared, never committed, rotated when they leak. The client token only lets a machine connect as a tunnel client; it cannot be used as an operator credential. A forwarding-only client that never enabled `--enable-shell` / `--enable-files` / `--desktop` exposes no remote-control surface to operators at all.
+- **The operator token is powerful: anyone holding it can run commands, move files, and watch the screen on every connected client that has the matching feature enabled.** Treat both tokens like root passwords: at least 32 characters, randomly generated, different from each other, never shared, never committed, rotated when they leak. The client token only lets a machine connect as a tunnel client; it cannot be used as an operator credential. A forwarding-only client that never enabled `--enable-shell` / `--enable-files` / `--desktop` / `--clipboard` exposes no remote-control surface to operators at all. With clipboard sync on, text copied on the operator lands in the client's clipboard and text copied on the client comes back — clipboards hold passwords, so enable it only between ends you trust and turn it off when done.
 - With no operator token configured on the server, operators cannot connect; do not configure one if you do not need remote control. For finer isolation, give each client its own token via `[server.client_tokens]` (the shared client token then stops working) and restrict registerable remote ports via `[server.client_ports]`; privileged remote ports (below 1024) are refused by default.
 - Auth failures are rate-limited with temporary IP bans and connection counts are capped, but that is a speed bump, not a substitute for strong tokens.
 - Control connections are encrypted with TLS 1.2/1.3, the server's identity is confirmed by fingerprint pin or CA verification, and the token is still required. When confirming a fingerprint on first connection, compare it character by character with the server's startup log — confirming blindly hands your trust to a man in the middle. A fingerprint mismatch has no "connect anyway"; verify out of band that it is a legitimate rotation first. Never share or commit the server private key (`yuanqi-server-key.pem`); an expired certificate is refused even when the pin matches. With mTLS on, the CA private key (`ca-key.pem`) and each machine's client key get the same treatment — never shared, never committed, CA key preferably off the server — and with no revocation list, revoking means rotating the CA and re-issuing. TLS does not replace a firewall and access controls: still expose the control port only to sources that need it.
 - A forwarded public port exposes the local service itself: that service's own protocol (plain HTTP, say) does not become secure because the tunnel is encrypted. The public-visitor-to-server leg and the client-to-local-service leg (plain local TCP) carry whatever the service's own protocol is; the tunnel encrypts only the client↔server leg. If the local service needs HTTPS or a password, it still does.
 - Prefer passing tokens via the environment (`YUANQI_TOKEN` / `YUANQI_OPERATOR_TOKEN`) or a config file rather than the command line (command-line arguments may be visible to other users on the same machine). On Unix, keep config files owner-only (`chmod 600`); the program warns if they are group- or world-readable. Never commit a real token, key, or server address to this repository.
-- Logs never contain tokens, shell command text, file contents, or desktop frame contents; client names and file names are sanitized of control characters before logging.
+- Logs never contain tokens, shell command text, file contents, desktop frame contents, or clipboard text (clipboard activity logs byte counts only); client names and file names are sanitized of control characters before logging.
 - File access is confined to the client's file root, but the shell runs with the client's own privileges, with the file root as its working directory — only connect a client to a server you trust, and only hand the operator token to people you trust with those machines.
 
 ## 开发与测试 · Development and Testing

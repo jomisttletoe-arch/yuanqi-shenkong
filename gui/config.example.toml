@@ -33,6 +33,9 @@ rate_limit_bps = ""
 shell_enabled = false
 files_enabled = false
 desktop_enabled = false
+# Clipboard text sync with operators (operator must also turn it
+# on per session; 64 KiB cap, text only).
+clipboard_enabled = false
 desktop_fps = 5
 desktop_quality = 70
 desktop_format = "diff"

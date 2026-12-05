@@ -28,6 +28,7 @@ use tokio::task::JoinHandle;
 use tokio::time::timeout;
 
 use yuanqi_shenkong::client::{run_client_with_status, ClientEvent, ClientOptions};
+use yuanqi_shenkong::clipboard::ClipboardBackend;
 use yuanqi_shenkong::config::{DomainForward, Forward};
 use yuanqi_shenkong::desktop::DesktopConfig;
 use yuanqi_shenkong::server::{run_server, ServerOptions};
@@ -216,6 +217,8 @@ pub struct ClientSpec {
     pub config_path: Option<PathBuf>,
     pub enable_shell: bool,
     pub enable_files: bool,
+    pub clipboard_sync: bool,
+    pub clipboard_backend: Option<std::sync::Arc<dyn ClipboardBackend>>,
     pub desktop: Option<DesktopConfig>,
     pub file_root: PathBuf,
 }
@@ -231,6 +234,8 @@ impl ClientSpec {
             config_path: None,
             enable_shell: false,
             enable_files: false,
+            clipboard_sync: false,
+            clipboard_backend: None,
             desktop: None,
             file_root: dir.join("file-root"),
         }
@@ -269,6 +274,8 @@ pub async fn spawn_client_tls(
         desktop: spec.desktop,
         enable_shell: spec.enable_shell,
         enable_files: spec.enable_files,
+        clipboard_sync: spec.clipboard_sync,
+        clipboard_backend: spec.clipboard_backend,
         stats: None,
         tls,
     };

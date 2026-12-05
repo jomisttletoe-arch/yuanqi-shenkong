@@ -26,7 +26,9 @@ const val DATA_CHUNK_SIZE = 32 * 1024
 
 // Frame types: 0x01-0x0F tunnel + auth, 0x10-0x1F remote shell,
 // 0x20-0x2F file access, 0x30-0x3F remote desktop,
-// 0x40-0x4F tunnel breadth (UDP forwards, domain routing).
+// 0x40-0x4F tunnel breadth (UDP forwards, domain routing),
+// 0x50-0x5F clipboard text sync (opt-in at both ends, default off;
+// old peers ignore these frames and stay connected).
 const val FRAME_AUTH_REQUEST = 0x01
 const val FRAME_AUTH_RESPONSE = 0x02
 const val FRAME_REGISTER_FORWARD = 0x03
@@ -71,6 +73,15 @@ const val FRAME_OPEN_DOMAIN_STREAM = 0x46
 const val FRAME_UNREGISTER_FORWARD = 0x47
 const val FRAME_UNREGISTER_ACK = 0x48
 const val FRAME_FORWARD_REMOVED = 0x49
+/** Operator -> server: start clipboard text sync with a client. */
+const val FRAME_CLIPBOARD_SYNC_START = 0x50
+/** Sync state / acknowledgement / notice; enabled=false stops. */
+const val FRAME_CLIPBOARD_SYNC_STATE = 0x51
+/** One clipboard text (raw UTF-8 bytes, capped by MAX_CLIPBOARD_TEXT). */
+const val FRAME_CLIPBOARD_SET = 0x52
+
+/** Largest clipboard text synced, in UTF-8 bytes (64 KiB). */
+const val MAX_CLIPBOARD_TEXT = 64 * 1024
 
 /** Largest UDP datagram relayed through a UDP forward (32 KiB). */
 const val MAX_UDP_PACKET_SIZE = 32 * 1024
@@ -167,6 +178,14 @@ sealed class Frame {
     data class UnregisterAck(val kind: ForwardKind, val remotePort: Int, val domain: String, val ok: Boolean, val message: String) : Frame()
     /** Server removed this forward (e.g. allowlist tightened); session stays up. */
     data class ForwardRemoved(val kind: ForwardKind, val remotePort: Int, val domain: String, val message: String) : Frame()
+    data class ClipboardSyncStart(val sessionId: Int, val clientId: Int) : Frame()
+    data class ClipboardSyncState(
+        val sessionId: Int, val enabled: Boolean, val message: String
+    ) : Frame()
+    // Raw bytes, not String: the receiver validates UTF-8 and the
+    // size cap itself so a bad payload is dropped with a notice
+    // instead of breaking the connection. Never log the content.
+    data class ClipboardSet(val sessionId: Int, val data: ByteArray) : Frame()
     /** A frame type this build does not know yet; kept, not an error. */
     data class Unknown(val type: Int, val payload: ByteArray) : Frame()
 }
@@ -430,6 +449,22 @@ object FrameCodec {
                 out.str(frame.domain)
                 out.raw(frame.message.toByteArray(StandardCharsets.UTF_8))
             }
+            is Frame.ClipboardSyncStart -> {
+                out.u8(FRAME_CLIPBOARD_SYNC_START)
+                out.u32(frame.sessionId)
+                out.u32(frame.clientId)
+            }
+            is Frame.ClipboardSyncState -> {
+                out.u8(FRAME_CLIPBOARD_SYNC_STATE)
+                out.u32(frame.sessionId)
+                out.u8(if (frame.enabled) 1 else 0)
+                out.str(frame.message)
+            }
+            is Frame.ClipboardSet -> {
+                out.u8(FRAME_CLIPBOARD_SET)
+                out.u32(frame.sessionId)
+                out.raw(frame.data)
+            }
             is Frame.Unknown -> {
                 out.u8(frame.type)
                 out.raw(frame.payload)
@@ -628,6 +663,23 @@ object FrameCodec {
                 val remotePort = r.u16()
                 val domain = r.str()
                 Frame.ForwardRemoved(kind, remotePort, domain, r.restString())
+            }
+            FRAME_CLIPBOARD_SYNC_START -> {
+                val sessionId = r.u32()
+                val clientId = r.u32()
+                if (r.restBytes().isNotEmpty()) {
+                    throw IOException("trailing bytes in ClipboardSyncStart frame")
+                }
+                Frame.ClipboardSyncStart(sessionId, clientId)
+            }
+            FRAME_CLIPBOARD_SYNC_STATE -> {
+                val sessionId = r.u32()
+                val enabled = r.bool()
+                Frame.ClipboardSyncState(sessionId, enabled, r.str())
+            }
+            FRAME_CLIPBOARD_SET -> {
+                val sessionId = r.u32()
+                Frame.ClipboardSet(sessionId, r.restBytes())
             }
             else -> Frame.Unknown(ty, r.restBytes())
         }

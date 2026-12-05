@@ -141,6 +141,8 @@ async fn start_stack(echo_port: u16, dir: &std::path::Path) -> u16 {
                 desktop: None,
                 enable_shell: false,
                 enable_files: false,
+                clipboard_sync: false,
+                clipboard_backend: None,
                 stats: None,
                 tls: ClientTlsOptions {
                     fingerprint: Some(fingerprint),

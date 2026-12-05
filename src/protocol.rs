@@ -27,6 +27,7 @@
 //! 0x30-0x3F  remote desktop: screen frames, keyboard/mouse (phase 3)
 //! 0x40-0x4F  tunnel breadth: UDP forwards, HTTP/HTTPS domain
 //!            routing, unregister / server-removed notices
+//! 0x50-0x5F  clipboard text sync (opt-in on both ends)
 //! 0xF0-0xFF  reserved
 //! ```
 
@@ -45,6 +46,11 @@ fn max_frame_size_for(ty: u8) -> usize {
     match ty {
         FRAME_AUTH_REQUEST | FRAME_CLIENT_HELLO | FRAME_OPERATOR_HELLO => 8 * 1024,
         FRAME_STREAM_DATA | FRAME_FILE_DATA | FRAME_SHELL_OUTPUT => 256 * 1024,
+        // Clipboard text is capped at MAX_CLIPBOARD_TEXT (64 KiB)
+        // by both endpoints; the frame cap is higher so a peer that
+        // sends moderately oversize text gets it dropped with a
+        // notice instead of losing the connection.
+        FRAME_CLIPBOARD_SET => 256 * 1024,
         // One UDP datagram (capped at 32 KiB by both endpoints)
         // plus its 6-byte header.
         FRAME_UDP_PACKET => 64 * 1024,
@@ -82,7 +88,9 @@ fn max_frame_size_for(ty: u8) -> usize {
         | FRAME_OPEN_DOMAIN_STREAM
         | FRAME_UNREGISTER_FORWARD
         | FRAME_UNREGISTER_ACK
-        | FRAME_FORWARD_REMOVED => 64 * 1024,
+        | FRAME_FORWARD_REMOVED
+        | FRAME_CLIPBOARD_SYNC_START
+        | FRAME_CLIPBOARD_SYNC_STATE => 64 * 1024,
         _ => MAX_FRAME_SIZE, // Unknown: forward compatibility.
     }
 }
@@ -142,6 +150,18 @@ pub const FRAME_OPEN_DOMAIN_STREAM: u8 = 0x46;
 pub const FRAME_UNREGISTER_FORWARD: u8 = 0x47;
 pub const FRAME_UNREGISTER_ACK: u8 = 0x48;
 pub const FRAME_FORWARD_REMOVED: u8 = 0x49;
+// --- clipboard text sync (frame range 0x50-0x5F) ---
+pub const FRAME_CLIPBOARD_SYNC_START: u8 = 0x50;
+pub const FRAME_CLIPBOARD_SYNC_STATE: u8 = 0x51;
+pub const FRAME_CLIPBOARD_SET: u8 = 0x52;
+
+/// Maximum clipboard text carried by one ClipboardSet frame, in
+/// UTF-8 bytes (64 KiB). Larger local clipboard content is dropped
+/// by the sender (with a notice to its user) and never sent; a
+/// receiver drops oversize or non-UTF-8 payloads the same way.
+/// The limit is on bytes, not characters, so multi-byte text
+/// reaches it sooner.
+pub const MAX_CLIPBOARD_TEXT: usize = 64 * 1024;
 
 /// Maximum UDP datagram payload carried by one UdpPacket frame.
 /// Larger datagrams are dropped (and counted) by both endpoints:
@@ -603,6 +623,66 @@ pub enum Frame {
         domain: String,
         message: String,
     },
+    // --- clipboard text sync (frame range 0x50-0x5F) ---
+    //
+    // One clipboard session is one operator syncing text with one
+    // client, independent of any desktop session (it works with or
+    // without screen sharing). Both ends opt in explicitly and the
+    // default is off everywhere: the client owner enables it in
+    // the client configuration (`--clipboard`), the operator flips
+    // a switch in the GUI / Android app. With either side off, no
+    // clipboard is read or written and no ClipboardSet is sent.
+    //
+    //   ClipboardSyncStart : session_id u32, client_id u32
+    //                        (operator -> server only; the server
+    //                        forwards ClipboardSyncState enabled
+    //                        to the client under a wire id)
+    //   ClipboardSyncState : session_id u32, enabled u8,
+    //                        message (rest of frame, UTF-8)
+    //                        operator -> server -> client:
+    //                        enabled=false stops the session;
+    //                        client -> server -> operator: the
+    //                        acknowledgement / notice (enabled is
+    //                        the state the client is actually in,
+    //                        message says why when it refused or
+    //                        dropped something)
+    //   ClipboardSet       : session_id u32, data (rest of frame:
+    //                        UTF-8 text bytes, at most
+    //                        MAX_CLIPBOARD_TEXT)
+    //
+    // The payload is raw bytes, not a protocol string, so a
+    // receiver can drop invalid UTF-8 or oversize text with a
+    // notice instead of treating it as a protocol error that
+    // kills the connection (see clipboard::validate_clipboard_bytes).
+    // Enabling sync does not push the current clipboard either
+    // way: both ends baseline what is already there and only
+    // changes made after enabling travel. Each end suppresses
+    // the echo of text it just wrote from the peer, so a value
+    // crosses once and never loops.
+    //
+    // Compatibility: an older server/client/operator decodes
+    // these types as Unknown and ignores them, so the session
+    // simply never starts (the operator sees no acknowledgement
+    // and reports that) and the connection stays up.
+    /// Operator -> server. Start clipboard sync with `client_id`.
+    ClipboardSyncStart {
+        session_id: u32,
+        client_id: u32,
+    },
+    /// Either direction (see above). `enabled` is the requested
+    /// state operator -> client, and the actual state plus a
+    /// human-readable `message` client -> operator.
+    ClipboardSyncState {
+        session_id: u32,
+        enabled: bool,
+        message: String,
+    },
+    /// Either direction. New clipboard text for the session, as
+    /// UTF-8 bytes (validated by the receiver, see above).
+    ClipboardSet {
+        session_id: u32,
+        data: Vec<u8>,
+    },
     /// Either direction. A frame type this build does not know yet.
     /// Kept (not an error) so newer peers can add message kinds without
     /// breaking older endpoints: the frame is ignored, the connection lives.
@@ -856,6 +936,32 @@ impl std::fmt::Debug for Frame {
                 domain.len(),
                 message.len()
             ),
+            Frame::ClipboardSyncStart {
+                session_id,
+                client_id,
+            } => write!(
+                f,
+                "ClipboardSyncStart {{ session_id: {}, client_id: {} }}",
+                session_id, client_id
+            ),
+            Frame::ClipboardSyncState {
+                session_id,
+                enabled,
+                message,
+            } => write!(
+                f,
+                "ClipboardSyncState {{ session_id: {}, enabled: {}, message_len: {} }}",
+                session_id,
+                enabled,
+                message.len()
+            ),
+            // Clipboard text routinely holds passwords: length only.
+            Frame::ClipboardSet { session_id, data } => write!(
+                f,
+                "ClipboardSet {{ session_id: {}, data_len: {} }}",
+                session_id,
+                data.len()
+            ),
             Frame::Unknown { ty, payload } => {
                 write!(f, "Unknown {{ ty: {:#04x}, payload_len: {} }}", ty, payload.len())
             }
@@ -1065,6 +1171,9 @@ impl Frame {
             Frame::UnregisterForward { .. } => FRAME_UNREGISTER_FORWARD,
             Frame::UnregisterAck { .. } => FRAME_UNREGISTER_ACK,
             Frame::ForwardRemoved { .. } => FRAME_FORWARD_REMOVED,
+            Frame::ClipboardSyncStart { .. } => FRAME_CLIPBOARD_SYNC_START,
+            Frame::ClipboardSyncState { .. } => FRAME_CLIPBOARD_SYNC_STATE,
+            Frame::ClipboardSet { .. } => FRAME_CLIPBOARD_SET,
             Frame::Unknown { ty, .. } => *ty,
         }
     }
@@ -1471,6 +1580,29 @@ impl Frame {
                 put_u16(&mut buf, *remote_port);
                 put_str(&mut buf, domain)?;
                 put_bytes(&mut buf, message.as_bytes());
+            }
+            Frame::ClipboardSyncStart {
+                session_id,
+                client_id,
+            } => {
+                buf.push(FRAME_CLIPBOARD_SYNC_START);
+                put_u32(&mut buf, *session_id);
+                put_u32(&mut buf, *client_id);
+            }
+            Frame::ClipboardSyncState {
+                session_id,
+                enabled,
+                message,
+            } => {
+                buf.push(FRAME_CLIPBOARD_SYNC_STATE);
+                put_u32(&mut buf, *session_id);
+                buf.push(if *enabled { 1 } else { 0 });
+                put_bytes(&mut buf, message.as_bytes());
+            }
+            Frame::ClipboardSet { session_id, data } => {
+                buf.push(FRAME_CLIPBOARD_SET);
+                put_u32(&mut buf, *session_id);
+                put_bytes(&mut buf, data);
             }
             Frame::Unknown { ty, payload } => {
                 buf.push(*ty);
@@ -1941,6 +2073,33 @@ impl Frame {
                     domain,
                     message,
                 }
+            }
+            FRAME_CLIPBOARD_SYNC_START => {
+                let session_id = get_u32(payload, &mut pos)?;
+                let client_id = get_u32(payload, &mut pos)?;
+                ensure_end(payload, pos)?;
+                Frame::ClipboardSyncStart {
+                    session_id,
+                    client_id,
+                }
+            }
+            FRAME_CLIPBOARD_SYNC_STATE => {
+                let session_id = get_u32(payload, &mut pos)?;
+                let enabled = get_bool(payload, &mut pos)?;
+                let message = get_string(payload, &mut pos)?;
+                Frame::ClipboardSyncState {
+                    session_id,
+                    enabled,
+                    message,
+                }
+            }
+            FRAME_CLIPBOARD_SET => {
+                let session_id = get_u32(payload, &mut pos)?;
+                // Raw bytes on purpose: UTF-8 and size validation
+                // happen at the endpoint, which drops bad text
+                // with a notice instead of failing the connection.
+                let data = payload[pos..].to_vec();
+                Frame::ClipboardSet { session_id, data }
             }
             other => Frame::Unknown {
                 ty: other,
@@ -2543,5 +2702,103 @@ mod tests {
         payload.extend_from_slice(&1u32.to_be_bytes());
         payload.push(0);
         assert!(Frame::decode_payload(&payload).is_err());
+    }
+
+    #[test]
+    fn clipboard_frames_round_trip() {
+        match round_trip(&Frame::ClipboardSyncStart {
+            session_id: 7,
+            client_id: 3,
+        }) {
+            Frame::ClipboardSyncStart {
+                session_id,
+                client_id,
+            } => assert_eq!((session_id, client_id), (7, 3)),
+            other => panic!("wrong frame: {:?}", other),
+        }
+        for enabled in [true, false] {
+            match round_trip(&Frame::ClipboardSyncState {
+                session_id: 7,
+                enabled,
+                message: "clipboard sync is not enabled on this client".to_string(),
+            }) {
+                Frame::ClipboardSyncState {
+                    session_id,
+                    enabled: e2,
+                    message,
+                } => {
+                    assert_eq!(session_id, 7);
+                    assert_eq!(e2, enabled);
+                    assert_eq!(message, "clipboard sync is not enabled on this client");
+                }
+                other => panic!("wrong frame: {:?}", other),
+            }
+        }
+        // Multi-byte UTF-8 text, empty text (clear), and the exact
+        // size cap all round-trip byte for byte.
+        for data in [
+            "hello \u{4e16}\u{754c}".as_bytes().to_vec(),
+            Vec::new(),
+            vec![b'a'; MAX_CLIPBOARD_TEXT],
+        ] {
+            match round_trip(&Frame::ClipboardSet {
+                session_id: 7,
+                data: data.clone(),
+            }) {
+                Frame::ClipboardSet { session_id, data: d2 } => {
+                    assert_eq!(session_id, 7);
+                    assert_eq!(d2, data);
+                }
+                other => panic!("wrong frame: {:?}", other),
+            }
+        }
+        assert!(Frame::ClipboardSet {
+            session_id: 7,
+            data: vec![]
+        }
+        .is_control());
+    }
+
+    #[test]
+    fn clipboard_strict_decode_and_caps() {
+        // Trailing bytes on the fixed-layout start frame.
+        let mut p = vec![FRAME_CLIPBOARD_SYNC_START];
+        p.extend_from_slice(&7u32.to_be_bytes());
+        p.extend_from_slice(&3u32.to_be_bytes());
+        p.push(0);
+        assert!(Frame::decode_payload(&p).is_err());
+        // Boolean byte must be exactly 0 or 1.
+        let mut p = vec![FRAME_CLIPBOARD_SYNC_STATE];
+        p.extend_from_slice(&7u32.to_be_bytes());
+        p.push(2);
+        assert!(Frame::decode_payload(&p).is_err());
+        // Oversize / invalid-UTF-8 clipboard payloads still decode:
+        // the endpoint drops them with a notice instead of the
+        // connection dying on a protocol error.
+        let mut p = vec![FRAME_CLIPBOARD_SET];
+        p.extend_from_slice(&7u32.to_be_bytes());
+        p.extend_from_slice(&vec![0xffu8; MAX_CLIPBOARD_TEXT + 1]);
+        match Frame::decode_payload(&p).expect("decode oversize") {
+            Frame::ClipboardSet { data, .. } => {
+                assert_eq!(data.len(), MAX_CLIPBOARD_TEXT + 1)
+            }
+            other => panic!("wrong frame: {:?}", other),
+        }
+        // But the per-type frame cap still bounds allocation: a
+        // ClipboardSet frame may not exceed 256 KiB on the wire.
+        assert_eq!(max_frame_size_for(FRAME_CLIPBOARD_SET), 256 * 1024);
+        assert_eq!(max_frame_size_for(FRAME_CLIPBOARD_SYNC_START), 64 * 1024);
+        assert_eq!(max_frame_size_for(FRAME_CLIPBOARD_SYNC_STATE), 64 * 1024);
+    }
+
+    #[test]
+    fn clipboard_debug_never_prints_text() {
+        let frame = Frame::ClipboardSet {
+            session_id: 7,
+            data: b"hunter2-secret".to_vec(),
+        };
+        let dbg = format!("{:?}", frame);
+        assert!(!dbg.contains("hunter2"), "debug leaked text: {}", dbg);
+        assert!(dbg.contains("data_len: 14"), "debug: {}", dbg);
     }
 }

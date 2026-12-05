@@ -9,9 +9,11 @@
 //! Phase 2: the client also serves remote-control requests that the
 //! server routes to it from an operator — run a shell command and stream
 //! its output back, list a directory, send a file, receive a file.
-//! Shell, file access and desktop sharing are all opt-in
-//! (`--enable-shell`, `--enable-files`, `--desktop`); with an opt-in
-//! off, requests are refused cleanly so the operator never hangs.
+//! Shell, file access, desktop sharing and clipboard sync are all
+//! opt-in (`--enable-shell`, `--enable-files`, `--desktop`,
+//! `--clipboard`); with an opt-in off, requests are refused cleanly
+//! so the operator never hangs, and a clipboard that was never
+//! opted in is never read or written.
 //! File access is confined to a file root (default: the working
 //! directory); paths are canonicalized and must stay inside it, so `..`
 //! and symlinks cannot escape. Shell commands run under the platform
@@ -26,6 +28,7 @@
 //! consumer can never grow memory or stall the dispatch loop.
 //! Desktop frames go through the sink's latest-frame mailbox.
 
+use crate::clipboard::ClipboardBackend;
 use crate::config::{sanitize_for_log, validate_token, DomainForward, FileConfig, Forward};
 use crate::desktop::{negotiate_format, DesktopConfig, DesktopService};
 use crate::protocol::{
@@ -201,6 +204,15 @@ pub struct ClientOptions {
     pub desktop: Option<DesktopConfig>,
     pub enable_shell: bool,
     pub enable_files: bool,
+    /// Opt in to clipboard text sync (default off at the
+    /// CLI/config layer). The operator must also turn it on per
+    /// session; with this off, sync requests are refused and the
+    /// clipboard is never read or written.
+    pub clipboard_sync: bool,
+    /// Injected clipboard backend for tests/embedding. `None`
+    /// (production) runs clipboard sync in the desktop helper
+    /// against the system clipboard.
+    pub clipboard_backend: Option<Arc<dyn ClipboardBackend>>,
     /// Optional traffic counters for the control connection
     /// (TLS ciphertext bytes up/down at the socket, cumulative
     /// across reconnects). The GUI passes its own so it can draw a
@@ -394,6 +406,14 @@ pub async fn run_client_with_status(
         }
     };
     tracing::info!("file root: {}", file_root.display());
+    tracing::info!(
+        "clipboard sync {}",
+        if opts.clipboard_sync {
+            "enabled"
+        } else {
+            "disabled"
+        }
+    );
     tracing::info!(
         "remote shell {}, file access {}",
         if opts.enable_shell {
@@ -984,7 +1004,10 @@ async fn run_session(
     let transfer_sem = Arc::new(Semaphore::new(MAX_TRANSFERS));
     let list_sem = Arc::new(Semaphore::new(MAX_LISTS));
     let dial_sem = Arc::new(Semaphore::new(MAX_DIALS));
-    let desktop_service = Arc::new(DesktopService::new(sink.clone()));
+    let desktop_service = Arc::new(DesktopService::with_clipboard_backend(
+        sink.clone(),
+        opts.clipboard_backend.clone(),
+    ));
     let ack_waiters: AckWaiters = Arc::new(Mutex::new(HashMap::new()));
     let udp_sessions: UdpSessions = Arc::new(Mutex::new(HashMap::new()));
     // Publish the live session for the config watcher.
@@ -1489,6 +1512,7 @@ struct ReloadBaseline {
     enable_shell: bool,
     enable_files: bool,
     desktop: bool,
+    clipboard: bool,
     tls_fingerprint: Option<String>,
     tls_known_hosts: Option<PathBuf>,
     tls_ca_cert: Option<PathBuf>,
@@ -1509,6 +1533,7 @@ impl ReloadBaseline {
             enable_shell: opts.enable_shell,
             enable_files: opts.enable_files,
             desktop: opts.desktop.is_some(),
+            clipboard: opts.clipboard_sync,
             tls_fingerprint: opts.tls.fingerprint.map(|f| f.to_string()),
             tls_known_hosts: opts.tls.known_hosts.clone(),
             tls_ca_cert: opts.tls.ca_cert.clone(),
@@ -1562,6 +1587,11 @@ impl ReloadBaseline {
         if let Some(v) = cli.desktop {
             if v != self.desktop {
                 anyhow::bail!("desktop changed: restart required, reload rejected");
+            }
+        }
+        if let Some(v) = cli.clipboard {
+            if v != self.clipboard {
+                anyhow::bail!("clipboard changed: restart required, reload rejected");
             }
         }
         let checks: [(&str, Option<String>, Option<String>); 6] = [
@@ -2681,6 +2711,55 @@ async fn dispatch_loop(
                 last_good_seq,
             } => {
                 desktop_service.keyframe_request(session_id, last_good_seq);
+            }
+            Frame::ClipboardSyncState {
+                session_id,
+                enabled,
+                ..
+            } => {
+                if enabled && !opts.clipboard_sync {
+                    // Owner never opted in: refuse cleanly, and
+                    // the clipboard is not read or written.
+                    tracing::info!(
+                        "clipboard sync session {} refused: not enabled on this client",
+                        session_id
+                    );
+                    send_ctrl_best_effort(
+                        sink,
+                        Frame::ClipboardSyncState {
+                            session_id,
+                            enabled: false,
+                            message: "clipboard sync is not enabled on this client \
+                                (restart it with --clipboard)"
+                                .to_string(),
+                        },
+                    )
+                    .await;
+                } else if enabled {
+                    if let Err(message) = desktop_service.clipboard_enable(session_id).await {
+                        send_ctrl_best_effort(
+                            sink,
+                            Frame::ClipboardSyncState {
+                                session_id,
+                                enabled: false,
+                                message,
+                            },
+                        )
+                        .await;
+                    }
+                } else {
+                    desktop_service.clipboard_disable(session_id).await;
+                }
+            }
+            Frame::ClipboardSet { session_id, data } => {
+                if !opts.clipboard_sync {
+                    tracing::info!(
+                        "clipboard text for session {} ignored: sync not enabled on this client",
+                        session_id
+                    );
+                } else {
+                    desktop_service.clipboard_set(session_id, data).await;
+                }
             }
             Frame::Ping => {
                 if let Err(e) = send_ctrl(sink, Frame::Pong).await {
