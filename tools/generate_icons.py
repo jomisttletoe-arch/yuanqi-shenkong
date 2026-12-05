@@ -2,8 +2,12 @@
 """Generate every 元启深空 icon from the base64 master logo.
 
 The repository stores the logo as text (`assets/logo.png.b64`, the
-616x616 master PNG base64-encoded) so the whole source tree stays
-UTF-8. All derived icons are generated at build/packaging time:
+1000x1000 first frame of the animated logo, base64-encoded) so the
+whole source tree stays UTF-8. Program icons (Android launcher /
+round / adaptive, desktop PNG set, Windows .ico) are the logo
+composited on a white background; only the in-app logo images
+stay transparent. All derived icons are generated at
+build/packaging time:
 
   generate_icons.py desktop <dir>   icon-<size>.png set + .ico
   generate_icons.py ico <path>      multi-size Windows .ico only
@@ -200,6 +204,23 @@ class Image:
         return encode_png(self.width, self.height, self.rgba, with_alpha)
 
 
+def on_white(img):
+    """Copy of the image alpha-composited over a white background
+    (fully opaque), for program icons. Compositing happens on the
+    master before resizing so edges blend into white cleanly."""
+    out = bytearray(img.rgba)
+    for i in range(0, len(out), 4):
+        a = out[i + 3]
+        if a == 255:
+            continue
+        inv = 255 - a
+        out[i] = (out[i] * a + 255 * inv) // 255
+        out[i + 1] = (out[i + 1] * a + 255 * inv) // 255
+        out[i + 2] = (out[i + 2] * a + 255 * inv) // 255
+        out[i + 3] = 255
+    return Image(img.width, img.height, out)
+
+
 def circle_masked(img):
     """Copy of a square image with alpha clipped to the inscribed
     circle (1px anti-aliased edge), for Android round icons."""
@@ -222,8 +243,9 @@ def circle_masked(img):
 
 
 def adaptive_foreground(logo):
-    """432x432 transparent canvas with the logo at 340x340 centred,
-    matching the adaptive-icon foreground the UI phase shipped."""
+    """432x432 transparent canvas with the logo at 340x340 centred;
+    the adaptive-icon background colour is white, so the composed
+    icon is logo-on-white while the foreground stays transparent."""
     canvas = 432
     inner = 340
     offset = (canvas - inner) // 2
@@ -237,10 +259,11 @@ def adaptive_foreground(logo):
 
 
 def ico_bytes(logo):
-    """Multi-size .ico with PNG-compressed entries."""
+    """Multi-size .ico with PNG-compressed white-background entries."""
+    white = on_white(logo)
     entries = []
     for size in ICO_SIZES:
-        entries.append((size, logo.resize(size).png_bytes(with_alpha=True)))
+        entries.append((size, white.resize(size).png_bytes(with_alpha=True)))
     header = struct.pack("<HHH", 0, 1, len(entries))
     offset = 6 + 16 * len(entries)
     directory = bytearray()
@@ -288,17 +311,20 @@ def main(argv):
     elif mode == "ico":
         write(target, ico_bytes(logo))
     elif mode == "desktop":
+        white = on_white(logo)
         for size in DESKTOP_SIZES:
             write(os.path.join(target, "icon-%d.png" % size),
-                  logo.resize(size).png_bytes(with_alpha=True))
+                  white.resize(size).png_bytes(with_alpha=True))
         write(os.path.join(target, "yuanqi-shenkong.ico"), ico_bytes(logo))
     elif mode == "desktop-png":
+        white = on_white(logo)
         for size in DESKTOP_SIZES:
             write(os.path.join(target, "icon-%d.png" % size),
-                  logo.resize(size).png_bytes(with_alpha=True))
+                  white.resize(size).png_bytes(with_alpha=True))
     elif mode == "android":
+        white = on_white(logo)
         for folder, size in ANDROID_MIPMAPS:
-            scaled = logo.resize(size)
+            scaled = white.resize(size)
             write(os.path.join(target, folder, "ic_launcher.png"),
                   scaled.png_bytes(with_alpha=True))
             write(os.path.join(target, folder, "ic_launcher_round.png"),

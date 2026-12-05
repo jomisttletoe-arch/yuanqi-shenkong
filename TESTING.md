@@ -1301,3 +1301,24 @@ animated loop in-app), and the live traffic graph stays.
   `ConnectFragment` (tap row to switch, active row checked).
   Light status/navigation bars requested in the theme. Not
   run on a device or emulator.
+
+### White-background program icons
+
+Program icons on both platforms are now the logo (first frame
+of the animated logo) on a white background; in-app logo areas
+stay transparent (animated loop + static fallback). Android:
+launcher PNGs composited on white in both generators (Gradle
+task and `tools/generate_icons.py`), round icons white inside
+the circle, adaptive background colour `#FFFFFF` with the
+transparent foreground on top. Desktop: `tools/generate_icons.py`
+desktop PNG set (16-512) and `.ico` entries (16-256) white,
+GUI window/taskbar icon rendered white by `gui/build.rs`
+(`OUT_DIR/icon.png`; embedded Windows `.ico` likewise), Linux
+packaging icons via the same generator. Verified by pixel
+checks on every generated size (corners/top edge exactly
+white, centre carries logo colours, in-app logo and adaptive
+foreground corners still transparent) — generated files are
+real logo renders, not placeholders. Android source + assets
+(including the generated white icons) synced to the user's PC
+at `E:\MUSE\yuanqi-shenkong\` and hash-checked there; nothing
+written to C:. No APK built, no device run.

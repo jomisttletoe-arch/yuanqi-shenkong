@@ -4,11 +4,11 @@
 //! The repository stores the logo as text (`assets/logo.png.b64`,
 //! the master PNG base64-encoded, and `assets/logo-anim.gif.b64`,
 //! the animated transparent logo) so the source tree stays
-//! UTF-8. This script decodes them into `OUT_DIR/logo.png` and
-//! `OUT_DIR/logo-anim.gif`, which the GUI embeds with
-//! `include_bytes!`: the PNG for the window/taskbar icon (static)
-//! and as the in-app fallback, the GIF for the looping top-bar
-//! logo animation. On Windows targets it also builds a multi-size
+//! UTF-8. This script decodes them into `OUT_DIR/logo.png`
+//! (transparent, in-app fallback), `OUT_DIR/icon.png` (logo on
+//! a white background, window/taskbar program icon) and
+//! `OUT_DIR/logo-anim.gif` (looping top-bar logo animation),
+//! which the GUI embeds with `include_bytes!`. On Windows targets it also builds a multi-size
 //! `.ico` (PNG entries) in `OUT_DIR` and compiles a tiny resource
 //! script referencing it with `windres`, so Explorer/taskbar show
 //! the 元启深空 logo instead of a generic icon. If `windres` is
@@ -35,6 +35,14 @@ fn main() {
     let logo_png = out_dir.join("logo.png");
     std::fs::write(&logo_png, &png)
         .unwrap_or_else(|e| panic!("cannot write {}: {}", logo_png.display(), e));
+    // Program icon: the same logo composited on white, matching
+    // the Android launcher and packaging icons. The in-app logo
+    // above stays transparent.
+    let icon_png = out_dir.join("icon.png");
+    let icon_bytes = white_background_png(&png)
+        .unwrap_or_else(|e| panic!("cannot render white-background icon: {}", e));
+    std::fs::write(&icon_png, &icon_bytes)
+        .unwrap_or_else(|e| panic!("cannot write {}: {}", icon_png.display(), e));
 
     let anim_source = manifest_dir.join("../assets/logo-anim.gif.b64");
     println!("cargo:rerun-if-changed={}", anim_source.display());
@@ -105,10 +113,26 @@ fn embed_windows_icon(png: &[u8], out_dir: &Path) {
     println!("cargo:warning=windres not found or failed; building without embedded icon");
 }
 
-/// Multi-size .ico with PNG-compressed entries (16..256), the same
-/// set `tools/generate_icons.py` produces for packaging.
-fn build_ico(png: &[u8]) -> Result<Vec<u8>, String> {
+/// The master logo alpha-composited over a white background,
+/// encoded as PNG (program-icon form; in-app stays transparent).
+fn white_background_png(png: &[u8]) -> Result<Vec<u8>, String> {
     let master = image::load_from_memory(png).map_err(|e| e.to_string())?;
+    let (w, h) = (master.width(), master.height());
+    let mut canvas = image::RgbaImage::from_pixel(w, h, image::Rgba([255, 255, 255, 255]));
+    image::imageops::overlay(&mut canvas, &master.to_rgba8(), 0, 0);
+    let mut buf = Cursor::new(Vec::new());
+    canvas
+        .write_to(&mut buf, image::ImageFormat::Png)
+        .map_err(|e| e.to_string())?;
+    Ok(buf.into_inner())
+}
+
+/// Multi-size .ico with PNG-compressed white-background entries
+/// (16..256), the same set `tools/generate_icons.py` produces
+/// for packaging.
+fn build_ico(png: &[u8]) -> Result<Vec<u8>, String> {
+    let white = white_background_png(png)?;
+    let master = image::load_from_memory(&white).map_err(|e| e.to_string())?;
     let sizes = [16u32, 24, 32, 48, 64, 128, 256];
     let mut entries: Vec<(u32, Vec<u8>)> = Vec::new();
     for size in sizes {

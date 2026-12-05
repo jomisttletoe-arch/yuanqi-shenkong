@@ -87,9 +87,15 @@ val generateLauncherIcons by tasks.registering {
         val master = ImageIO.read(ByteArrayInputStream(png))
             ?: error("cannot decode logo PNG from ${logoSource.asFile}")
 
-        fun scaled(size: Int, type: Int): BufferedImage {
+        // Program icons (launcher/round) are the logo on a white
+        // background; the in-app logo stays transparent.
+        fun scaled(size: Int, type: Int, whiteBackground: Boolean = false): BufferedImage {
             val img = BufferedImage(size, size, type)
             val g = img.createGraphics()
+            if (whiteBackground) {
+                g.color = java.awt.Color.WHITE
+                g.fillRect(0, 0, size, size)
+            }
             g.setRenderingHint(
                 RenderingHints.KEY_INTERPOLATION,
                 RenderingHints.VALUE_INTERPOLATION_BILINEAR
@@ -106,8 +112,8 @@ val generateLauncherIcons by tasks.registering {
         }
 
         for ((folder, size) in mipmapSizes) {
-            write(scaled(size, BufferedImage.TYPE_INT_ARGB), "$folder/ic_launcher.png")
-            val round = scaled(size, BufferedImage.TYPE_INT_ARGB)
+            write(scaled(size, BufferedImage.TYPE_INT_ARGB, whiteBackground = true), "$folder/ic_launcher.png")
+            val round = scaled(size, BufferedImage.TYPE_INT_ARGB, whiteBackground = true)
             val g = round.createGraphics()
             g.composite = AlphaComposite.DstIn
             g.fill(Ellipse2D.Float(0f, 0f, size.toFloat(), size.toFloat()))
@@ -117,7 +123,9 @@ val generateLauncherIcons by tasks.registering {
         // In-app branding image.
         write(scaled(256, BufferedImage.TYPE_INT_ARGB), "drawable-nodpi/logo.png")
         // Adaptive-icon foreground: logo at 340x340 centred on a
-        // transparent 432x432 canvas; adaptive background is transparent too.
+        // transparent 432x432 canvas; the adaptive background
+        // colour is white (ic_launcher_background), so the
+        // composed icon is logo-on-white.
         val foreground = BufferedImage(432, 432, BufferedImage.TYPE_INT_ARGB)
         val g = foreground.createGraphics()
         g.setRenderingHint(

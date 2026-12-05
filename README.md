@@ -506,9 +506,9 @@ P2P direct links let remote-control frames **between an operator and a client** 
 
 ## 安装包 · Packages
 
-从源码构建见上文；发布包由 `packaging/` 下的脚本生成（`pack-linux.sh`、 `pack-deb.sh`、`pack-windows.sh`，均不联网、不依赖第三方服务）。三个包都包含本 README。静态程序图标取自动图 logo 的第一帧，透明底图标由 `assets/logo.png.b64`（base64 文本）在构建/打包时自动生成（窗口、Linux 应用菜单、Windows `.ico`、安卓启动图标）；软件内 logo 区循环播放 `assets/logo-anim.gif.b64` 动图；`assets/logo.svg` 只是备用矢量版，不作图标源。源码树里没有二进制图片。
+从源码构建见上文；发布包由 `packaging/` 下的脚本生成（`pack-linux.sh`、 `pack-deb.sh`、`pack-windows.sh`，均不联网、不依赖第三方服务）。三个包都包含本 README。静态程序图标取自动图 logo 的第一帧、白底，由 `assets/logo.png.b64`（base64 文本）在构建/打包时自动生成（窗口、Linux 应用菜单、Windows `.ico`、安卓启动图标）；软件内 logo 区保持透明底、循环播放 `assets/logo-anim.gif.b64` 动图；`assets/logo.svg` 只是备用矢量版，不作图标源。源码树里没有二进制图片。
 
-Build from source as above; release packages are produced by the scripts in `packaging/` (`pack-linux.sh`, `pack-deb.sh`, `pack-windows.sh`; no network, no third-party service). All three packages include this README. Static program icons come from the first frame of the animated logo: transparent icons are generated automatically at build/packaging time from `assets/logo.png.b64` (base64 text) — window, Linux launcher, Windows `.ico`, Android launcher — while in-app logo areas loop `assets/logo-anim.gif.b64`; `assets/logo.svg` is only a spare vector version, not the icon source. The source tree contains no binary images.
+Build from source as above; release packages are produced by the scripts in `packaging/` (`pack-linux.sh`, `pack-deb.sh`, `pack-windows.sh`; no network, no third-party service). All three packages include this README. Static program icons come from the first frame of the animated logo: white-background icons are generated automatically at build/packaging time from `assets/logo.png.b64` (base64 text) — window, Linux launcher, Windows `.ico`, Android launcher — while in-app logo areas stay transparent and loop `assets/logo-anim.gif.b64`; `assets/logo.svg` is only a spare vector version, not the icon source. The source tree contains no binary images.
 
 | 包 Package | 内容 Contents | 安装与运行 Install & run |
 | ---------- | ------------- | ------------------------ |
