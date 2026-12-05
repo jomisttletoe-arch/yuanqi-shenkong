@@ -203,6 +203,17 @@ impl FramePacer {
         }
     }
 
+    /// Change the capture interval (adaptive rate control).
+    /// The grid re-bases so the new rate applies from now,
+    /// without a catch-up burst or a long first wait.
+    pub fn set_interval(&mut self, interval: Duration) {
+        self.interval = interval;
+        let now = std::time::Instant::now();
+        if self.next > now + interval {
+            self.next = now + interval;
+        }
+    }
+
     /// Wait until the next scheduled capture start. Returns
     /// false when the stop channel fired (or disconnected)
     /// during the wait.
@@ -221,6 +232,141 @@ impl FramePacer {
         }
         true
     }
+}
+
+/// Adaptive rate/quality/resolution control for one capture
+/// session: end-to-end latency beats picture quality.
+///
+/// Pressure signals (a full capture queue, a keyframe request
+/// from downstream — meaning frames were dropped or the chain
+/// desynchronised — or an encode that overruns the frame
+/// interval) step the level up immediately; five quiet seconds
+/// step it back down, one rung at a time, so recovery does not
+/// oscillate. Rungs, from the session's configured caps:
+///
+/// * 0: configured fps/quality, full resolution;
+/// * 1: half fps, fast compression (diff) / lower JPEG quality;
+/// * 2: quarter fps, fast, half resolution (2x2 box average);
+/// * 3: eighth fps (floor 2), fast, half resolution.
+///
+/// Frame dimensions change with the scale; decoders already
+/// handle size changes (diff forces a keyframe), and input
+/// coordinates stay in frame space via `SessionView::scale`.
+pub struct Adaptive {
+    level: u8,
+    last_pressure: std::time::Instant,
+    last_change: std::time::Instant,
+}
+
+impl Adaptive {
+    pub fn new() -> Adaptive {
+        let now = std::time::Instant::now();
+        Adaptive {
+            level: 0,
+            last_pressure: now - Duration::from_secs(60),
+            last_change: now,
+        }
+    }
+
+    pub fn level(&self) -> u8 {
+        self.level
+    }
+
+    /// Record a pressure signal. Returns true when the level
+    /// stepped up (caller reapplies parameters + keyframes).
+    pub fn pressure(&mut self) -> bool {
+        self.last_pressure = std::time::Instant::now();
+        if self.level < 3 {
+            self.level += 1;
+            self.last_change = self.last_pressure;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Periodic recovery check. Returns true when the level
+    /// stepped back down.
+    pub fn tick(&mut self) -> bool {
+        if self.level > 0
+            && self.last_pressure.elapsed() >= Duration::from_secs(5)
+            && self.last_change.elapsed() >= Duration::from_secs(5)
+        {
+            self.level -= 1;
+            self.last_change = std::time::Instant::now();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Effective (fps, quality, scale) at the current level for
+    /// a session configured with `cfg` caps.
+    pub fn params(&self, cfg: &DesktopConfig) -> (u8, u8, u8) {
+        match self.level {
+            0 => (cfg.fps, cfg.quality, 1),
+            1 => ((cfg.fps / 2).max(5), cfg.quality.min(20), 1),
+            2 => ((cfg.fps / 4).max(3), cfg.quality.min(15), 2),
+            _ => ((cfg.fps / 8).max(2), cfg.quality.min(10), 2),
+        }
+    }
+}
+
+impl Default for Adaptive {
+    fn default() -> Adaptive {
+        Adaptive::new()
+    }
+}
+
+/// Halve an RGB24 frame by 2x2 box averaging (adaptive
+/// half-resolution rung). Odd edges drop the last row/column.
+/// Returns (rgb, width, height) at the reduced size.
+pub fn downscale_half(rgb: &[u8], width: u16, height: u16) -> (Vec<u8>, u16, u16) {
+    let (w, h) = (width as usize, height as usize);
+    let (ow, oh) = (w / 2, h / 2);
+    let mut out = vec![0u8; ow * oh * 3];
+    for y in 0..oh {
+        for x in 0..ow {
+            let src = ((y * 2) * w + x * 2) * 3;
+            let dst = (y * ow + x) * 3;
+            for c in 0..3 {
+                let sum = rgb[src + c] as u32
+                    + rgb[src + 3 + c] as u32
+                    + rgb[src + w * 3 + c] as u32
+                    + rgb[src + w * 3 + 3 + c] as u32;
+                out[dst + c] = (sum / 4) as u8;
+            }
+        }
+    }
+    (out, ow as u16, oh as u16)
+}
+
+/// Apply the adaptive level's parameters to a capture loop:
+/// pacer interval, encoder quality, and the shared view scale
+/// (input mapping). Returns the scale now in effect. The
+/// caller forces a keyframe on the next frame after a change
+/// (frame size may have changed).
+pub fn apply_adaptive(
+    adaptive: &Adaptive,
+    cfg: &DesktopConfig,
+    pacer: &mut FramePacer,
+    encoder: &mut FrameEncoder,
+    view: &std::sync::Arc<std::sync::Mutex<SessionView>>,
+    session_id: u32,
+) -> u8 {
+    let (fps, quality, scale) = adaptive.params(cfg);
+    pacer.set_interval(Duration::from_micros(1_000_000 / fps.max(1) as u64));
+    encoder.set_quality(quality);
+    view.lock().unwrap().scale = scale;
+    tracing::info!(
+        "desktop session {}: adaptive level {} ({} fps, quality {}, scale {})",
+        session_id,
+        adaptive.level(),
+        fps,
+        quality,
+        scale
+    );
+    scale
 }
 
 /// Negotiate the effective desktop format for one session.
@@ -442,6 +588,11 @@ pub struct SessionView {
     pub selection: MonitorSelection,
     pub monitors: Vec<MonitorInfo>,
     pub geometry: Option<ViewGeometry>,
+    /// Adaptive downscale factor currently in effect (1 or 2):
+    /// frames go out at canvas/scale and operator input
+    /// coordinates are in that scaled frame space, so input
+    /// mapping multiplies back by this factor.
+    pub scale: u8,
 }
 
 impl Default for SessionView {
@@ -450,6 +601,7 @@ impl Default for SessionView {
             selection: MonitorSelection::All,
             monitors: Vec::new(),
             geometry: None,
+            scale: 1,
         }
     }
 }
@@ -559,6 +711,16 @@ impl FrameEncoder {
                 None,
             )),
         }
+    }
+
+    /// Change the quality/compression-effort level mid-session
+    /// (adaptive control). Diff pixels stay lossless; only the
+    /// encoder effort (and JPEG quality) changes.
+    pub fn set_quality(&mut self, quality: u8) {
+        self.cfg.quality = quality.clamp(1, 100);
+        self.diff.set_level(crate::diff::CompressionLevel::from_quality(
+            self.cfg.quality,
+        ));
     }
 
     /// Mark a diff frame as queued: its pixels become the
@@ -993,9 +1155,42 @@ pub fn handle_input_view(
     key: u32,
     pressed: u8,
 ) -> Result<(), String> {
-    validate_input(view.map(|v| (v.width, v.height)), kind, x, y, key, pressed)?;
+    handle_input_scaled(view, 1, kind, x, y, key, pressed)
+}
+
+/// Like [`handle_input_view`], but the operator's coordinates
+/// are in the adaptively downscaled frame space (canvas /
+/// `scale`): validation runs against the scaled size and the
+/// point is multiplied back to canvas pixels before the
+/// display-origin translation, so a click lands where the
+/// operator tapped even at half resolution.
+pub fn handle_input_scaled(
+    view: Option<ViewGeometry>,
+    scale: u8,
+    kind: u8,
+    x: u16,
+    y: u16,
+    key: u32,
+    pressed: u8,
+) -> Result<(), String> {
+    let scale = scale.max(1) as u32;
+    validate_input(
+        view.map(|v| {
+            (
+                (v.width as u32 / scale) as u16,
+                (v.height as u32 / scale) as u16,
+            )
+        }),
+        kind,
+        x,
+        y,
+        key,
+        pressed,
+    )?;
     let (vx, vy) = match view {
-        Some(v) if kind == 0 || kind == 1 => map_input_coords(&v, x, y)?,
+        Some(v) if kind == 0 || kind == 1 => {
+            map_input_coords(&v, (x as u32 * scale) as u16, (y as u32 * scale) as u16)?
+        }
         _ => (x as i32, y as i32),
     };
     platform::inject_input(kind, vx, vy, key, pressed)
@@ -1651,6 +1846,9 @@ mod platform {
         let mut pacer = super::FramePacer::new(cfg.frame_interval());
         let mut seq: u32 = 0;
         let mut encoder = super::FrameEncoder::new(cfg);
+        let mut adaptive = super::Adaptive::new();
+        let mut adapt_scale: u8 = 1;
+        let mut adapt_keyframe = false;
         let mut cur_geometry = start_geometry;
         let mut grab_failures: u32 = 0;
         let mut last_enum = std::time::Instant::now();
@@ -1659,6 +1857,12 @@ mod platform {
             // first frame goes immediately), or stop early.
             if !pacer.wait(&stop) {
                 break;
+            }
+            if adaptive.tick() {
+                adapt_scale = super::apply_adaptive(
+                    &adaptive, &cfg, &mut pacer, &mut encoder, &view, session_id,
+                );
+                adapt_keyframe = true;
             }
             // Re-enumerate displays at most twice a second
             // (audit H6, throttled): a resolution change or a
@@ -1819,13 +2023,25 @@ mod platform {
             // reference describes a different rectangle. The diff
             // encoder also keyframes on size change by itself;
             // this covers same-size switches to another display.
-            let force_keyframe = keyframe.swap(false, std::sync::atomic::Ordering::SeqCst)
-                || geometry_changed
-                || fell_back;
+            let kf_requested = keyframe.swap(false, std::sync::atomic::Ordering::SeqCst);
+            if kf_requested && !geometry_changed && adaptive.pressure() {
+                adapt_scale = super::apply_adaptive(
+                    &adaptive, &cfg, &mut pacer, &mut encoder, &view, session_id,
+                );
+            }
+            let force_keyframe =
+                kf_requested || geometry_changed || fell_back || adapt_keyframe;
+            adapt_keyframe = false;
+            let (rgb, frame_w, frame_h) = if adapt_scale == 2 {
+                super::downscale_half(&rgb, raw.width as u16, raw.height as u16)
+            } else {
+                (rgb, raw.width as u16, raw.height as u16)
+            };
+            let encode_started = std::time::Instant::now();
             let (encoded, commit) = match encoder.encode(
                 seq,
-                raw.width as u16,
-                raw.height as u16,
+                frame_w,
+                frame_h,
                 &rgb,
                 force_keyframe,
             ) {
@@ -1854,11 +2070,17 @@ mod platform {
                 seq = seq.wrapping_add(1);
                 continue;
             }
+            if encode_started.elapsed() > cfg.frame_interval() * 3 / 2 && adaptive.pressure() {
+                adapt_scale = super::apply_adaptive(
+                    &adaptive, &cfg, &mut pacer, &mut encoder, &view, session_id,
+                );
+                adapt_keyframe = true;
+            }
             let frame = Frame::DesktopFrame {
                 session_id,
                 seq,
-                width: raw.width as u16,
-                height: raw.height as u16,
+                width: frame_w,
+                height: frame_h,
                 format: cfg.format as u8,
                 data: encoded,
             };
@@ -1866,10 +2088,18 @@ mod platform {
             // Latest-frame policy: if the parent is behind, drop
             // this frame instead of queueing stale screen data.
             // A dropped diff frame is not committed, so the delta
-            // chain stays intact (see diff.rs).
+            // chain stays intact (see diff.rs). A full queue is
+            // also an adaptive pressure signal.
             match tx.try_send(frame) {
                 Ok(()) => encoder.commit(commit, rgb),
-                Err(std::sync::mpsc::TrySendError::Full(_)) => {}
+                Err(std::sync::mpsc::TrySendError::Full(_)) => {
+                    if adaptive.pressure() {
+                        adapt_scale = super::apply_adaptive(
+                            &adaptive, &cfg, &mut pacer, &mut encoder, &view, session_id,
+                        );
+                        adapt_keyframe = true;
+                    }
+                }
                 Err(std::sync::mpsc::TrySendError::Disconnected(_)) => break,
             }
         }
@@ -2484,11 +2714,20 @@ mod platform {
         let mut pacer = super::FramePacer::new(cfg.frame_interval());
         let mut seq: u32 = 0;
         let mut encoder = super::FrameEncoder::new(cfg);
+        let mut adaptive = super::Adaptive::new();
+        let mut adapt_scale: u8 = 1;
+        let mut adapt_keyframe = false;
         let mut cur_geometry = start_geometry;
         let mut last_enum = std::time::Instant::now();
         loop {
             if !pacer.wait(&stop) {
                 break;
+            }
+            if adaptive.tick() {
+                adapt_scale = super::apply_adaptive(
+                    &adaptive, &cfg, &mut pacer, &mut encoder, &view, session_id,
+                );
+                adapt_keyframe = true;
             }
             // Re-enumerate at most twice a second, like the
             // Linux loop (see there for the reasoning).
@@ -2559,9 +2798,21 @@ mod platform {
                 }
             };
             // A canvas switch forces a keyframe (see Linux loop).
-            let force_keyframe = keyframe.swap(false, std::sync::atomic::Ordering::SeqCst)
-                || geometry_changed
-                || fell_back;
+            let kf_requested = keyframe.swap(false, std::sync::atomic::Ordering::SeqCst);
+            if kf_requested && !geometry_changed && adaptive.pressure() {
+                adapt_scale = super::apply_adaptive(
+                    &adaptive, &cfg, &mut pacer, &mut encoder, &view, session_id,
+                );
+            }
+            let force_keyframe =
+                kf_requested || geometry_changed || fell_back || adapt_keyframe;
+            adapt_keyframe = false;
+            let (rgb, w, h) = if adapt_scale == 2 {
+                super::downscale_half(&rgb, w, h)
+            } else {
+                (rgb, w, h)
+            };
+            let encode_started = std::time::Instant::now();
             let (encoded, commit) = match encoder.encode(seq, w, h, &rgb, force_keyframe) {
                 Ok(v) => v,
                 Err(e) => {
@@ -2593,10 +2844,23 @@ mod platform {
                 format: cfg.format as u8,
                 data: encoded,
             };
+            if encode_started.elapsed() > cfg.frame_interval() * 3 / 2 && adaptive.pressure() {
+                adapt_scale = super::apply_adaptive(
+                    &adaptive, &cfg, &mut pacer, &mut encoder, &view, session_id,
+                );
+                adapt_keyframe = true;
+            }
             seq = seq.wrapping_add(1);
             match tx.try_send(frame) {
                 Ok(()) => encoder.commit(commit, rgb),
-                Err(std::sync::mpsc::TrySendError::Full(_)) => {}
+                Err(std::sync::mpsc::TrySendError::Full(_)) => {
+                    if adaptive.pressure() {
+                        adapt_scale = super::apply_adaptive(
+                            &adaptive, &cfg, &mut pacer, &mut encoder, &view, session_id,
+                        );
+                        adapt_keyframe = true;
+                    }
+                }
                 Err(std::sync::mpsc::TrySendError::Disconnected(_)) => break,
             }
         }
@@ -3647,7 +3911,7 @@ fn kill_child(child: &Arc<Mutex<Option<tokio::process::Child>>>) {
 
 /// Minimum spacing between keyframe requests forwarded to the
 /// helper for one session.
-const KEYFRAME_REQUEST_MIN_INTERVAL: Duration = Duration::from_millis(500);
+const KEYFRAME_REQUEST_MIN_INTERVAL: Duration = Duration::from_millis(100);
 
 /// Forward one keyframe request to the helper, throttled per
 /// session (see [`DesktopService::keyframe_request`]). Unknown or
@@ -4079,8 +4343,8 @@ async fn helper_main() -> anyhow::Result<()> {
 
     // Capture loops (blocking threads) -> bounded sync channel ->
     // bridge thread -> this dispatch loop.
-    let (cap_tx, cap_rx) = std::sync::mpsc::sync_channel::<Frame>(8);
-    let (out_tx, mut out_rx) = mpsc::channel::<Frame>(16);
+    let (cap_tx, cap_rx) = std::sync::mpsc::sync_channel::<Frame>(2);
+    let (out_tx, mut out_rx) = mpsc::channel::<Frame>(4);
     std::thread::spawn(move || {
         while let Ok(frame) = cap_rx.recv() {
             if out_tx.blocking_send(frame).is_err() {
@@ -4091,7 +4355,7 @@ async fn helper_main() -> anyhow::Result<()> {
 
     // Writer task: frames to the parent. Desktop frames are
     // try_send (drop when the parent is behind); ack/stop await.
-    let (wr_tx, mut wr_rx) = mpsc::channel::<Frame>(8);
+    let (wr_tx, mut wr_rx) = mpsc::channel::<Frame>(4);
     let writer = tokio::spawn(async move {
         while let Some(frame) = wr_rx.recv().await {
             if write_frame(&mut stdout, &frame).await.is_err() {
@@ -4175,12 +4439,14 @@ async fn helper_main() -> anyhow::Result<()> {
                         // move/button/key order is preserved. The
                         // canvas geometry translates the point by
                         // the selected display's origin.
-                        let geometry = sessions.get(&session_id)
-                            .map(|s| s.view.lock().unwrap().geometry);
-                        match geometry {
-                            Some(geometry) => {
+                        let view_state = sessions.get(&session_id).map(|s| {
+                            let view = s.view.lock().unwrap();
+                            (view.geometry, view.scale)
+                        });
+                        match view_state {
+                            Some((geometry, scale)) => {
                                 let result = tokio::task::spawn_blocking(move || {
-                                    handle_input_view(geometry, kind, x, y, key, pressed)
+                                    handle_input_scaled(geometry, scale, kind, x, y, key, pressed)
                                 }).await;
                                 match result {
                                     Ok(Err(e)) => tracing::info!(
@@ -4482,6 +4748,41 @@ mod tests {
             DesktopConfig::new(30, 70, DesktopFormat::Diff).frame_interval(),
             Duration::from_micros(33_333)
         );
+    }
+
+    #[test]
+    fn adaptive_steps_down_under_pressure_and_params_shrink() {
+        let cfg = DesktopConfig::new(60, 70, DesktopFormat::Diff);
+        let mut a = Adaptive::new();
+        assert_eq!(a.params(&cfg), (60, 70, 1));
+        assert!(a.pressure());
+        assert_eq!(a.params(&cfg), (30, 20, 1));
+        assert!(a.pressure());
+        assert_eq!(a.params(&cfg), (15, 15, 2));
+        assert!(a.pressure());
+        assert_eq!(a.params(&cfg), (7, 10, 2));
+        assert!(!a.pressure(), "level caps at 3");
+        assert!(!a.tick(), "no instant recovery after pressure");
+        // Low configured caps keep sane floors.
+        let low = DesktopConfig::new(5, 70, DesktopFormat::Diff);
+        assert_eq!(a.params(&low), (2, 10, 2));
+    }
+
+    #[test]
+    fn downscale_half_box_averages() {
+        // 4x2: left block all 40, right block 0/100/200/255 mix.
+        let mut rgb = vec![40u8; 4 * 2 * 3];
+        rgb[6] = 0;
+        rgb[9] = 100;
+        rgb[18] = 200;
+        rgb[21] = 255;
+        let (out, w, h) = downscale_half(&rgb, 4, 2);
+        assert_eq!((w, h), (2, 1));
+        assert_eq!(out[0], 40);
+        assert_eq!(out[3], 138); // (0+100+200+255)/4
+        // Odd edges drop the last row/column.
+        let (_, w, h) = downscale_half(&[0u8; 5 * 3 * 3], 5, 3);
+        assert_eq!((w, h), (2, 1));
     }
 
     #[test]

@@ -187,7 +187,7 @@ fn default_file_root() -> String {
     ".".to_string()
 }
 fn default_desktop_fps() -> u8 {
-    5
+    30
 }
 fn default_desktop_quality() -> u8 {
     70

@@ -418,7 +418,7 @@ The client does not share its screen by default. To let an operator watch this m
 ```sh
 yuanqi-shenkong client --server YOUR-SERVER:7000 --token YOUR-SECRET-TOKEN \
   --name my-laptop --desktop
-# --desktop-fps N       采集帧率 1-60（默认 5） / capture rate 1-60 fps (default 5)
+# --desktop-fps N       采集帧率 1-60（默认 30） / capture rate 1-60 fps (default 30)
 # --desktop-quality N   质量 1-100（默认 70；JPEG 质量，或 diff 压缩级别 1-33 快 / 34-85 均衡 / 86-100 最高） / quality 1-100 (default 70; JPEG quality, or diff compression level 1-33 fast / 34-85 balanced / 86-100 max)
 # --desktop-format F    diff（默认，无损差分）、jpeg 或 png / diff (default, lossless), jpeg or png
 ```
@@ -741,14 +741,14 @@ yuanqi-shenkong desktop --server YOUR-SERVER:7000 --operator-token YOUR-OPERATOR
 #                watch S seconds, then stop (default 0 = no time limit)
 # --out-dir DIR  帧保存目录（默认 desktop-frames）
 #                where frames land (default "desktop-frames")
-# --fps N        请求帧率 1-60（默认 5） / requested fps 1-60 (default 5)
+# --fps N        请求帧率 1-60（默认 30） / requested fps 1-60 (default 30)
 # --quality N    质量 1-100（默认 70；JPEG 质量，或 diff 压缩级别 1-33 快 / 34-85 均衡 / 86-100 最高） / quality 1-100 (default 70; JPEG quality, or diff compression level 1-33 fast / 34-85 balanced / 86-100 max)
 # --format F     diff（默认，无损差分）、jpeg 或 png / diff (default, lossless), jpeg or png
 ```
 
 `--frames` 和 `--duration` 至少要有一个非零（两个都为 0 会报错）。帧文件按捕获顺序命名为 `frame-000000.png`、`frame-000001.png`……（jpeg 格式则为 `.jpg`）。帧率与质量会被客户端钳制进合理范围（帧率 1-60，质量 1-100；diff 时质量是压缩级别，像素始终无损）；单帧超过 16 MiB 会被跳过，而不是拆断连接。`diff` 与 `png` 都是无损的；大面积噪声画面（视频、照片）无损差分可能比 JPEG 全帧更占带宽，这类场景显式选 `jpeg`（有损）。
 
-At least one of `--frames` / `--duration` must be non-zero (both zero is an error). Frame files are named `frame-000000.png`, `frame-000001.png`, ... in capture order (`.jpg` for JPEG). FPS and quality are clamped by the client into sane ranges (fps 1-60, quality 1-100; for diff, quality is the compression-effort level and pixels stay lossless), and the effective value is the smaller of the client owner's setting and the operator's request — the operator cannot raise it past the owner's cap. A frame over 16 MiB is skipped instead of breaking the connection. `diff` and `png` are lossless; large noisy areas (video, photos) can cost more lossless-diff bandwidth than JPEG full frames, so pick `jpeg` (lossy) explicitly for that workload.
+At least one of `--frames` / `--duration` must be non-zero (both zero is an error). Frame files are named `frame-000000.png`, `frame-000001.png`, ... in capture order (`.jpg` for JPEG). FPS and quality are clamped by the client into sane ranges (fps 1-60, quality 1-100; for diff, quality is the compression-effort level and pixels stay lossless), and the effective value is the smaller of the client owner's setting and the operator's request — the operator cannot raise it past the owner's cap. When the link cannot keep up, capture automatically steps fps, compression level and resolution down (half resolution at most) and recovers gradually; the newest frame wins, stale frames are dropped instead of queued, and keyboard/mouse input rides a priority lane. A frame over 16 MiB is skipped instead of breaking the connection. `diff` and `png` are lossless; large noisy areas (video, photos) can cost more lossless-diff bandwidth than JPEG full frames, so pick `jpeg` (lossy) explicitly for that workload.
 
 发输入事件用 `--input`（可重复，按顺序执行；第一帧到达后才发送）：
 
@@ -889,11 +889,11 @@ On first connection to a self-signed server, a modal shows the full fingerprint:
 
 - **Shell**：输入命令，在选中客户端上执行，输出和退出码直接显示在窗口里。选中客户端没开 `--enable-shell`（或图形界面里没勾 shell）时会显示拒绝原因。
 - **Files**：浏览选中客户端的文件（相对它的文件根目录），可以下载到本机、把本机文件上传上去。选中客户端没开 `--enable-files` 时会被拒绝并说明原因。上传下载同样做大小 + SHA-256 全程校验，先落临时文件、校验通过才改名，失败只删临时文件，不毁原有同名文件。
-- **Desktop**：实时看选中客户端的屏幕。点一下画面获得焦点后，鼠标点击和打字会发给远端。远端客户端必须用 `--desktop` 启动才分享屏幕；没开的会拒绝并说明原因。帧默认无损差分（diff，只传变化区域），也可切 JPEG/PNG 全帧，默认 5 fps；大面积噪声画面可切 JPEG 省带宽。Desktop 页还有「剪贴板同步」开关（默认关，与桌面会话独立，不看屏幕也能开）：目标客户端须用 `--clipboard` 启动，开启后两边复制的文本互相同步（上限 64 KiB），开关旁显示状态与字节数；开启时已有的剪贴板内容不推送，复制一次新的才同步。
+- **Desktop**：实时看选中客户端的屏幕。点一下画面获得焦点后，鼠标点击和打字会发给远端。远端客户端必须用 `--desktop` 启动才分享屏幕；没开的会拒绝并说明原因。帧默认无损差分（diff，只传变化区域），也可切 JPEG/PNG 全帧，默认 30 fps；大面积噪声画面可切 JPEG 省带宽。Desktop 页还有「剪贴板同步」开关（默认关，与桌面会话独立，不看屏幕也能开）：目标客户端须用 `--clipboard` 启动，开启后两边复制的文本互相同步（上限 64 KiB），开关旁显示状态与字节数；开启时已有的剪贴板内容不推送，复制一次新的才同步。
 
 - **Shell**: type a command, run it on the selected client, and see the output and exit code right in the window. If the selected client has not enabled `--enable-shell` (or the shell checkbox in its GUI), the refusal reason is shown.
 - **Files**: browse the selected client's files (relative to its file root), download them here, or upload local files. If the selected client has not enabled `--enable-files`, requests are refused with a reason. Uploads and downloads are verified end to end (size + SHA-256) via a temp file renamed only after verification; a failed transfer deletes only the temp file and never destroys an existing file of the same name.
-- **Desktop**: watch the selected client's screen live. Click the picture to focus it, then mouse clicks and typing are sent to the remote machine. The remote client must have been started with `--desktop` to share; one without it refuses with a reason. Frames are lossless diff by default (changed rectangles only), switchable to full-frame JPEG/PNG, at 5 fps by default; switch to JPEG to save bandwidth on large noisy areas. The Desktop tab also has a Clipboard sync switch (off by default, independent of the desktop session — it works without watching the screen): the target client must have been started with `--clipboard`; once on, text copied on either side syncs to the other (64 KiB cap), with status and byte counts beside the switch. Existing clipboard content is not pushed on enable; copy something new to sync it.
+- **Desktop**: watch the selected client's screen live. Click the picture to focus it, then mouse clicks and typing are sent to the remote machine. The remote client must have been started with `--desktop` to share; one without it refuses with a reason. Frames are lossless diff by default (changed rectangles only), switchable to full-frame JPEG/PNG, at 30 fps by default; switch to JPEG to save bandwidth on large noisy areas. The Desktop tab also has a Clipboard sync switch (off by default, independent of the desktop session — it works without watching the screen): the target client must have been started with `--clipboard`; once on, text copied on either side syncs to the other (64 KiB cap), with status and byte counts beside the switch. Existing clipboard content is not pushed on enable; copy something new to sync it.
 
 ### 设置文件 · Settings File
 

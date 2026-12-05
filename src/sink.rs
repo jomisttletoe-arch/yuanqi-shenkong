@@ -66,9 +66,16 @@ pub const DATA_CAPACITY: usize = 64;
 pub const RELAY_WAIT: std::time::Duration = std::time::Duration::from_secs(15);
 /// DesktopFrame format byte for the lossless diff payload.
 const DESKTOP_FORMAT_DIFF: u8 = 2;
-/// Per-session diff queue caps in the desktop mailbox.
-const DESKTOP_QUEUE_CAP_FRAMES: usize = 16;
-const DESKTOP_QUEUE_CAP_BYTES: usize = 32 * 1024 * 1024;
+/// Per-session diff queue caps in the desktop mailbox. Kept
+/// shallow on purpose (latency over smoothness): four frames at
+/// 30 fps is ~130 ms of queueing worst case, and overflow drops
+/// the whole stale chain + requests a keyframe instead of
+/// letting the viewer fall seconds behind. The capture side
+/// also adapts fps/quality/resolution down under pressure
+/// (see desktop::Adaptive), so overflow is the last resort,
+/// not the steady state.
+const DESKTOP_QUEUE_CAP_FRAMES: usize = 4;
+const DESKTOP_QUEUE_CAP_BYTES: usize = 8 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SinkError {
@@ -348,8 +355,24 @@ impl FrameSink {
         }
     }
 
+    /// Try to send a control frame without waiting: the priority
+    /// lane the writer drains first. Desktop input and keyframe
+    /// requests relayed by the server go here so a bulk transfer
+    /// or a big desktop frame queued as data can never delay or
+    /// crowd out a click; a full control channel (64) means the
+    /// peer is wedged and dropping is correct.
+    pub fn try_send_control(&self, frame: Frame) -> Result<(), SinkError> {
+        if self.close_state.is_closed() {
+            return Err(SinkError::Closed);
+        }
+        self.control_tx.try_send(frame).map_err(|e| match e {
+            mpsc::error::TrySendError::Full(_) => SinkError::Full,
+            mpsc::error::TrySendError::Closed(_) => SinkError::Closed,
+        })
+    }
+
     /// Try to send a data frame without waiting. Only for frames
-    /// that may be dropped when the channel is full (desktop input).
+    /// that may be dropped when the channel is full.
     pub fn try_send_data(&self, frame: Frame) -> Result<(), SinkError> {
         if self.close_state.is_closed() {
             return Err(SinkError::Closed);

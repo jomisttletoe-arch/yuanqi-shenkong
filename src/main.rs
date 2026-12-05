@@ -220,7 +220,7 @@ enum Command {
         /// the client never agreed to share.
         #[arg(long)]
         desktop: bool,
-        /// Desktop capture rate in frames per second (1-60, default 5).
+        /// Desktop capture rate in frames per second (1-60, default 30).
         #[arg(long)]
         desktop_fps: Option<u8>,
         /// Desktop quality 1-100 (default 70): JPEG quality, or
@@ -393,8 +393,8 @@ enum Command {
         /// Which client: name, id, or peer address (default: first).
         #[arg(long)]
         client: Option<String>,
-        /// Frames per second to request (1-60, default 5).
-        #[arg(long, default_value_t = 5)]
+        /// Frames per second to request (1-60, default 30).
+        #[arg(long, default_value_t = 30)]
         fps: u8,
         /// Quality 1-100 (default 70): JPEG quality, or for
         /// diff the compression-effort level (1-33 fast, 34-85
@@ -863,7 +863,7 @@ async fn main() -> Result<()> {
             let desktop_cfg = if desktop_enabled {
                 let fps = desktop_fps
                     .or_else(|| cli_cfg.and_then(|c| c.desktop_fps))
-                    .unwrap_or(5);
+                    .unwrap_or(30);
                 let quality = desktop_quality
                     .or_else(|| cli_cfg.and_then(|c| c.desktop_quality))
                     .unwrap_or(70);

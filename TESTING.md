@@ -1322,3 +1322,64 @@ real logo renders, not placeholders. Android source + assets
 (including the generated white icons) synced to the user's PC
 at `E:\MUSE\yuanqi-shenkong\` and hash-checked there; nothing
 written to C:. No APK built, no device run.
+
+### Low-latency desktop: latest frame first, input priority, adaptive rate
+
+Latency over picture quality, end to end:
+
+- Queues are shallow everywhere a desktop frame can wait:
+  capture channel 2, helper out/writer 4, sink mailbox and
+  operator session queue 4 frames / 8 MiB (was 16 / 32 MiB).
+  Overflow still drops the whole stale diff chain and
+  requests a keyframe (throttle 500 -> 100 ms), so the viewer
+  never replays seconds-old frames; the chain restarts clean
+  on the keyframe instead of tearing.
+- Input priority: the server relay now forwards DesktopInput,
+  DesktopKeyframeRequest and DesktopSelectMonitor on the
+  control lane (`FrameSink::try_send_control`, drained first
+  by the writer) instead of the data lane, where a bulk
+  transfer or big frame could delay or crowd out a click.
+  The operator side already sent input via control.
+- Adaptive controller in the capture loops (both platforms):
+  pressure signals (full capture queue, downstream keyframe
+  request = dropped/desynced frames, encode overrunning
+  1.5x the frame interval) step down immediately through
+  fps/2+fast compression, fps/4+fast+half resolution
+  (2x2 box average), fps/8 (floor 2)+fast+half resolution;
+  five quiet seconds step back up one rung. Input
+  coordinates are in the (possibly halved) frame space and
+  are multiplied back before injection
+  (`handle_input_scaled`), so clicks land correctly at half
+  resolution; frame size changes force a keyframe.
+- Default fps raised 5 -> 30 everywhere (CLI operator and
+  client, GUI config, Android): 5 fps was a slideshow, and
+  the adaptive ladder now protects slow links instead.
+
+Measured end-to-end latency (this VM, Xvfb 1280x800, diff,
+quality 70; painter flips the whole screen colour every
+600 ms, operator CLI saves reconstructed PNGs; latency =
+saved-line time minus flip time for the first frame showing
+the new colour, so it includes PNG encode+write on the
+operator and up to one frame interval of phase — an upper
+bound on glass-to-glass):
+
+| mode | cap | delivered | latency median (min-max), n=20 |
+|---|---|---|---|
+| relay, before | 30 | 30.3 fps | 69 ms (64-79) |
+| relay, after | 30 | 30.2 fps | 68 ms (64-82) |
+| P2P direct, before | 30 | 30.2 fps | 61 ms (55-69) |
+| P2P direct, after | 30 | 30.2 fps | 51 ms (48-197*) |
+| relay, after | 60 | 47.7 fps | 63 ms (53-95) |
+| P2P direct, after | 60 | 47.4 fps | 67 ms (46-239*) |
+
+*First flips of the P2P runs include link/session startup;
+steady-state P2P 30 fps flips were 48-61 ms. At a 60 fps cap
+the full-screen-flip workload saturates the operator's PNG
+saving (~47 fps delivered); early P2P flips queued to
+109-239 ms, then the adaptive ladder stepped the session
+down and latency settled to 46-67 ms — the queue bound
+working as designed instead of growing. Localhost has no
+WAN queueing, so relay numbers barely move; the shallow
+queues bound worst-case queueing to ~4 frames (~130 ms at
+30 fps) where 16 frames allowed ~530 ms. Real WAN loss/
+jitter still unmeasured.

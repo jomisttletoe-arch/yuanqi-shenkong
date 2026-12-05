@@ -1985,7 +1985,7 @@ async fn relay_to_operator(
             // delta, so ask the client for a keyframe (droppable;
             // the client throttles and the operator also asks).
             if entry.operator_tx.send_desktop(frame) {
-                let _ = session.tx.try_send_data(Frame::DesktopKeyframeRequest {
+                let _ = session.tx.try_send_control(Frame::DesktopKeyframeRequest {
                     session_id: wire_id,
                     last_good_seq: 0,
                 });
@@ -4586,7 +4586,7 @@ async fn run_operator_loop(
                     touch_pending(&session, PendingKind::Desktop, wire_id).await;
                     // Input is droppable under pressure (mouse moves
                     // especially); never block the operator loop.
-                    let _ = session.tx.try_send_data(Frame::DesktopInput {
+                    let _ = session.tx.try_send_control(Frame::DesktopInput {
                         session_id: wire_id,
                         kind,
                         x,
@@ -4611,7 +4611,7 @@ async fn run_operator_loop(
                     // Droppable like input: the operator
                     // re-requests while desynchronised and
                     // keyframes also arrive periodically.
-                    let _ = session.tx.try_send_data(Frame::DesktopKeyframeRequest {
+                    let _ = session.tx.try_send_control(Frame::DesktopKeyframeRequest {
                         session_id: wire_id,
                         last_good_seq,
                     });
@@ -4701,7 +4701,7 @@ async fn run_operator_loop(
                     // Droppable like input: the operator sees no
                     // ack, reports it, and can select again; the
                     // session keeps its current canvas meanwhile.
-                    let _ = session.tx.try_send_data(Frame::DesktopSelectMonitor {
+                    let _ = session.tx.try_send_control(Frame::DesktopSelectMonitor {
                         session_id: wire_id,
                         monitor,
                     });

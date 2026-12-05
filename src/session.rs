@@ -59,8 +59,8 @@ const EVENT_CHANNEL_CAP: usize = 256;
 /// Desktop frame queue caps (reader slot and dispatcher pending):
 /// enough diff chain to ride out a scheduling hiccup, bounded so a
 /// stalled GUI cannot accumulate screen data without limit.
-const DESKTOP_QUEUE_CAP_FRAMES: usize = 16;
-const DESKTOP_QUEUE_CAP_BYTES: usize = 32 * 1024 * 1024;
+const DESKTOP_QUEUE_CAP_FRAMES: usize = 4;
+const DESKTOP_QUEUE_CAP_BYTES: usize = 8 * 1024 * 1024;
 /// DesktopFrame format byte for the lossless diff payload.
 const DESKTOP_FORMAT_DIFF: u8 = 2;
 const CMD_CHANNEL_CAP: usize = 256;
