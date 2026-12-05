@@ -769,6 +769,26 @@ yuanqi-shenkong desktop --server YOUR-SERVER:7000 --operator-token YOUR-OPERATOR
 
 Input coordinates are validated against the screen size the client last captured; out-of-range input is dropped (never clamped, never executed).
 
+### 多显示器 · Multiple Displays
+
+客户端有多块屏幕时，默认把所有显示器按真实相对位置拼接成一幅画布（单屏机器与以前一样；Windows 以前只显示主屏，现在默认全部拼接）。先看列表，再选屏；观看中途切换也可以，下一帧是新画布尺寸的关键帧，键鼠坐标按所选屏位置自动偏移。所选屏中途被拔掉时会话不断开，自动回退全部拼接并提示。桌面端图形界面 Desktop 页、安卓远程桌面页都有显示器选择器（默认“全部拼接”，点“刷新”重新读列表），命令行这样用：
+
+When the client has more than one screen, all displays are stitched into one canvas at their real relative positions by default (a single-display machine behaves as before; on Windows the default used to be the primary display only and is now the stitched canvas). List first, then pick; switching mid-session works too — the next frame is a keyframe at the new canvas size, and input coordinates are offset by the chosen display's position. If the chosen display is unplugged mid-session, the session stays up, falls back to the stitched canvas, and says so. The desktop GUI's Desktop tab and the Android remote-desktop page both have a display selector (default "all stitched", Refresh re-reads the list); on the CLI:
+
+```sh
+# 看这台客户端有几块屏 / list the client's displays
+yuanqi-shenkong desktop --server YOUR-SERVER:7000 --operator-token YOUR-OPERATOR-TOKEN \
+  --client my-laptop --list-monitors
+# 只看 1 号屏 / watch display 1 only
+yuanqi-shenkong desktop --server YOUR-SERVER:7000 --operator-token YOUR-OPERATOR-TOKEN \
+  --client my-laptop --monitor 1 --frames 10
+# --monitor all（默认）全部拼接 / all displays stitched (the default)
+```
+
+输入坐标始终是当前画布的坐标：选了单屏，`move:100,200` 就是那块屏上的 (100, 200)，客户端自动加上这块屏在桌面里的位置。对端是旧版本（客户端或服务端任一不支持多屏）时列表请求不会有回应，操作端等几秒后明确提示并继续按默认画面观看，不会断连；选了不存在的屏会被拒绝并说明原因，画面保持不变。Linux 枚举走 XRandR（运行时加载，没有这个库时按单屏处理）；没有显示设备时列表与会话都会被明确拒绝，不会崩溃。
+
+Input coordinates are always in the current canvas: with one display selected, `move:100,200` means (100, 200) on that display, and the client adds the display's desktop position itself. With an older peer (client or server without multi-monitor support) the list request goes unanswered; the operator says so after a few seconds and keeps watching the default view — never a dropped connection. Picking a display that does not exist is refused with a reason and the view is unchanged. Linux enumeration uses XRandR (loaded at runtime; without that library the machine counts as single-display), and with no display at all both the list and the session are refused with a reason instead of crashing.
+
 ## 桌面端图形界面 · Desktop GUI
 
 图形界面程序叫 `yuanqi-gui`，Linux 和 Windows 包里都有（见“拿到软件”）。它提供与命令行相同的能力——隧道客户端、远程 shell、文件浏览、远程桌面查看——不用记命令。界面采用与 logo 一致的深蓝、青色和金色：顶部常驻操作端、本机客户端和当前目标状态；左侧依次是连接、已连接客户端、本机客户端与端口转发；右侧 Shell / Files / Desktop 三个大按钮一键切换。连接建立后，右侧常驻流量卡，显示最近 2 分钟上传/下载曲线、当前速率、本次合计、峰值，以及操作端/本机客户端分角色明细；未连接时流量卡也不会消失。桌面端流量按 TLS 密文在 socket 层计数（安卓按解密后的帧字节计数，两边数字口径不同，见安卓一节）。窗口图标和程序图标使用元启深空 logo。双击或在终端运行即可：

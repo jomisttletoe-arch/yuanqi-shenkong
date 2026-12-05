@@ -33,7 +33,7 @@ use yuanqi_shenkong::clipboard::{
     RemoteOutcome, SyncEngine, SystemClipboard, CLIPBOARD_POLL_INTERVAL,
 };
 use yuanqi_shenkong::config::{validate_token, DomainForward, Forward};
-use yuanqi_shenkong::desktop::{DesktopConfig, DesktopFormat};
+use yuanqi_shenkong::desktop::{DesktopConfig, DesktopFormat, MonitorSelection};
 use yuanqi_shenkong::diff::{DiffDecoder, DiffError};
 use yuanqi_shenkong::session::{connect_with_stats, OperatorSession, SessionEvent};
 use yuanqi_shenkong::stats::{TrafficCounters, TrafficSnapshot};
@@ -104,6 +104,16 @@ pub enum BackendCmd {
         y: u16,
         key: u32,
         pressed: u8,
+    },
+    /// List one client's displays (multi-monitor selector). The
+    /// answer arrives as a SessionEvent::DesktopMonitors.
+    ListDesktopMonitors {
+        client_id: u32,
+    },
+    /// Switch the running desktop session to one display or all.
+    SelectDesktopMonitor {
+        session_id: u32,
+        monitor: MonitorSelection,
     },
     /// Operator clipboard sync switch for the selected client.
     /// Default off; turning it on is the only thing that starts
@@ -207,6 +217,18 @@ impl std::fmt::Debug for BackendCmd {
             BackendCmd::DesktopInput { session_id, .. } => f
                 .debug_struct("DesktopInput")
                 .field("session_id", session_id)
+                .finish(),
+            BackendCmd::ListDesktopMonitors { client_id } => f
+                .debug_struct("ListDesktopMonitors")
+                .field("client_id", client_id)
+                .finish(),
+            BackendCmd::SelectDesktopMonitor {
+                session_id,
+                monitor,
+            } => f
+                .debug_struct("SelectDesktopMonitor")
+                .field("session_id", session_id)
+                .field("monitor", monitor)
                 .finish(),
             BackendCmd::SetClipboardSync { client_id, enabled } => f
                 .debug_struct("SetClipboardSync")
@@ -344,6 +366,8 @@ fn session_event_name(ev: &SessionEvent) -> &'static str {
         SessionEvent::DesktopFailed { .. } => "DesktopFailed",
         SessionEvent::DesktopFrame { .. } => "DesktopFrame",
         SessionEvent::DesktopStopped { .. } => "DesktopStopped",
+        SessionEvent::DesktopMonitors { .. } => "DesktopMonitors",
+        SessionEvent::DesktopMonitorSelected { .. } => "DesktopMonitorSelected",
         SessionEvent::ClipboardSyncState { .. } => "ClipboardSyncState",
         SessionEvent::ClipboardText { .. } => "ClipboardText",
         SessionEvent::Error(_) => "Error",
@@ -1155,6 +1179,21 @@ async fn handle_cmd(be: &mut Backend, cmd: BackendCmd) -> bool {
             if let Some(sess) = &be.session {
                 let _ = sess.send_desktop_input(session_id, kind, x, y, key, pressed);
             }
+        }
+        BackendCmd::ListDesktopMonitors { client_id } => {
+            session_call(be, "display list request", |s| {
+                s.list_desktop_monitors(client_id)
+            })
+            .await;
+        }
+        BackendCmd::SelectDesktopMonitor {
+            session_id,
+            monitor,
+        } => {
+            session_call(be, "display selection", |s| {
+                s.select_desktop_monitor(session_id, monitor)
+            })
+            .await;
         }
         BackendCmd::SetClipboardSync { client_id, enabled } => {
             set_clipboard_sync(be, client_id, enabled).await;

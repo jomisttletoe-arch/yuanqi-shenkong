@@ -83,6 +83,43 @@
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:layout_marginTop="10dp"
+            android:gravity="center_vertical"
+            android:orientation="horizontal">
+
+            <TextView
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="显示器"
+                android:textColor="@color/ys_text"
+                android:textSize="14sp" />
+
+            <Spinner
+                android:id="@+id/spinner_monitor"
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_marginLeft="8dp"
+                android:layout_weight="1" />
+
+            <Button
+                android:id="@+id/button_refresh_monitors"
+                style="@style/YsButtonGhost"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginLeft="8dp"
+                android:text="刷新" />
+        </LinearLayout>
+
+        <TextView
+            android:id="@+id/text_monitor_status"
+            style="@style/YsHint"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="默认全部显示器拼接；选单屏只看那一块，观看中也能切换。" />
+
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="10dp"
             android:orientation="horizontal">
 
             <EditText

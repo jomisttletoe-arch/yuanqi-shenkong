@@ -416,6 +416,21 @@ Limits, all enforced on the client:
 - Old/new compatibility: diff is used only when the operator requests it and the client owner also selected `diff`. If either end chose a full-frame format, or the peer is an older build that does not know the diff format byte, the session falls back to full frames (the owner's format wins); every frame header states its actual format, so nothing is silently corrupted.
 - The CLI operator has no live viewer window: frames are saved as image files for verification and debugging; the live viewer is in the desktop GUI (`yuanqi-gui`), and the Android app shows diff frames too.
 
+**多显示器。**客户端有多块屏幕时，默认把所有显示器按真实相对位置拼接成一幅画布显示（单屏机器与以前完全一样；Windows 以前只显示主屏，现在默认也是全部拼接）。操作端可以先看显示器列表，再选只看某一块，观看中途也能切换：切换后下一帧是新画布尺寸的关键帧，键鼠坐标按所选屏的位置自动偏移，不会点错屏。所选屏中途被拔掉时会话不断开，自动回退到全部拼接并提示。桌面端图形界面的 Desktop 页与安卓应用的远程桌面页都有显示器选择器；命令行用 `--list-monitors` 看列表、`--monitor all|N` 选屏：
+
+**Multiple displays.** When the client has more than one screen, all displays are stitched into one canvas at their real relative positions by default (a single-display machine behaves exactly as before; on Windows the default used to be the primary display only and is now the stitched canvas). The operator can list the displays first, then watch just one of them, and can switch mid-session: the next frame after a switch is a keyframe at the new canvas size, and mouse/keyboard coordinates are offset by the chosen display's position, so input never lands on the wrong screen. If the chosen display is unplugged mid-session, the session stays up, falls back to the stitched canvas, and says so. The desktop GUI's Desktop tab and the Android app's remote-desktop page both have a display selector; on the CLI, `--list-monitors` lists the displays and `--monitor all|N` picks one:
+
+```sh
+yuanqi-shenkong desktop --server YOUR-SERVER:7000 --operator-token YOUR-OPERATOR-TOKEN \
+  --client my-laptop --list-monitors
+yuanqi-shenkong desktop --server YOUR-SERVER:7000 --operator-token YOUR-OPERATOR-TOKEN \
+  --client my-laptop --monitor 1 --frames 10
+```
+
+对端是旧版本（客户端或服务端任一不支持多屏）时，显示器列表请求不会有回应，操作端等几秒后明确提示并继续按默认拼接画面观看，不会断连。Linux 上枚举显示器走 XRandR（运行时加载，系统没有这个库时按单屏处理）；没有显示设备时列表请求与会话都会被明确拒绝并说明原因，不会崩溃。
+
+With an older peer (client or server without multi-monitor support), a display-list request simply goes unanswered; the operator says so after a few seconds and keeps watching the default stitched view — the connection is never dropped over it. On Linux, displays are enumerated through XRandR (loaded at runtime; without that library the machine is treated as single-display), and with no display at all both the list request and the session are refused with a reason instead of crashing.
+
 Linux 上远程桌面需要 X11 与 libXtst（桌面系统一般自带；最小化系统可用 `apt install libxtst6`）。没有显示设备（无 X server、无 Xvfb）的机器上，客户端会拒绝会话并说明原因。
 
 On Linux, remote desktop needs X11 and libXtst (present on most desktop systems; on a minimal system, `apt install libxtst6`). On a machine with no display (no X server, no Xvfb), the client refuses the session with a reason.

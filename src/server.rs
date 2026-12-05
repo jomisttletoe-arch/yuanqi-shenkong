@@ -654,6 +654,8 @@ enum PendingKind {
     FileGet,
     FilePut,
     Desktop,
+    /// One display-list request/response (multi-monitor).
+    DesktopMonitors,
     Clipboard,
 }
 
@@ -1089,6 +1091,12 @@ fn pending_error_frame(
 ) -> Frame {
     let message = trunc_msg(message);
     match kind {
+        PendingKind::DesktopMonitors => Frame::DesktopMonitors {
+            request_id: original_id,
+            ok: false,
+            message,
+            monitors: Vec::new(),
+        },
         PendingKind::Shell => Frame::ShellExit {
             session_id: original_id,
             code: -1,
@@ -1848,6 +1856,7 @@ fn rewrite_id(frame: &mut Frame, original_id: u32) {
         | Frame::DesktopStartAck { session_id, .. }
         | Frame::DesktopFrame { session_id, .. }
         | Frame::DesktopStop { session_id }
+        | Frame::DesktopSelectMonitorAck { session_id, .. }
         | Frame::ClipboardSyncState { session_id, .. }
         | Frame::ClipboardSet { session_id, .. } => *session_id = original_id,
         Frame::FileListResult { request_id, .. }
@@ -1855,6 +1864,7 @@ fn rewrite_id(frame: &mut Frame, original_id: u32) {
         | Frame::FileData { request_id, .. }
         | Frame::FileDataEnd { request_id }
         | Frame::FilePutAck { request_id, .. }
+        | Frame::DesktopMonitors { request_id, .. }
         | Frame::FileResult { request_id, .. } => *request_id = original_id,
         _ => {}
     }
@@ -2489,6 +2499,53 @@ async fn run_tunnel_loop(
                     session_id,
                     Frame::DesktopStop { session_id },
                     true,
+                )
+                .await;
+            }
+            Frame::DesktopMonitors {
+                request_id,
+                ok,
+                message,
+                monitors,
+            } => {
+                relay_to_operator(
+                    &session,
+                    &[PendingKind::DesktopMonitors],
+                    request_id,
+                    Frame::DesktopMonitors {
+                        request_id,
+                        ok,
+                        message: trunc_msg(&message),
+                        monitors,
+                    },
+                    true,
+                )
+                .await;
+            }
+            Frame::DesktopSelectMonitorAck {
+                session_id,
+                ok,
+                message,
+                monitor,
+                width,
+                height,
+            } => {
+                // Not terminal even when ok=false (a refused or
+                // fallen-back selection keeps the session running
+                // on the previous canvas).
+                relay_to_operator(
+                    &session,
+                    &[PendingKind::Desktop],
+                    session_id,
+                    Frame::DesktopSelectMonitorAck {
+                        session_id,
+                        ok,
+                        message: trunc_msg(&message),
+                        monitor,
+                        width,
+                        height,
+                    },
+                    false,
                 )
                 .await;
             }
@@ -3934,6 +3991,7 @@ async fn start_pending(
             .filter(|(_, k, _)| match kind {
                 PendingKind::Shell => *k == PendingKind::Shell,
                 PendingKind::Desktop => *k == PendingKind::Desktop,
+                PendingKind::DesktopMonitors => *k == PendingKind::DesktopMonitors,
                 PendingKind::Clipboard => *k == PendingKind::Clipboard,
                 _ => k.is_file(),
             })
@@ -3941,6 +3999,7 @@ async fn start_pending(
         let cap = match kind {
             PendingKind::Shell => MAX_SHELL_PER_CLIENT,
             PendingKind::Desktop => MAX_DESKTOP_PER_CLIENT,
+            PendingKind::DesktopMonitors => MAX_DESKTOP_PER_CLIENT,
             PendingKind::Clipboard => MAX_CLIPBOARD_PER_CLIENT,
             _ => MAX_FILE_PER_CLIENT,
         };
@@ -4471,6 +4530,68 @@ async fn run_operator_loop(
                         session_id,
                         session.id
                     );
+                }
+            }
+            Frame::DesktopMonitorsRequest {
+                request_id,
+                client_id,
+            } => match hub.get(client_id).await {
+                None => {
+                    send_operator(
+                        &tx,
+                        Frame::DesktopMonitors {
+                            request_id,
+                            ok: false,
+                            message: format!("no connected client with id {}", client_id),
+                            monitors: Vec::new(),
+                        },
+                    )
+                    .await;
+                }
+                Some(session) => {
+                    let result = start_pending(
+                        &session,
+                        PendingKind::DesktopMonitors,
+                        operator_id,
+                        &tx,
+                        &op_state,
+                        request_id,
+                        |wire_id| Frame::DesktopMonitorsRequest {
+                            request_id: wire_id,
+                            client_id,
+                        },
+                    )
+                    .await;
+                    if let Err(message) = result {
+                        send_operator(
+                            &tx,
+                            Frame::DesktopMonitors {
+                                request_id,
+                                ok: false,
+                                message: trunc_msg(&message),
+                                monitors: Vec::new(),
+                            },
+                        )
+                        .await;
+                    }
+                }
+            },
+            Frame::DesktopSelectMonitor { session_id, monitor } => {
+                let target = op_state
+                    .desktop_sessions
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get(&session_id)
+                    .cloned();
+                if let Some((session, wire_id)) = target {
+                    touch_pending(&session, PendingKind::Desktop, wire_id).await;
+                    // Droppable like input: the operator sees no
+                    // ack, reports it, and can select again; the
+                    // session keeps its current canvas meanwhile.
+                    let _ = session.tx.try_send_data(Frame::DesktopSelectMonitor {
+                        session_id: wire_id,
+                        monitor,
+                    });
                 }
             }
             Frame::ClipboardSyncStart {

@@ -51,6 +51,21 @@
 //!   every event against the screen size it last captured and drops
 //!   out-of-range input instead of clamping it (clamping would move
 //!   the pointer somewhere the operator did not ask for).
+//! * Multi-monitor: a session starts showing every display stitched
+//!   into one canvas (the historical Linux view; on Windows it now
+//!   covers the whole virtual desktop instead of only the primary
+//!   display). The operator can list displays and switch the
+//!   session to a single display or back to all (frame types
+//!   0x36-0x39 in `protocol.rs`); a switch forces a keyframe at the
+//!   new canvas size, and input coordinates keep addressing the
+//!   current canvas — the client adds the canvas origin in the
+//!   virtual desktop before injecting, so a click on the second
+//!   display lands on the second display. Display enumeration is
+//!   XRandR on Linux (loaded at runtime, so no new link or package
+//!   dependency; without it the root window is reported as one
+//!   display) and EnumDisplayMonitors on Windows. An older peer
+//!   ignores the multi-monitor frames and the session simply stays
+//!   on the default stitched view.
 //! * Mouse buttons: 1 left, 2 middle, 3 right, 4 wheel up, 5 wheel
 //!   down. A wheel notch is one event with `pressed = 1`; a
 //!   `pressed = 0` wheel event is ignored (there is no such thing as
@@ -65,7 +80,7 @@ use crate::clipboard::{
     apply_remote, enable_with_baseline, spawn_watcher, ClipboardBackend, ClipboardWatcher,
     RemoteOutcome, SyncEngine, SystemClipboard, CLIPBOARD_POLL_INTERVAL,
 };
-use crate::protocol::{read_frame, write_frame, Frame};
+use crate::protocol::{read_frame, write_frame, Frame, MonitorInfo, MAX_MONITORS, MONITOR_ALL};
 use crate::sink::FrameSink;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -179,6 +194,275 @@ pub fn negotiate_format(requested: u8, owner: DesktopFormat) -> DesktopFormat {
         Some(format) => format,
         None => owner,
     }
+}
+
+/// Which displays a desktop session shows: every display stitched
+/// into one canvas (the default), or one display by its
+/// [`MonitorInfo::index`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MonitorSelection {
+    All,
+    Single(u8),
+}
+
+impl MonitorSelection {
+    /// Wire byte: `MONITOR_ALL` (0xFF) for all displays, otherwise
+    /// the display index.
+    pub fn to_wire(self) -> u8 {
+        match self {
+            MonitorSelection::All => MONITOR_ALL,
+            MonitorSelection::Single(index) => index,
+        }
+    }
+
+    pub fn from_wire(v: u8) -> MonitorSelection {
+        if v == MONITOR_ALL {
+            MonitorSelection::All
+        } else {
+            MonitorSelection::Single(v)
+        }
+    }
+
+    /// Parse the CLI/GUI spelling: "all" or a display index.
+    pub fn parse(s: &str) -> Option<MonitorSelection> {
+        let s = s.trim();
+        if s.eq_ignore_ascii_case("all") {
+            return Some(MonitorSelection::All);
+        }
+        s.parse::<u8>().ok().filter(|i| *i != MONITOR_ALL).map(MonitorSelection::Single)
+    }
+
+    pub fn label(self) -> String {
+        match self {
+            MonitorSelection::All => "all displays".to_string(),
+            MonitorSelection::Single(index) => format!("display {}", index),
+        }
+    }
+}
+
+/// The rectangle of the virtual desktop one session currently
+/// shows: canvas size plus where its top-left corner sits in
+/// virtual-desktop coordinates. Input events address the canvas;
+/// adding the origin gives the point to inject.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ViewGeometry {
+    pub origin_x: i32,
+    pub origin_y: i32,
+    pub width: u16,
+    pub height: u16,
+}
+
+/// Compute the canvas for `selection` over `monitors`.
+///
+/// All = the bounding box of every display (displays that do not
+/// touch leave black gaps, exactly as the OS lays them out).
+/// Single = that display's own rectangle. Errors, never panics:
+/// no displays, an unknown index, or a canvas too large for the
+/// u16 frame geometry.
+pub fn view_geometry(
+    monitors: &[MonitorInfo],
+    selection: MonitorSelection,
+) -> Result<ViewGeometry, String> {
+    if monitors.is_empty() {
+        return Err("no displays found on this machine".to_string());
+    }
+    let (origin_x, origin_y, width, height): (i64, i64, u64, u64) = match selection {
+        MonitorSelection::Single(index) => {
+            let m = monitors
+                .iter()
+                .find(|m| m.index == index)
+                .ok_or_else(|| {
+                    format!(
+                        "display {} does not exist ({} display(s) attached)",
+                        index,
+                        monitors.len()
+                    )
+                })?;
+            (m.x as i64, m.y as i64, m.width as u64, m.height as u64)
+        }
+        MonitorSelection::All => {
+            let mut min_x = i64::MAX;
+            let mut min_y = i64::MAX;
+            let mut max_x = i64::MIN;
+            let mut max_y = i64::MIN;
+            for m in monitors {
+                min_x = min_x.min(m.x as i64);
+                min_y = min_y.min(m.y as i64);
+                max_x = max_x.max(m.x as i64 + m.width as i64);
+                max_y = max_y.max(m.y as i64 + m.height as i64);
+            }
+            (min_x, min_y, (max_x - min_x) as u64, (max_y - min_y) as u64)
+        }
+    };
+    if width == 0 || height == 0 || width > u16::MAX as u64 || height > u16::MAX as u64 {
+        return Err(format!(
+            "display canvas {}x{} does not fit the frame geometry",
+            width, height
+        ));
+    }
+    Ok(ViewGeometry {
+        origin_x: origin_x as i32,
+        origin_y: origin_y as i32,
+        width: width as u16,
+        height: height as u16,
+    })
+}
+
+/// Map one canvas point to virtual-desktop coordinates for
+/// injection. Out-of-canvas points are an error, never clamped
+/// (same rule as [`validate_input`]).
+pub fn map_input_coords(view: &ViewGeometry, x: u16, y: u16) -> Result<(i32, i32), String> {
+    if x >= view.width || y >= view.height {
+        return Err(format!(
+            "input at {},{} is outside the {}x{} canvas; ignored",
+            x, y, view.width, view.height
+        ));
+    }
+    Ok((view.origin_x + x as i32, view.origin_y + y as i32))
+}
+
+/// Clean a raw platform enumeration into the list operators see:
+/// drop zero-size or implausibly large displays, cap the count,
+/// strip control characters from names and bound their length,
+/// and guarantee exactly one primary (the first flagged one, or
+/// the first display when the platform flagged none).
+pub fn normalize_monitors(raw: Vec<MonitorInfo>) -> Vec<MonitorInfo> {
+    let mut out: Vec<MonitorInfo> = Vec::new();
+    for mut m in raw {
+        if m.width == 0
+            || m.height == 0
+            || m.width > u16::MAX as u32
+            || m.height > u16::MAX as u32
+        {
+            continue;
+        }
+        if out.iter().any(|o: &MonitorInfo| o.index == m.index) {
+            continue; // duplicate index: keep the first
+        }
+        m.name = m
+            .name
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(64)
+            .collect();
+        out.push(m);
+        if out.len() >= MAX_MONITORS {
+            break;
+        }
+    }
+    let mut seen_primary = false;
+    for m in &mut out {
+        if m.primary && !seen_primary {
+            seen_primary = true;
+        } else {
+            m.primary = false;
+        }
+    }
+    if !seen_primary {
+        if let Some(first) = out.first_mut() {
+            first.primary = true;
+        }
+    }
+    out
+}
+
+/// The one-display list reported when enumeration is unavailable
+/// but capture still works (no XRandR, single root window): the
+/// whole captured screen as display 0.
+pub fn fallback_monitors(width: u32, height: u32) -> Vec<MonitorInfo> {
+    normalize_monitors(vec![MonitorInfo {
+        index: 0,
+        name: "Display 1".to_string(),
+        x: 0,
+        y: 0,
+        width,
+        height,
+        primary: true,
+    }])
+}
+
+/// Per-session display state shared by the capture loop and the
+/// helper's input/selection dispatch: the last enumeration, the
+/// operator's selection, and the canvas currently in effect.
+#[derive(Debug, Clone)]
+pub struct SessionView {
+    pub selection: MonitorSelection,
+    pub monitors: Vec<MonitorInfo>,
+    pub geometry: Option<ViewGeometry>,
+}
+
+impl Default for SessionView {
+    fn default() -> SessionView {
+        SessionView {
+            selection: MonitorSelection::All,
+            monitors: Vec::new(),
+            geometry: None,
+        }
+    }
+}
+
+impl SessionView {
+    pub fn new() -> SessionView {
+        SessionView::default()
+    }
+
+    /// Canvas size currently in effect, if known yet.
+    pub fn canvas_size(&self) -> Option<(u16, u16)> {
+        self.geometry.map(|g| (g.width, g.height))
+    }
+
+    /// Record a fresh enumeration and recompute the canvas.
+    /// Returns the geometry and whether the selection had to fall
+    /// back to all displays (the selected display disappeared).
+    pub fn refresh(&mut self, monitors: Vec<MonitorInfo>) -> Result<(ViewGeometry, bool), String> {
+        if !monitors.is_empty() {
+            self.monitors = monitors;
+        }
+        match view_geometry(&self.monitors, self.selection) {
+            Ok(g) => {
+                self.geometry = Some(g);
+                Ok((g, false))
+            }
+            Err(e) => {
+                if self.selection == MonitorSelection::All {
+                    return Err(e);
+                }
+                // The selected display is gone: keep the session
+                // alive on the stitched view instead of ending it.
+                self.selection = MonitorSelection::All;
+                let g = view_geometry(&self.monitors, MonitorSelection::All)?;
+                self.geometry = Some(g);
+                Ok((g, true))
+            }
+        }
+    }
+
+    /// Apply an operator selection against the last enumeration.
+    /// On error the previous selection stays in effect.
+    pub fn select(&mut self, selection: MonitorSelection) -> Result<ViewGeometry, String> {
+        let g = view_geometry(&self.monitors, selection)?;
+        self.selection = selection;
+        self.geometry = Some(g);
+        Ok(g)
+    }
+}
+
+/// List the displays attached to this machine. Err(String) with a
+/// human-readable reason when there is no display or enumeration
+/// fails — callers report it, never crash on it.
+pub fn enumerate_monitors() -> Result<Vec<MonitorInfo>, String> {
+    platform::enumerate_monitors()
+}
+
+/// Map a virtual-desktop coordinate to the 0..=65535 absolute
+/// range SendInput uses across the virtual desktop (Windows).
+/// Kept platform-independent so the mapping is unit-tested
+/// everywhere.
+#[cfg(any(windows, test))]
+pub fn absolute_coord(coord: i32, origin: i32, size: i32) -> i32 {
+    let span = (size - 1).max(1) as i64;
+    let rel = (coord as i64 - origin as i64).clamp(0, span);
+    (rel * 65535 / span) as i32
 }
 
 /// Stateful per-session frame encoder used by the capture loops:
@@ -591,8 +875,40 @@ pub fn handle_input(
     key: u32,
     pressed: u8,
 ) -> Result<(), String> {
-    validate_input(screen_size, kind, x, y, key, pressed)?;
-    platform::inject_input(kind, x, y, key, pressed)
+    let view = screen_size.map(|(width, height)| ViewGeometry {
+        origin_x: 0,
+        origin_y: 0,
+        width,
+        height,
+    });
+    handle_input_view(view, kind, x, y, key, pressed)
+}
+
+/// Validate one input event against the session's current canvas,
+/// translate it by the canvas origin, then inject it. This is the
+/// multi-monitor path: a click at canvas (10, 10) while showing a
+/// display whose top-left is (1920, 0) injects at (1930, 10).
+pub fn handle_input_view(
+    view: Option<ViewGeometry>,
+    kind: u8,
+    x: u16,
+    y: u16,
+    key: u32,
+    pressed: u8,
+) -> Result<(), String> {
+    validate_input(
+        view.map(|v| (v.width, v.height)),
+        kind,
+        x,
+        y,
+        key,
+        pressed,
+    )?;
+    let (vx, vy) = match view {
+        Some(v) if kind == 0 || kind == 1 => map_input_coords(&v, x, y)?,
+        _ => (x as i32, y as i32),
+    };
+    platform::inject_input(kind, vx, vy, key, pressed)
 }
 
 // ---------------------------------------------------------------------------
@@ -616,8 +932,8 @@ pub fn handle_input(
 
 #[cfg(target_os = "linux")]
 mod platform {
-    use super::DesktopConfig;
-    use crate::protocol::Frame;
+    use super::{DesktopConfig, MonitorSelection, SessionView};
+    use crate::protocol::{Frame, MonitorInfo};
     use std::os::raw::{c_char, c_int, c_uchar, c_uint, c_ulong, c_void};
     use std::ptr;
     use std::sync::atomic::{AtomicU8, Ordering};
@@ -690,6 +1006,8 @@ mod platform {
         fn XFlush(display: *mut Display) -> c_int;
         fn XSync(display: *mut Display, discard: c_int) -> c_int;
         fn XKeysymToKeycode(display: *mut Display, keysym: KeySym) -> c_uchar;
+        fn XGetAtomName(display: *mut Display, atom: c_ulong) -> *mut c_char;
+        fn XFree(data: *mut c_void) -> c_int;
     }
 
     // XTest fake input (libXtst): these generate events that are
@@ -942,6 +1260,171 @@ mod platform {
         Ok(rgb)
     }
 
+    // ---------------------------------------------------------------
+    // Display enumeration via XRandR 1.5 (XRRGetMonitors).
+    //
+    // libXrandr is loaded at runtime with dlopen instead of being
+    // linked: the runtime library ships with every X11 desktop,
+    // but the -dev symlink (libXrandr.so) often does not, and a
+    // link-time dependency would add a package requirement to
+    // every install for a feature that must degrade gracefully.
+    // When the library or the extension is unavailable, the root
+    // window is reported as a single display — capture still works
+    // exactly as before multi-monitor support.
+    // ---------------------------------------------------------------
+
+    /// XRRMonitorInfo (randr.h), field for field. `Bool` is an int
+    /// and `Atom`/`RROutput` are unsigned longs in Xlib.
+    #[repr(C)]
+    struct XRRMonitorInfo {
+        name: c_ulong,
+        primary: c_int,
+        automatic: c_int,
+        noutput: c_int,
+        x: c_int,
+        y: c_int,
+        width: c_int,
+        height: c_int,
+        mwidth: c_int,
+        mheight: c_int,
+        outputs: *mut c_ulong,
+    }
+
+    type XRRGetMonitorsFn =
+        unsafe extern "C" fn(*mut Display, Window, c_int, *mut c_int) -> *mut XRRMonitorInfo;
+    type XRRFreeMonitorsFn = unsafe extern "C" fn(*mut XRRMonitorInfo);
+
+    /// The two XRandR entry points, resolved once. The dlopen
+    /// handle is deliberately never closed: the function pointers
+    /// must stay valid for the life of the process.
+    fn randr_fns() -> Option<(XRRGetMonitorsFn, XRRFreeMonitorsFn)> {
+        static FNS: std::sync::OnceLock<Option<(usize, usize)>> = std::sync::OnceLock::new();
+        let addrs = FNS.get_or_init(|| unsafe {
+            let lib = std::ffi::CString::new("libXrandr.so.2").ok()?;
+            let handle = libc::dlopen(lib.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL);
+            if handle.is_null() {
+                return None;
+            }
+            let get_name = std::ffi::CString::new("XRRGetMonitors").ok()?;
+            let free_name = std::ffi::CString::new("XRRFreeMonitors").ok()?;
+            let get = libc::dlsym(handle, get_name.as_ptr());
+            let free = libc::dlsym(handle, free_name.as_ptr());
+            if get.is_null() || free.is_null() {
+                return None;
+            }
+            Some((get as usize, free as usize))
+        });
+        addrs.map(|(get, free)| unsafe {
+            (
+                std::mem::transmute::<usize, XRRGetMonitorsFn>(get),
+                std::mem::transmute::<usize, XRRFreeMonitorsFn>(free),
+            )
+        })
+    }
+
+    /// Enumerate displays on an already-open display connection.
+    /// Caller must hold `X_LOCK`. Falls back to one display (the
+    /// root window) whenever XRandR cannot answer; Err only when
+    /// even the root geometry is implausible (no real display).
+    fn enumerate_locked(display: *mut Display) -> Result<Vec<MonitorInfo>, String> {
+        let screen = unsafe { XDefaultScreen(display) };
+        let root = unsafe { XDefaultRootWindow(display) };
+        let root_w = unsafe { XDisplayWidth(display, screen) };
+        let root_h = unsafe { XDisplayHeight(display, screen) };
+        if root_w <= 0 || root_h <= 0 || root_w > u16::MAX as c_int || root_h > u16::MAX as c_int {
+            return Err(format!(
+                "display reports an implausible screen size {}x{}",
+                root_w, root_h
+            ));
+        }
+        if let Some(monitors) = randr_monitors(display, root, root_w, root_h) {
+            if !monitors.is_empty() {
+                return Ok(monitors);
+            }
+        }
+        Ok(super::fallback_monitors(root_w as u32, root_h as u32))
+    }
+
+    /// XRandR monitor list, or None when the library/extension is
+    /// unavailable or reports something unusable. Caller holds
+    /// `X_LOCK`.
+    fn randr_monitors(
+        display: *mut Display,
+        root: Window,
+        root_w: c_int,
+        root_h: c_int,
+    ) -> Option<Vec<MonitorInfo>> {
+        let (get_monitors, free_monitors) = randr_fns()?;
+        let _ = take_x_error();
+        let mut count: c_int = 0;
+        // get_active = True: only displays currently showing.
+        let infos = unsafe { get_monitors(display, root, 1, &mut count) };
+        if infos.is_null() || count <= 0 {
+            if !infos.is_null() {
+                unsafe { free_monitors(infos) };
+            }
+            let _ = take_x_error();
+            return None;
+        }
+        let mut out = Vec::new();
+        for i in 0..count {
+            let info = unsafe { &*infos.add(i as usize) };
+            if info.width <= 0 || info.height <= 0 {
+                continue;
+            }
+            // A monitor outside the root window cannot be grabbed
+            // with XGetImage; treat the whole answer as unusable
+            // rather than offering a display that shows nothing.
+            if info.x < 0
+                || info.y < 0
+                || info.x as i64 + info.width as i64 > root_w as i64
+                || info.y as i64 + info.height as i64 > root_h as i64
+            {
+                unsafe { free_monitors(infos) };
+                return None;
+            }
+            let name = if info.name != 0 {
+                let ptr = unsafe { XGetAtomName(display, info.name) };
+                if ptr.is_null() {
+                    format!("Display {}", out.len() + 1)
+                } else {
+                    let name = unsafe { std::ffi::CStr::from_ptr(ptr) }
+                        .to_string_lossy()
+                        .into_owned();
+                    unsafe { XFree(ptr as *mut c_void) };
+                    if name.is_empty() {
+                        format!("Display {}", out.len() + 1)
+                    } else {
+                        name
+                    }
+                }
+            } else {
+                format!("Display {}", out.len() + 1)
+            };
+            out.push(MonitorInfo {
+                index: out.len() as u8,
+                name,
+                x: info.x,
+                y: info.y,
+                width: info.width as u32,
+                height: info.height as u32,
+                primary: info.primary != 0,
+            });
+        }
+        unsafe { free_monitors(infos) };
+        let _ = take_x_error();
+        Some(super::normalize_monitors(out))
+    }
+
+    /// List this machine's displays (see `super::enumerate_monitors`).
+    pub fn enumerate_monitors() -> Result<Vec<MonitorInfo>, String> {
+        let _guard = x_lock();
+        let display = open_display_locked()?;
+        let result = enumerate_locked(display);
+        unsafe { XCloseDisplay(display) };
+        result
+    }
+
     /// The capture loop. Runs on a blocking thread inside the
     /// helper process: opens the display, reports the screen size
     /// (ack first, so the operator knows the size before the first
@@ -959,22 +1442,22 @@ mod platform {
         tx: SyncSender<Frame>,
         session_id: u32,
         cfg: DesktopConfig,
-        screen_size: std::sync::Arc<std::sync::Mutex<Option<(u16, u16)>>>,
+        view: std::sync::Arc<std::sync::Mutex<SessionView>>,
         stop: Receiver<()>,
         keyframe: std::sync::Arc<std::sync::atomic::AtomicBool>,
     ) {
         let tx2 = tx.clone();
-        let size2 = screen_size.clone();
+        let view2 = view.clone();
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            capture_loop_inner(tx, session_id, cfg, screen_size, stop, keyframe)
+            capture_loop_inner(tx, session_id, cfg, view, stop, keyframe)
         }));
         if result.is_err() {
             tracing::error!(
                 "desktop session {}: capture loop panicked; stopping",
                 session_id
             );
-            if let Ok(mut size) = size2.lock() {
-                *size = None;
+            if let Ok(mut view) = view2.lock() {
+                view.geometry = None;
             }
             let _ = tx2.send(Frame::DesktopStop { session_id });
         }
@@ -984,7 +1467,7 @@ mod platform {
         tx: SyncSender<Frame>,
         session_id: u32,
         cfg: DesktopConfig,
-        screen_size: std::sync::Arc<std::sync::Mutex<Option<(u16, u16)>>>,
+        view: std::sync::Arc<std::sync::Mutex<SessionView>>,
         stop: Receiver<()>,
         keyframe: std::sync::Arc<std::sync::atomic::AtomicBool>,
     ) {
@@ -1006,50 +1489,53 @@ mod platform {
                 }
             }
         };
-        // The screen-size queries are X calls too: run them under
-        // the lock.
-        let (screen, root, width, height) = {
+        let root = {
             let _guard = x_lock();
-            let screen = unsafe { XDefaultScreen(display) };
-            let root = unsafe { XDefaultRootWindow(display) };
-            let width = unsafe { XDisplayWidth(display, screen) };
-            let height = unsafe { XDisplayHeight(display, screen) };
-            (screen, root, width, height)
+            unsafe { XDefaultRootWindow(display) }
         };
-        if width <= 0 || height <= 0 || width > u16::MAX as c_int || height > u16::MAX as c_int {
-            let _ = tx.send(Frame::DesktopStartAck {
-                session_id,
-                ok: false,
-                message: format!(
-                    "display reports an implausible screen size {}x{}",
-                    width, height
-                ),
-                width: 0,
-                height: 0,
-            });
-            {
+        // Enumerate displays and resolve the starting canvas (all
+        // displays stitched unless a selection raced ahead of us).
+        // Enumeration failure here is a refusal with a reason, not
+        // a crash: no display, no session.
+        let start_geometry = {
+            let enumerated = {
                 let _guard = x_lock();
-                unsafe { XCloseDisplay(display) };
+                enumerate_locked(display)
+            };
+            match enumerated {
+                Ok(monitors) => {
+                    let mut view = view.lock().unwrap();
+                    match view.refresh(monitors) {
+                        Ok((g, _)) => g,
+                        Err(e) => {
+                            drop(view);
+                            refuse_start(&tx, session_id, display, e);
+                            return;
+                        }
+                    }
+                }
+                Err(e) => {
+                    refuse_start(&tx, session_id, display, e);
+                    return;
+                }
             }
-            let _ = tx.send(Frame::DesktopStop { session_id });
-            return;
-        }
-        {
-            let mut size = screen_size.lock().unwrap();
-            *size = Some((width as u16, height as u16));
-        }
+        };
+        let display_count = view.lock().unwrap().monitors.len();
         let _ = tx.send(Frame::DesktopStartAck {
             session_id,
             ok: true,
             message: "sharing".to_string(),
-            width: width as u32,
-            height: height as u32,
+            width: start_geometry.width as u32,
+            height: start_geometry.height as u32,
         });
         tracing::info!(
-            "desktop session {} started: screen {}x{}, {} fps, {} quality, format {}",
+            "desktop session {} started: canvas {}x{} at {},{} ({} display(s)), {} fps, {} quality, format {}",
             session_id,
-            width,
-            height,
+            start_geometry.width,
+            start_geometry.height,
+            start_geometry.origin_x,
+            start_geometry.origin_y,
+            display_count,
             cfg.fps,
             cfg.quality,
             cfg.format.as_str()
@@ -1058,49 +1544,84 @@ mod platform {
         let interval = cfg.frame_interval();
         let mut seq: u32 = 0;
         let mut encoder = super::FrameEncoder::new(cfg);
-        let mut cur_w = width;
-        let mut cur_h = height;
+        let mut cur_geometry = start_geometry;
+        let mut grab_failures: u32 = 0;
         loop {
             // Wait for the next tick, or stop early.
             match stop.recv_timeout(interval) {
                 Ok(()) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
             }
-            // Re-query the geometry every frame (audit H6): a
-            // resolution change must not leave us grabbing with
-            // stale dimensions (BadMatch) or validating input
-            // against a size that no longer exists.
-            let (w_now, h_now) = {
+            // Re-enumerate every frame (audit H6, extended): a
+            // resolution change, a display plugged/unplugged, or
+            // an operator selection switch must take effect on
+            // the next frame, never leave us grabbing a stale
+            // rectangle or validating input against a canvas that
+            // no longer exists. A transient enumeration failure
+            // keeps the last known layout.
+            let enumerated = {
                 let _guard = x_lock();
-                (unsafe { XDisplayWidth(display, screen) }, unsafe {
-                    XDisplayHeight(display, screen)
-                })
+                enumerate_locked(display)
             };
-            if w_now <= 0 || h_now <= 0 || w_now > u16::MAX as c_int || h_now > u16::MAX as c_int {
+            let (geometry, fell_back) = {
+                let mut view = view.lock().unwrap();
+                let monitors = match enumerated {
+                    Ok(m) => m,
+                    Err(e) => {
+                        tracing::info!(
+                            "desktop session {}: display enumeration failed ({}); keeping last layout",
+                            session_id,
+                            e
+                        );
+                        Vec::new() // refresh keeps the stored list
+                    }
+                };
+                match view.refresh(monitors) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        tracing::info!(
+                            "desktop session {}: {}; stopping",
+                            session_id,
+                            e
+                        );
+                        break;
+                    }
+                }
+            };
+            if fell_back {
                 tracing::info!(
-                    "desktop session {}: screen size became {}x{}; stopping",
-                    session_id,
-                    w_now,
-                    h_now
+                    "desktop session {}: selected display disappeared; showing all displays",
+                    session_id
                 );
-                break;
+                let _ = tx.send(Frame::DesktopSelectMonitorAck {
+                    session_id,
+                    ok: false,
+                    message: "selected display disappeared; showing all displays".to_string(),
+                    monitor: MonitorSelection::All.to_wire(),
+                    width: geometry.width as u32,
+                    height: geometry.height as u32,
+                });
             }
-            if (w_now, h_now) != (cur_w, cur_h) {
+            let geometry_changed = geometry != cur_geometry;
+            if geometry_changed {
                 tracing::info!(
-                    "desktop session {}: screen size changed {}x{} -> {}x{}",
+                    "desktop session {}: canvas {}x{} at {},{} -> {}x{} at {},{}",
                     session_id,
-                    cur_w,
-                    cur_h,
-                    w_now,
-                    h_now
+                    cur_geometry.width,
+                    cur_geometry.height,
+                    cur_geometry.origin_x,
+                    cur_geometry.origin_y,
+                    geometry.width,
+                    geometry.height,
+                    geometry.origin_x,
+                    geometry.origin_y
                 );
-                cur_w = w_now;
-                cur_h = h_now;
-                let mut size = screen_size.lock().unwrap();
-                *size = Some((cur_w as u16, cur_h as u16));
+                cur_geometry = geometry;
             }
             // Grab + copy the raw pixels out under the lock; the
-            // conversion and encode run after it is dropped.
+            // conversion and encode run after it is dropped. The
+            // grab rectangle is the current canvas: one display,
+            // or the stitched bounding box.
             let raw = {
                 let _guard = x_lock();
                 let _ = take_x_error();
@@ -1108,23 +1629,29 @@ mod platform {
                     XGetImage(
                         display,
                         root,
-                        0,
-                        0,
-                        cur_w as c_uint,
-                        cur_h as c_uint,
+                        geometry.origin_x as c_int,
+                        geometry.origin_y as c_int,
+                        geometry.width as c_uint,
+                        geometry.height as c_uint,
                         ALL_PLANES,
                         Z_PIXMAP,
                     )
                 };
                 if img.is_null() {
                     let code = take_x_error();
+                    grab_failures += 1;
                     tracing::info!(
-                        "desktop session {}: XGetImage failed (X error {}); stopping",
+                        "desktop session {}: XGetImage failed (X error {}, {} in a row)",
                         session_id,
-                        code
+                        code,
+                        grab_failures
                     );
-                    break;
+                    if grab_failures >= 30 {
+                        break;
+                    }
+                    continue;
                 }
+                grab_failures = 0;
                 let (iw, ih, bpp, bpl, rm, gm, bm, data_ptr) = unsafe {
                     (
                         (*img).width,
@@ -1178,7 +1705,14 @@ mod platform {
                     continue;
                 }
             };
-            let force_keyframe = keyframe.swap(false, std::sync::atomic::Ordering::SeqCst);
+            // A canvas switch (selection change, display gone,
+            // resolution change) forces a keyframe: the diff
+            // reference describes a different rectangle. The diff
+            // encoder also keyframes on size change by itself;
+            // this covers same-size switches to another display.
+            let force_keyframe = keyframe.swap(false, std::sync::atomic::Ordering::SeqCst)
+                || geometry_changed
+                || fell_back;
             let (encoded, commit) = match encoder.encode(
                 seq,
                 raw.width as u16,
@@ -1198,7 +1732,7 @@ mod platform {
             };
             if encoded.len() > crate::protocol::MAX_FRAME_SIZE {
                 // A full PNG (or a lossless diff keyframe) of a
-                // large screen can pass the 16 MiB frame cap; skip
+                // large canvas can pass the 16 MiB frame cap; skip
                 // it rather than breaking the channel. The diff
                 // reference is not advanced, so the next delta
                 // still builds on the last queued frame.
@@ -1235,11 +1769,29 @@ mod platform {
             unsafe { XCloseDisplay(display) };
         }
         {
-            let mut size = screen_size.lock().unwrap();
-            *size = None;
+            let mut view = view.lock().unwrap();
+            view.geometry = None;
         }
         let _ = tx.send(Frame::DesktopStop { session_id });
         tracing::info!("desktop session {} stopped", session_id);
+    }
+
+    /// Refuse a session start: ack with the reason, close the
+    /// display, and end with DesktopStop so the operator exits
+    /// cleanly instead of hanging.
+    fn refuse_start(tx: &SyncSender<Frame>, session_id: u32, display: *mut Display, message: String) {
+        let _ = tx.send(Frame::DesktopStartAck {
+            session_id,
+            ok: false,
+            message,
+            width: 0,
+            height: 0,
+        });
+        {
+            let _guard = x_lock();
+            unsafe { XCloseDisplay(display) };
+        }
+        let _ = tx.send(Frame::DesktopStop { session_id });
     }
 
     /// Inject one validated input event into the local X session via
@@ -1257,7 +1809,7 @@ mod platform {
     /// (see the `INIT_THREADS` comment and TESTING.md). If the X
     /// server reports an error for the event, the shared display is
     /// dropped so the next event reopens it.
-    pub fn inject_input(kind: u8, x: u16, y: u16, key: u32, pressed: u8) -> Result<(), String> {
+    pub fn inject_input(kind: u8, x: i32, y: i32, key: u32, pressed: u8) -> Result<(), String> {
         // Validate everything that needs no display first, so a bad
         // event never touches X at all.
         match kind {
@@ -1364,12 +1916,13 @@ mod platform {
 // Win32 type names (HWND, HDC, ...) keep their official spelling.
 #[allow(clippy::upper_case_acronyms)]
 mod platform {
-    use super::DesktopConfig;
-    use crate::protocol::Frame;
+    use super::{DesktopConfig, MonitorSelection, SessionView, ViewGeometry};
+    use crate::protocol::{Frame, MonitorInfo};
     use std::os::raw::{c_int, c_uint, c_void};
     use std::sync::mpsc::{Receiver, SyncSender};
 
     type HWND = *mut c_void;
+    type HMONITOR = *mut c_void;
     type HDC = *mut c_void;
     type HBITMAP = *mut c_void;
     type HGDIOBJ = *mut c_void;
@@ -1377,6 +1930,13 @@ mod platform {
 
     const SM_CXSCREEN: c_int = 0;
     const SM_CYSCREEN: c_int = 1;
+    // Virtual desktop: bounding box of every display. Its origin
+    // is negative when a display sits left of / above the primary.
+    const SM_XVIRTUALSCREEN: c_int = 76;
+    const SM_YVIRTUALSCREEN: c_int = 77;
+    const SM_CXVIRTUALSCREEN: c_int = 78;
+    const SM_CYVIRTUALSCREEN: c_int = 79;
+    const MONITORINFOF_PRIMARY: u32 = 0x0000_0001;
     const SRCCOPY: u32 = 0x00cc_0020;
     const DIB_RGB_COLORS: c_uint = 0;
     const BI_RGB: u32 = 0;
@@ -1385,6 +1945,9 @@ mod platform {
     const INPUT_KEYBOARD: u32 = 1;
     const MOUSEEVENTF_MOVE: u32 = 0x0001;
     const MOUSEEVENTF_ABSOLUTE: u32 = 0x8000;
+    // Absolute coordinates span the whole virtual desktop, not
+    // just the primary display (multi-monitor injection).
+    const MOUSEEVENTF_VIRTUALDESK: u32 = 0x4000;
     const MOUSEEVENTF_LEFTDOWN: u32 = 0x0002;
     const MOUSEEVENTF_LEFTUP: u32 = 0x0004;
     const MOUSEEVENTF_RIGHTDOWN: u32 = 0x0008;
@@ -1394,6 +1957,27 @@ mod platform {
     const MOUSEEVENTF_WHEEL: u32 = 0x0800;
     const WHEEL_DELTA: i32 = 120;
     const KEYEVENTF_KEYUP: u32 = 0x0002;
+
+    /// RECT (windef.h): right/bottom are exclusive.
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct Rect {
+        left: i32,
+        top: i32,
+        right: i32,
+        bottom: i32,
+    }
+
+    /// MONITORINFOEXW (winuser.h): MONITORINFO plus the device
+    /// name (e.g. "\\.\DISPLAY1").
+    #[repr(C)]
+    struct MonitorInfoExW {
+        cb_size: u32,
+        rc_monitor: Rect,
+        rc_work: Rect,
+        dw_flags: u32,
+        sz_device: [u16; 32],
+    }
 
     #[repr(C)]
     struct BitmapInfoHeader {
@@ -1490,6 +2074,105 @@ mod platform {
         fn ReleaseDC(hwnd: HWND, hdc: HDC) -> c_int;
         fn GetSystemMetrics(n_index: c_int) -> c_int;
         fn SendInput(c_inputs: c_uint, p_inputs: *const Input, cb_size: c_int) -> c_uint;
+        fn EnumDisplayMonitors(
+            hdc: HDC,
+            clip: *const Rect,
+            callback: MonitorEnumProc,
+            data: isize,
+        ) -> BOOL;
+        fn GetMonitorInfoW(monitor: HMONITOR, info: *mut MonitorInfoExW) -> BOOL;
+    }
+
+    type MonitorEnumProc =
+        unsafe extern "system" fn(HMONITOR, HDC, *mut Rect, isize) -> BOOL;
+
+    /// EnumDisplayMonitors callback: collect one display into the
+    /// Vec behind `data`. Always returns TRUE (keep enumerating);
+    /// a display whose info cannot be read is skipped, and the
+    /// caller errors only when nothing usable was collected.
+    unsafe extern "system" fn collect_monitor(
+        monitor: HMONITOR,
+        _hdc: HDC,
+        _rect: *mut Rect,
+        data: isize,
+    ) -> BOOL {
+        let out = &mut *(data as *mut Vec<MonitorInfo>);
+        let mut info = MonitorInfoExW {
+            cb_size: std::mem::size_of::<MonitorInfoExW>() as u32,
+            rc_monitor: Rect::default(),
+            rc_work: Rect::default(),
+            dw_flags: 0,
+            sz_device: [0; 32],
+        };
+        if GetMonitorInfoW(monitor, &mut info) == 0 {
+            return 1;
+        }
+        let width = info.rc_monitor.right - info.rc_monitor.left;
+        let height = info.rc_monitor.bottom - info.rc_monitor.top;
+        if width <= 0 || height <= 0 {
+            return 1;
+        }
+        let name_len = info
+            .sz_device
+            .iter()
+            .position(|c| *c == 0)
+            .unwrap_or(info.sz_device.len());
+        let mut name = String::from_utf16_lossy(&info.sz_device[..name_len]);
+        // "\\.\DISPLAY1" -> "DISPLAY1" for the operator's list.
+        if let Some(short) = name.rsplit('\\').next() {
+            if !short.is_empty() {
+                name = short.to_string();
+            }
+        }
+        if name.is_empty() {
+            name = format!("Display {}", out.len() + 1);
+        }
+        out.push(MonitorInfo {
+            index: out.len() as u8,
+            name,
+            x: info.rc_monitor.left,
+            y: info.rc_monitor.top,
+            width: width as u32,
+            height: height as u32,
+            primary: info.dw_flags & MONITORINFOF_PRIMARY != 0,
+        });
+        1
+    }
+
+    /// List this machine's displays (see
+    /// `super::enumerate_monitors`). Err when Windows reports no
+    /// usable display — the caller refuses with that reason
+    /// instead of crashing.
+    pub fn enumerate_monitors() -> Result<Vec<MonitorInfo>, String> {
+        let mut out: Vec<MonitorInfo> = Vec::new();
+        let ok = unsafe {
+            EnumDisplayMonitors(
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                collect_monitor,
+                &mut out as *mut Vec<MonitorInfo> as isize,
+            )
+        };
+        let monitors = super::normalize_monitors(out);
+        if monitors.is_empty() {
+            // Enumeration unavailable but a primary screen exists:
+            // report it as the single display, as before
+            // multi-monitor support.
+            let (w, h) = unsafe {
+                (
+                    GetSystemMetrics(SM_CXSCREEN),
+                    GetSystemMetrics(SM_CYSCREEN),
+                )
+            };
+            if w > 0 && h > 0 && w <= u16::MAX as c_int && h <= u16::MAX as c_int {
+                return Ok(super::fallback_monitors(w as u32, h as u32));
+            }
+            return Err(format!(
+                "no displays found on this machine (EnumDisplayMonitors {})",
+                if ok == 0 { "failed" } else { "reported none" }
+            ));
+        }
+        Ok(monitors)
     }
 
     #[link(name = "gdi32")]
@@ -1521,18 +2204,15 @@ mod platform {
         fn DeleteObject(h: HGDIOBJ) -> BOOL;
     }
 
-    /// Grab the whole primary screen as RGB24 (top row first).
-    fn grab_screen() -> Result<(u16, u16, Vec<u8>), String> {
+    /// Grab one canvas rectangle of the virtual desktop as RGB24
+    /// (top row first). The screen DC covers every display, so
+    /// BitBlt's source origin is the canvas origin in
+    /// virtual-desktop coordinates (negative when the canvas
+    /// starts left of / above the primary display).
+    fn grab_screen(view: &ViewGeometry) -> Result<(u16, u16, Vec<u8>), String> {
         unsafe {
-            let width = GetSystemMetrics(SM_CXSCREEN);
-            let height = GetSystemMetrics(SM_CYSCREEN);
-            if width <= 0 || height <= 0 || width > u16::MAX as c_int || height > u16::MAX as c_int
-            {
-                return Err(format!(
-                    "display reports an implausible screen size {}x{}",
-                    width, height
-                ));
-            }
+            let width = view.width as c_int;
+            let height = view.height as c_int;
             let screen_dc = GetDC(std::ptr::null_mut());
             if screen_dc.is_null() {
                 return Err("GetDC failed".to_string());
@@ -1549,7 +2229,17 @@ mod platform {
                 return Err("CreateCompatibleBitmap failed".to_string());
             }
             let old = SelectObject(mem_dc, bitmap as HGDIOBJ);
-            let ok = BitBlt(mem_dc, 0, 0, width, height, screen_dc, 0, 0, SRCCOPY);
+            let ok = BitBlt(
+                mem_dc,
+                0,
+                0,
+                width,
+                height,
+                screen_dc,
+                view.origin_x as c_int,
+                view.origin_y as c_int,
+                SRCCOPY,
+            );
             SelectObject(mem_dc, old);
             if ok == 0 {
                 DeleteObject(bitmap as HGDIOBJ);
@@ -1609,22 +2299,22 @@ mod platform {
         tx: SyncSender<Frame>,
         session_id: u32,
         cfg: DesktopConfig,
-        screen_size: std::sync::Arc<std::sync::Mutex<Option<(u16, u16)>>>,
+        view: std::sync::Arc<std::sync::Mutex<SessionView>>,
         stop: Receiver<()>,
         keyframe: std::sync::Arc<std::sync::atomic::AtomicBool>,
     ) {
         let tx2 = tx.clone();
-        let size2 = screen_size.clone();
+        let view2 = view.clone();
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            capture_loop_inner(tx, session_id, cfg, screen_size, stop, keyframe)
+            capture_loop_inner(tx, session_id, cfg, view, stop, keyframe)
         }));
         if result.is_err() {
             tracing::error!(
                 "desktop session {}: capture loop panicked; stopping",
                 session_id
             );
-            if let Ok(mut size) = size2.lock() {
-                *size = None;
+            if let Ok(mut view) = view2.lock() {
+                view.geometry = None;
             }
             let _ = tx2.send(Frame::DesktopStop { session_id });
         }
@@ -1634,41 +2324,50 @@ mod platform {
         tx: SyncSender<Frame>,
         session_id: u32,
         cfg: DesktopConfig,
-        screen_size: std::sync::Arc<std::sync::Mutex<Option<(u16, u16)>>>,
+        view: std::sync::Arc<std::sync::Mutex<SessionView>>,
         stop: Receiver<()>,
         keyframe: std::sync::Arc<std::sync::atomic::AtomicBool>,
     ) {
-        // Probe the screen once so the ack carries the real size.
-        let (width, height, _) = match grab_screen() {
-            Ok(v) => v,
+        // Enumerate displays and probe the starting canvas once so
+        // the ack carries the real size. Enumeration failure is a
+        // refusal with a reason, not a crash.
+        let start_geometry = match enumerate_monitors() {
+            Ok(monitors) => {
+                let mut view = view.lock().unwrap();
+                match view.refresh(monitors) {
+                    Ok((g, _)) => g,
+                    Err(e) => {
+                        drop(view);
+                        refuse_start(&tx, session_id, e);
+                        return;
+                    }
+                }
+            }
             Err(e) => {
-                let _ = tx.send(Frame::DesktopStartAck {
-                    session_id,
-                    ok: false,
-                    message: e,
-                    width: 0,
-                    height: 0,
-                });
-                let _ = tx.send(Frame::DesktopStop { session_id });
+                refuse_start(&tx, session_id, e);
                 return;
             }
         };
-        {
-            let mut size = screen_size.lock().unwrap();
-            *size = Some((width, height));
+        if let Err(e) = grab_screen(&start_geometry) {
+            refuse_start(&tx, session_id, e);
+            return;
         }
+        let display_count = view.lock().unwrap().monitors.len();
         let _ = tx.send(Frame::DesktopStartAck {
             session_id,
             ok: true,
             message: "sharing".to_string(),
-            width: width as u32,
-            height: height as u32,
+            width: start_geometry.width as u32,
+            height: start_geometry.height as u32,
         });
         tracing::info!(
-            "desktop session {} started: screen {}x{}, {} fps, {} quality, format {}",
+            "desktop session {} started: canvas {}x{} at {},{} ({} display(s)), {} fps, {} quality, format {}",
             session_id,
-            width,
-            height,
+            start_geometry.width,
+            start_geometry.height,
+            start_geometry.origin_x,
+            start_geometry.origin_y,
+            display_count,
             cfg.fps,
             cfg.quality,
             cfg.format.as_str()
@@ -1677,12 +2376,69 @@ mod platform {
         let interval = cfg.frame_interval();
         let mut seq: u32 = 0;
         let mut encoder = super::FrameEncoder::new(cfg);
+        let mut cur_geometry = start_geometry;
         loop {
             match stop.recv_timeout(interval) {
                 Ok(()) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
             }
-            let (w, h, rgb) = match grab_screen() {
+            // Re-enumerate every frame, like the Linux loop: a
+            // display plugged/unplugged, a resolution change, or
+            // an operator selection switch takes effect on the
+            // next frame. A transient enumeration failure keeps
+            // the last known layout.
+            let (geometry, fell_back) = {
+                let mut view = view.lock().unwrap();
+                let monitors = match enumerate_monitors() {
+                    Ok(m) => m,
+                    Err(e) => {
+                        tracing::info!(
+                            "desktop session {}: display enumeration failed ({}); keeping last layout",
+                            session_id,
+                            e
+                        );
+                        Vec::new() // refresh keeps the stored list
+                    }
+                };
+                match view.refresh(monitors) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        tracing::info!("desktop session {}: {}; stopping", session_id, e);
+                        break;
+                    }
+                }
+            };
+            if fell_back {
+                tracing::info!(
+                    "desktop session {}: selected display disappeared; showing all displays",
+                    session_id
+                );
+                let _ = tx.send(Frame::DesktopSelectMonitorAck {
+                    session_id,
+                    ok: false,
+                    message: "selected display disappeared; showing all displays".to_string(),
+                    monitor: MonitorSelection::All.to_wire(),
+                    width: geometry.width as u32,
+                    height: geometry.height as u32,
+                });
+            }
+            let geometry_changed = geometry != cur_geometry;
+            if geometry_changed {
+                tracing::info!(
+                    "desktop session {}: canvas {}x{} at {},{} -> {}x{} at {},{}",
+                    session_id,
+                    cur_geometry.width,
+                    cur_geometry.height,
+                    cur_geometry.origin_x,
+                    cur_geometry.origin_y,
+                    geometry.width,
+                    geometry.height,
+                    geometry.origin_x,
+                    geometry.origin_y
+                );
+                cur_geometry = geometry;
+            }
+            let (w, h, rgb) = match grab_screen(&geometry) {
                 Ok(v) => v,
                 Err(e) => {
                     tracing::info!(
@@ -1693,11 +2449,10 @@ mod platform {
                     break;
                 }
             };
-            {
-                let mut size = screen_size.lock().unwrap();
-                *size = Some((w, h));
-            }
-            let force_keyframe = keyframe.swap(false, std::sync::atomic::Ordering::SeqCst);
+            // A canvas switch forces a keyframe (see Linux loop).
+            let force_keyframe = keyframe.swap(false, std::sync::atomic::Ordering::SeqCst)
+                || geometry_changed
+                || fell_back;
             let (encoded, commit) = match encoder.encode(seq, w, h, &rgb, force_keyframe) {
                 Ok(v) => v,
                 Err(e) => {
@@ -1737,14 +2492,26 @@ mod platform {
             }
         }
         {
-            let mut size = screen_size.lock().unwrap();
-            *size = None;
+            let mut view = view.lock().unwrap();
+            view.geometry = None;
         }
         let _ = tx.send(Frame::DesktopStop { session_id });
         tracing::info!("desktop session {} stopped", session_id);
     }
 
-    pub fn inject_input(kind: u8, x: u16, y: u16, key: u32, pressed: u8) -> Result<(), String> {
+    /// Refuse a session start with a reason (see Linux loop).
+    fn refuse_start(tx: &SyncSender<Frame>, session_id: u32, message: String) {
+        let _ = tx.send(Frame::DesktopStartAck {
+            session_id,
+            ok: false,
+            message,
+            width: 0,
+            height: 0,
+        });
+        let _ = tx.send(Frame::DesktopStop { session_id });
+    }
+
+    pub fn inject_input(kind: u8, x: i32, y: i32, key: u32, pressed: u8) -> Result<(), String> {
         match kind {
             0 => {
                 let (dx, dy) = absolute(x, y);
@@ -1752,7 +2519,7 @@ mod platform {
                     dx,
                     dy,
                     0,
-                    MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE,
+                    MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
                 ))
             }
             1 => {
@@ -1762,7 +2529,7 @@ mod platform {
                     dx,
                     dy,
                     0,
-                    MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE,
+                    MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
                 ))?;
                 if key >= 4 {
                     // Wheel: button 4 = up (+120), 5 = down (-120),
@@ -1798,10 +2565,33 @@ mod platform {
         }
     }
 
-    /// Absolute SendInput coordinates are 0..65535 across the screen.
-    fn absolute(x: u16, y: u16) -> (i32, i32) {
-        let (w, h) = unsafe { (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)) };
-        (x as i32 * 65535 / w.max(1), y as i32 * 65535 / h.max(1))
+    /// Absolute SendInput coordinates are 0..65535 across the
+    /// virtual desktop (with MOUSEEVENTF_VIRTUALDESK), whose
+    /// origin can be negative. `x`/`y` arrive in virtual-desktop
+    /// coordinates (canvas point + canvas origin).
+    fn absolute(x: i32, y: i32) -> (i32, i32) {
+        let (ox, oy, w, h) = unsafe {
+            (
+                GetSystemMetrics(SM_XVIRTUALSCREEN),
+                GetSystemMetrics(SM_YVIRTUALSCREEN),
+                GetSystemMetrics(SM_CXVIRTUALSCREEN),
+                GetSystemMetrics(SM_CYVIRTUALSCREEN),
+            )
+        };
+        if w <= 0 || h <= 0 {
+            // No virtual-desktop metrics: fall back to the primary
+            // display at the origin, the pre-multi-monitor mapping.
+            let (pw, ph) =
+                unsafe { (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)) };
+            return (
+                super::absolute_coord(x, 0, pw),
+                super::absolute_coord(y, 0, ph),
+            );
+        }
+        (
+            super::absolute_coord(x, ox, w),
+            super::absolute_coord(y, oy, h),
+        )
     }
 
     fn send_one(input: &Input) -> Result<(), String> {
@@ -1827,15 +2617,19 @@ mod platform {
 
 #[cfg(not(any(target_os = "linux", windows)))]
 mod platform {
-    use super::DesktopConfig;
-    use crate::protocol::Frame;
+    use super::{DesktopConfig, SessionView};
+    use crate::protocol::{Frame, MonitorInfo};
     use std::sync::mpsc::{Receiver, SyncSender};
+
+    pub fn enumerate_monitors() -> Result<Vec<MonitorInfo>, String> {
+        Err("display enumeration is not implemented on this platform".to_string())
+    }
 
     pub fn capture_loop(
         tx: SyncSender<Frame>,
         session_id: u32,
         _cfg: DesktopConfig,
-        _screen_size: std::sync::Arc<std::sync::Mutex<Option<(u16, u16)>>>,
+        _view: std::sync::Arc<std::sync::Mutex<SessionView>>,
         _stop: Receiver<()>,
         _keyframe: std::sync::Arc<std::sync::atomic::AtomicBool>,
     ) {
@@ -1851,8 +2645,8 @@ mod platform {
 
     pub fn inject_input(
         _kind: u8,
-        _x: u16,
-        _y: u16,
+        _x: i32,
+        _y: i32,
         _key: u32,
         _pressed: u8,
     ) -> Result<(), String> {
@@ -1880,11 +2674,11 @@ pub fn capture_loop(
     tx: std::sync::mpsc::SyncSender<Frame>,
     session_id: u32,
     cfg: DesktopConfig,
-    screen_size: std::sync::Arc<std::sync::Mutex<Option<(u16, u16)>>>,
+    view: std::sync::Arc<std::sync::Mutex<SessionView>>,
     stop: std::sync::mpsc::Receiver<()>,
     keyframe: std::sync::Arc<std::sync::atomic::AtomicBool>,
 ) {
-    platform::capture_loop(tx, session_id, cfg, screen_size, stop, keyframe)
+    platform::capture_loop(tx, session_id, cfg, view, stop, keyframe)
 }
 
 // ---------------------------------------------------------------------------
@@ -2009,6 +2803,8 @@ struct ServiceInner {
     /// screen sharing, but shares the helper process so X11
     /// clipboard access is isolated the same way (audit H6).
     clipboard_sessions: HashSet<u32>,
+    /// Display-list requests waiting on the helper, by request id.
+    monitor_requests: HashSet<u32>,
 }
 
 /// Desktop sessions for one control connection, backed by a helper
@@ -2043,6 +2839,7 @@ impl DesktopService {
                 helper: None,
                 closing: false,
                 clipboard_sessions: HashSet::new(),
+                monitor_requests: HashSet::new(),
             })),
             next_generation: AtomicU64::new(1),
             clipboard_backend,
@@ -2238,6 +3035,76 @@ impl DesktopService {
     /// keyframe bounds recovery regardless. Never blocks.
     pub fn keyframe_request(&self, session_id: u32, last_good_seq: u32) {
         request_keyframe(&self.inner, session_id, last_good_seq);
+    }
+
+    /// Ask the helper to list this machine's displays. The answer
+    /// (`DesktopMonitors`, ok or a refusal reason) is forwarded
+    /// through the sink; `Err` here means the request never
+    /// reached the helper and the caller answers the refusal
+    /// itself. Enumeration runs in the helper so an X11 failure
+    /// cannot take the tunnel client with it (audit H6).
+    pub async fn monitors(&self, request_id: u32) -> Result<(), String> {
+        let cmd_tx = {
+            let mut inner = self.inner.lock().unwrap();
+            if inner.closing {
+                return Err("desktop service is shutting down".to_string());
+            }
+            if inner.monitor_requests.len() >= MAX_DESKTOP_SESSIONS {
+                return Err("too many display-list requests in flight".to_string());
+            }
+            let cmd_tx = self.ensure_helper(&mut inner)?;
+            inner.monitor_requests.insert(request_id);
+            cmd_tx
+        };
+        let frame = Frame::DesktopMonitorsRequest {
+            request_id,
+            client_id: 0,
+        };
+        match tokio::time::timeout(Duration::from_secs(5), cmd_tx.send(frame)).await {
+            Ok(Ok(())) => Ok(()),
+            _ => {
+                self.inner
+                    .lock()
+                    .unwrap()
+                    .monitor_requests
+                    .remove(&request_id);
+                Err("desktop helper is not responding".to_string())
+            }
+        }
+    }
+
+    /// Switch a running session to one display or all displays
+    /// (`monitor` is the wire byte: MONITOR_ALL or an index). The
+    /// helper answers with DesktopSelectMonitorAck through the
+    /// sink. Unknown/stopping sessions are ignored with a log;
+    /// never blocks.
+    pub fn select_monitor(&self, session_id: u32, monitor: u8) {
+        let cmd_tx = {
+            let inner = self.inner.lock().unwrap();
+            match inner.sessions.get(&session_id) {
+                Some(entry) if entry.stopping_since.is_none() => {
+                    inner.helper.as_ref().map(|h| h.cmd_tx.clone())
+                }
+                _ => {
+                    tracing::info!(
+                        "desktop display selection for unknown/stopping session {}; ignored",
+                        session_id
+                    );
+                    return;
+                }
+            }
+        };
+        if let Some(cmd_tx) = cmd_tx {
+            if cmd_tx
+                .try_send(Frame::DesktopSelectMonitor { session_id, monitor })
+                .is_err()
+            {
+                tracing::warn!(
+                    "desktop session {}: helper channel full/closed; display selection dropped",
+                    session_id
+                );
+            }
+        }
     }
 
     /// Enable clipboard sync for one session. The caller (client
@@ -2492,6 +3359,7 @@ impl DesktopService {
                 entry.forwarder.abort();
             }
             inner.clipboard_sessions.clear();
+            inner.monitor_requests.clear();
             inner.helper.take()
         };
         self.clipboard_engine.lock().unwrap().disable();
@@ -2713,6 +3581,54 @@ async fn helper_reader(
                 let _ =
                     tokio::time::timeout(Duration::from_secs(5), sink.send_control(frame)).await;
             }
+            Frame::DesktopMonitors { request_id, .. } => {
+                let pending = {
+                    let mut inner = inner.lock().unwrap();
+                    inner.monitor_requests.remove(&request_id)
+                };
+                if pending {
+                    let _ =
+                        tokio::time::timeout(Duration::from_secs(5), sink.send_control(frame))
+                            .await;
+                } else {
+                    tracing::info!(
+                        "desktop helper sent a display list for unknown request {}; dropped",
+                        request_id
+                    );
+                }
+            }
+            Frame::DesktopSelectMonitorAck {
+                session_id,
+                width,
+                height,
+                ..
+            } => {
+                let live = {
+                    let mut inner = inner.lock().unwrap();
+                    match inner.sessions.get_mut(&session_id) {
+                        Some(entry) => {
+                            // The canvas changed (or fell back):
+                            // input validation follows the acked
+                            // size from here on.
+                            if width > 0
+                                && height > 0
+                                && width <= u16::MAX as u32
+                                && height <= u16::MAX as u32
+                            {
+                                *entry.size.lock().unwrap() =
+                                    Some((width as u16, height as u16));
+                            }
+                            true
+                        }
+                        None => false,
+                    }
+                };
+                if live {
+                    let _ =
+                        tokio::time::timeout(Duration::from_secs(5), sink.send_control(frame))
+                            .await;
+                }
+            }
             Frame::ClipboardSet { session_id, .. }
             | Frame::ClipboardSyncState { session_id, .. } => {
                 // Forward only for live clipboard sessions. A
@@ -2745,7 +3661,7 @@ async fn helper_reader(
     }
     // Helper is gone (X IO error, crash, kill, or our shutdown).
     kill_child(&child);
-    let (closing, ended, clipboard_ended) = {
+    let (closing, ended, clipboard_ended, monitor_ended) = {
         let mut inner = inner.lock().unwrap();
         inner.helper = None;
         let ended: Vec<(u32, bool)> = inner
@@ -2758,13 +3674,17 @@ async fn helper_reader(
             })
             .collect();
         let clipboard_ended: Vec<u32> = inner.clipboard_sessions.drain().collect();
-        (inner.closing, ended, clipboard_ended)
+        let monitor_ended: Vec<u32> = inner.monitor_requests.drain().collect();
+        (inner.closing, ended, clipboard_ended, monitor_ended)
     };
-    if !closing && !ended.is_empty() {
-        tracing::warn!(
-            "desktop helper exited; ending {} desktop session(s)",
-            ended.len()
-        );
+    if !closing && (!ended.is_empty() || !clipboard_ended.is_empty() || !monitor_ended.is_empty())
+    {
+        if !ended.is_empty() {
+            tracing::warn!(
+                "desktop helper exited; ending {} desktop session(s)",
+                ended.len()
+            );
+        }
         for (session_id, acked) in ended {
             if !acked {
                 let _ = sink
@@ -2785,6 +3705,16 @@ async fn helper_reader(
                     session_id,
                     enabled: false,
                     message: "desktop helper exited".to_string(),
+                })
+                .await;
+        }
+        for request_id in monitor_ended {
+            let _ = sink
+                .send_control(Frame::DesktopMonitors {
+                    request_id,
+                    ok: false,
+                    message: "desktop helper exited".to_string(),
+                    monitors: Vec::new(),
                 })
                 .await;
         }
@@ -2874,8 +3804,10 @@ async fn input_forwarder(
 // Helper process entry point (hidden `desktop-helper` subcommand,
 // wired in main.rs). Protocol: wire frames on stdin/stdout.
 //   in : DesktopStart / DesktopStop / DesktopInput /
+//        DesktopMonitorsRequest / DesktopSelectMonitor /
 //        ClipboardSyncState / ClipboardSet
 //   out: DesktopStartAck / DesktopFrame / DesktopStop /
+//        DesktopMonitors / DesktopSelectMonitorAck /
 //        ClipboardSyncState / ClipboardSet
 // Logging must go to stderr in this mode (stdout is the pipe).
 // ---------------------------------------------------------------------------
@@ -2900,7 +3832,9 @@ pub fn run_helper() -> anyhow::Result<()> {
 
 struct HelperSession {
     stop_tx: std::sync::mpsc::Sender<()>,
-    size: Arc<Mutex<Option<(u16, u16)>>>,
+    /// Display list, selection and current canvas, shared with
+    /// the capture loop.
+    view: Arc<Mutex<SessionView>>,
     /// Set by a keyframe request (or a dropped frame below); the
     /// capture loop consumes it on the next frame.
     keyframe: Arc<AtomicBool>,
@@ -3021,19 +3955,19 @@ async fn helper_main() -> anyhow::Result<()> {
                         let fmt = DesktopFormat::from_u8(format).unwrap_or(DesktopFormat::Jpeg);
                         let cfg = DesktopConfig::new(fps, quality, fmt);
                         let (stop_tx, stop_rx) = std::sync::mpsc::channel::<()>();
-                        let size: Arc<Mutex<Option<(u16, u16)>>> =
-                            Arc::new(Mutex::new(None));
+                        let view: Arc<Mutex<SessionView>> =
+                            Arc::new(Mutex::new(SessionView::new()));
                         let keyframe = Arc::new(AtomicBool::new(false));
                         sessions.insert(session_id, HelperSession {
                             stop_tx,
-                            size: size.clone(),
+                            view: view.clone(),
                             keyframe: keyframe.clone(),
                         });
                         let cap_tx = cap_tx.clone();
                         std::thread::Builder::new()
                             .name(format!("desktop-capture-{}", session_id))
                             .spawn(move || {
-                                capture_loop(cap_tx, session_id, cfg, size, stop_rx, keyframe);
+                                capture_loop(cap_tx, session_id, cfg, view, stop_rx, keyframe);
                             })
                             .ok();
                     }
@@ -3049,13 +3983,15 @@ async fn helper_main() -> anyhow::Result<()> {
                     }
                     Some(Some(Frame::DesktopInput { session_id, kind, x, y, key, pressed })) => {
                         // Serial injection: await each event so
-                        // move/button/key order is preserved.
-                        let size = sessions.get(&session_id)
-                            .map(|s| *s.size.lock().unwrap());
-                        match size {
-                            Some(size) => {
+                        // move/button/key order is preserved. The
+                        // canvas geometry translates the point by
+                        // the selected display's origin.
+                        let geometry = sessions.get(&session_id)
+                            .map(|s| s.view.lock().unwrap().geometry);
+                        match geometry {
+                            Some(geometry) => {
                                 let result = tokio::task::spawn_blocking(move || {
-                                    handle_input(size, kind, x, y, key, pressed)
+                                    handle_input_view(geometry, kind, x, y, key, pressed)
                                 }).await;
                                 match result {
                                     Ok(Err(e)) => tracing::info!(
@@ -3071,6 +4007,105 @@ async fn helper_main() -> anyhow::Result<()> {
                             }
                             None => tracing::info!(
                                 "desktop input for unknown session {}; ignored",
+                                session_id
+                            ),
+                        }
+                    }
+                    Some(Some(Frame::DesktopMonitorsRequest { request_id, .. })) => {
+                        // Enumeration is a blocking platform call;
+                        // run it off the dispatch loop. The answer
+                        // always goes back — a failure is ok=false
+                        // with the reason, never silence.
+                        let result = tokio::task::spawn_blocking(enumerate_monitors).await;
+                        let frame = match result {
+                            Ok(Ok(monitors)) => Frame::DesktopMonitors {
+                                request_id,
+                                ok: true,
+                                message: String::new(),
+                                monitors,
+                            },
+                            Ok(Err(e)) => Frame::DesktopMonitors {
+                                request_id,
+                                ok: false,
+                                message: e,
+                                monitors: Vec::new(),
+                            },
+                            Err(e) => Frame::DesktopMonitors {
+                                request_id,
+                                ok: false,
+                                message: format!("display enumeration task failed: {}", e),
+                                monitors: Vec::new(),
+                            },
+                        };
+                        let _ = wr_tx.send(frame).await;
+                    }
+                    Some(Some(Frame::DesktopSelectMonitor { session_id, monitor })) => {
+                        let selection = MonitorSelection::from_wire(monitor);
+                        match sessions.get(&session_id) {
+                            Some(session) => {
+                                // Make sure the display list is
+                                // known (a selection can race the
+                                // first captured frame).
+                                if session.view.lock().unwrap().monitors.is_empty() {
+                                    if let Ok(Ok(monitors)) =
+                                        tokio::task::spawn_blocking(enumerate_monitors).await
+                                    {
+                                        let mut view = session.view.lock().unwrap();
+                                        if view.monitors.is_empty() {
+                                            let _ = view.refresh(monitors);
+                                        }
+                                    }
+                                }
+                                let ack = {
+                                    let mut view = session.view.lock().unwrap();
+                                    match view.select(selection) {
+                                        Ok(g) => {
+                                            // Next frame is a
+                                            // keyframe at the new
+                                            // canvas (the capture
+                                            // loop also forces one
+                                            // on geometry change).
+                                            session
+                                                .keyframe
+                                                .store(true, Ordering::SeqCst);
+                                            tracing::info!(
+                                                "desktop session {}: showing {} ({}x{} at {},{})",
+                                                session_id,
+                                                selection.label(),
+                                                g.width,
+                                                g.height,
+                                                g.origin_x,
+                                                g.origin_y
+                                            );
+                                            Frame::DesktopSelectMonitorAck {
+                                                session_id,
+                                                ok: true,
+                                                message: String::new(),
+                                                monitor: selection.to_wire(),
+                                                width: g.width as u32,
+                                                height: g.height as u32,
+                                            }
+                                        }
+                                        Err(e) => {
+                                            let (w, h) = view
+                                                .canvas_size()
+                                                .map(|(w, h)| (w as u32, h as u32))
+                                                .unwrap_or((0, 0));
+                                            Frame::DesktopSelectMonitorAck {
+                                                session_id,
+                                                ok: false,
+                                                message: e,
+                                                monitor: view.selection.to_wire(),
+                                                width: w,
+                                                height: h,
+                                            }
+                                        }
+                                    }
+                                };
+                                let _ = wr_tx.send(ack).await;
+                            }
+                            None => tracing::info!(
+                                "desktop display selection for unknown session {}; ignored",
                                 session_id
                             ),
                         }
@@ -3363,6 +4398,244 @@ mod tests {
         assert_eq!(Diff.as_str(), "diff");
         assert_eq!(Diff.extension(), "png");
         assert_eq!(DesktopFormat::from_u8(2), Some(Diff));
+    }
+
+    fn two_monitors() -> Vec<MonitorInfo> {
+        // Primary 1920x1080 at the origin, second 1280x1024 to
+        // its left and lower (negative x, as Windows reports).
+        vec![
+            MonitorInfo {
+                index: 0,
+                name: "DP-1".to_string(),
+                x: 0,
+                y: 0,
+                width: 1920,
+                height: 1080,
+                primary: true,
+            },
+            MonitorInfo {
+                index: 1,
+                name: "HDMI-1".to_string(),
+                x: -1280,
+                y: 120,
+                width: 1280,
+                height: 1024,
+                primary: false,
+            },
+        ]
+    }
+
+    #[test]
+    fn monitor_selection_wire_and_parse() {
+        assert_eq!(MonitorSelection::All.to_wire(), MONITOR_ALL);
+        assert_eq!(MonitorSelection::Single(1).to_wire(), 1);
+        assert_eq!(
+            MonitorSelection::from_wire(MONITOR_ALL),
+            MonitorSelection::All
+        );
+        assert_eq!(MonitorSelection::from_wire(0), MonitorSelection::Single(0));
+        assert_eq!(MonitorSelection::parse("all"), Some(MonitorSelection::All));
+        assert_eq!(MonitorSelection::parse(" ALL "), Some(MonitorSelection::All));
+        assert_eq!(MonitorSelection::parse("1"), Some(MonitorSelection::Single(1)));
+        assert_eq!(MonitorSelection::parse("255"), None);
+        assert_eq!(MonitorSelection::parse("left"), None);
+        assert_eq!(MonitorSelection::parse(""), None);
+    }
+
+    #[test]
+    fn view_geometry_all_stitches_bounding_box() {
+        let monitors = two_monitors();
+        let all = view_geometry(&monitors, MonitorSelection::All).unwrap();
+        assert_eq!(
+            all,
+            ViewGeometry {
+                origin_x: -1280,
+                origin_y: 0,
+                width: 3200,
+                height: 1144,
+            }
+        );
+        let single = view_geometry(&monitors, MonitorSelection::Single(1)).unwrap();
+        assert_eq!(
+            single,
+            ViewGeometry {
+                origin_x: -1280,
+                origin_y: 120,
+                width: 1280,
+                height: 1024,
+            }
+        );
+        // Single display: all == that display (historical view).
+        let one = fallback_monitors(1920, 1080);
+        assert_eq!(
+            view_geometry(&one, MonitorSelection::All).unwrap(),
+            view_geometry(&one, MonitorSelection::Single(0)).unwrap()
+        );
+        // Errors, not panics: none attached, unknown index.
+        assert!(view_geometry(&[], MonitorSelection::All).is_err());
+        assert!(view_geometry(&monitors, MonitorSelection::Single(7)).is_err());
+    }
+
+    #[test]
+    fn input_coords_map_by_canvas_origin() {
+        let monitors = two_monitors();
+        let single = view_geometry(&monitors, MonitorSelection::Single(1)).unwrap();
+        // Canvas (10, 10) on the left display is virtual
+        // (-1270, 130); the last canvas pixel is (-1, 1143).
+        assert_eq!(map_input_coords(&single, 10, 10).unwrap(), (-1270, 130));
+        assert_eq!(
+            map_input_coords(&single, 1279, 1023).unwrap(),
+            (-1, 1143)
+        );
+        let all = view_geometry(&monitors, MonitorSelection::All).unwrap();
+        // The primary's top-left sits at canvas (1280, 0).
+        assert_eq!(map_input_coords(&all, 1280, 0).unwrap(), (0, 0));
+        assert_eq!(map_input_coords(&all, 0, 0).unwrap(), (-1280, 0));
+        // Out of canvas: rejected, never clamped.
+        assert!(map_input_coords(&single, 1280, 0).is_err());
+        assert!(map_input_coords(&single, 0, 1024).is_err());
+    }
+
+    #[test]
+    fn normalize_monitors_cleans_platform_list() {
+        let raw = vec![
+            MonitorInfo {
+                index: 0,
+                name: "A\u{7}B".to_string(),
+                x: 0,
+                y: 0,
+                width: 800,
+                height: 600,
+                primary: false,
+            },
+            // Zero-size and duplicate-index entries are dropped.
+            MonitorInfo {
+                index: 1,
+                name: "ghost".to_string(),
+                x: 0,
+                y: 0,
+                width: 0,
+                height: 600,
+                primary: true,
+            },
+            MonitorInfo {
+                index: 0,
+                name: "dupe".to_string(),
+                x: 800,
+                y: 0,
+                width: 800,
+                height: 600,
+                primary: true,
+            },
+            MonitorInfo {
+                index: 2,
+                name: "C".to_string(),
+                x: 800,
+                y: 0,
+                width: 800,
+                height: 600,
+                primary: true,
+            },
+            MonitorInfo {
+                index: 3,
+                name: "D".to_string(),
+                x: 1600,
+                y: 0,
+                width: 800,
+                height: 600,
+                primary: true,
+            },
+        ];
+        let out = normalize_monitors(raw);
+        assert_eq!(out.len(), 3);
+        assert_eq!(out[0].name, "AB"); // control char stripped
+        // Exactly one primary: the first flagged survivor.
+        assert_eq!(out.iter().filter(|m| m.primary).count(), 1);
+        assert!(out[1].primary);
+        // No primary flagged at all: first display becomes it.
+        let out = normalize_monitors(vec![MonitorInfo {
+            index: 0,
+            name: String::new(),
+            x: 0,
+            y: 0,
+            width: 10,
+            height: 10,
+            primary: false,
+        }]);
+        assert!(out[0].primary);
+        assert!(normalize_monitors(Vec::new()).is_empty());
+    }
+
+    #[test]
+    fn session_view_select_and_fallback() {
+        let mut view = SessionView::new();
+        assert_eq!(view.selection, MonitorSelection::All);
+        let (g, fell_back) = view.refresh(two_monitors()).unwrap();
+        assert!(!fell_back);
+        assert_eq!((g.width, g.height), (3200, 1144));
+        // Switch to the second display, then it disappears: the
+        // session falls back to all instead of dying.
+        let g = view.select(MonitorSelection::Single(1)).unwrap();
+        assert_eq!((g.width, g.height), (1280, 1024));
+        let (g, fell_back) = view.refresh(fallback_monitors(1920, 1080)).unwrap();
+        assert!(fell_back);
+        assert_eq!(view.selection, MonitorSelection::All);
+        assert_eq!((g.width, g.height), (1920, 1080));
+        // A bad selection errors and keeps the old one.
+        assert!(view.select(MonitorSelection::Single(9)).is_err());
+        assert_eq!(view.selection, MonitorSelection::All);
+        // Empty refresh (transient enumeration failure) keeps the
+        // last layout.
+        let (g, fell_back) = view.refresh(Vec::new()).unwrap();
+        assert!(!fell_back);
+        assert_eq!((g.width, g.height), (1920, 1080));
+        // No displays at all: explicit error.
+        let mut view = SessionView::new();
+        assert!(view.refresh(Vec::new()).is_err());
+    }
+
+    #[test]
+    fn absolute_coord_spans_virtual_desktop() {
+        // Virtual desktop from -1280, width 3200: the left edge
+        // maps to 0, the primary's origin (0) partway across, the
+        // right edge to 65535.
+        assert_eq!(absolute_coord(-1280, -1280, 3200), 0);
+        assert_eq!(absolute_coord(1919, -1280, 3200), 65535);
+        let mid = absolute_coord(0, -1280, 3200);
+        assert!((26000..26500).contains(&mid), "mid {}", mid);
+        // Single primary display: corners map to the extremes.
+        assert_eq!(absolute_coord(0, 0, 1920), 0);
+        assert_eq!(absolute_coord(1919, 0, 1920), 65535);
+        // Out-of-range clamps into the range SendInput accepts.
+        assert_eq!(absolute_coord(-5000, -1280, 3200), 0);
+        assert_eq!(absolute_coord(99999, -1280, 3200), 65535);
+    }
+
+    #[test]
+    fn diff_keyframe_on_canvas_switch() {
+        // The capture loops force a keyframe when the canvas
+        // changes; the encoder must also keyframe by itself when
+        // the size changes, and a same-size switch to another
+        // display relies on the forced flag. Payload byte 1 is
+        // the diff flags (bit 0 = keyframe; see diff.rs).
+        let cfg = DesktopConfig::new(5, 70, DesktopFormat::Diff);
+        let mut enc = FrameEncoder::new(cfg);
+        let rgb_a = vec![10u8; 64 * 48 * 3];
+        let (payload, commit) = enc.encode(0, 64, 48, &rgb_a, false).unwrap();
+        assert_eq!(payload[1] & 1, 1, "first frame is a keyframe");
+        enc.commit(commit, rgb_a.clone());
+        // Unchanged frame: a delta.
+        let (payload, commit) = enc.encode(1, 64, 48, &rgb_a, false).unwrap();
+        assert_eq!(payload[1] & 1, 0, "unchanged frame is a delta");
+        enc.commit(commit, rgb_a.clone());
+        // Same size, forced (display switch): keyframe again.
+        let (payload, commit) = enc.encode(2, 64, 48, &rgb_a, true).unwrap();
+        assert_eq!(payload[1] & 1, 1, "forced switch frame is a keyframe");
+        enc.commit(commit, rgb_a);
+        // Different size (single display): keyframe even unforced.
+        let rgb_b = vec![20u8; 32 * 48 * 3];
+        let (payload, _commit) = enc.encode(3, 32, 48, &rgb_b, false).unwrap();
+        assert_eq!(payload[1] & 1, 1, "resized canvas is a keyframe");
     }
 
     #[test]

@@ -74,6 +74,15 @@ class OperatorClient(
          * and a keyframe is requested instead.
          */
         fun onRgbFrame(seq: Int, width: Int, height: Int, rgb: ByteArray) {}
+        /**
+         * A display selection was applied (or refused / fell
+         * back): [monitor] is the selection now in effect
+         * (MONITOR_ALL or an index), [width]/[height] the canvas
+         * size from the next frame on.
+         */
+        fun onMonitorSelected(
+            ok: Boolean, message: String, monitor: Int, width: Int, height: Int
+        ) {}
     }
 
     /** Clipboard text sync sink. Callbacks come from the read thread. */
@@ -485,6 +494,52 @@ class OperatorClient(
         }
     }
 
+    /**
+     * List client [clientId]'s displays. Blocks up to 5 seconds;
+     * throws IOException with the refusal reason, or a timeout
+     * when an older client/server never answers (multi-monitor
+     * unsupported there — the desktop session keeps the default
+     * stitched view). Call from a background thread.
+     */
+    @Throws(IOException::class)
+    fun listDesktopMonitors(clientId: Int): List<MonitorInfo> {
+        ensureConnected()
+        val requestId = nextId.getAndIncrement()
+        val future = CompletableFuture<Frame>()
+        pending[requestId] = future
+        try {
+            send(Frame.DesktopMonitorsRequest(requestId, clientId))
+            val result = try {
+                future.get(5, TimeUnit.SECONDS)
+            } catch (e: TimeoutException) {
+                throw IOException(
+                    "no answer from the client (multi-monitor may not be " +
+                        "supported by that client or server version)"
+                )
+            }
+            if (result !is Frame.DesktopMonitors) {
+                throw IOException("server sent an unexpected frame")
+            }
+            if (!result.ok) throw IOException(result.message)
+            return result.monitors
+        } finally {
+            pending.remove(requestId)
+        }
+    }
+
+    /**
+     * Switch a running desktop session to one display
+     * ([monitor] = a MonitorInfo index) or all displays stitched
+     * ([MONITOR_ALL]). The outcome arrives on
+     * [DesktopListener.onMonitorSelected]; an older peer never
+     * answers and keeps showing the current view.
+     */
+    @Throws(IOException::class)
+    fun selectDesktopMonitor(sessionId: Int, monitor: Int) {
+        ensureConnected()
+        send(Frame.DesktopSelectMonitor(sessionId, monitor))
+    }
+
     // -- clipboard ----------------------------------------------------------
 
     /**
@@ -642,6 +697,16 @@ class OperatorClient(
                 desktopListeners.remove(frame.sessionId)
                 desktopLastSeq.remove(frame.sessionId)
                 desktopDiffDecoders.remove(frame.sessionId)
+            }
+            is Frame.DesktopMonitors -> pending[frame.requestId]?.complete(frame)
+            is Frame.DesktopSelectMonitorAck -> {
+                // Canvas changed: the next frame is a keyframe at
+                // the new size; reset diff state so a delta that
+                // raced the switch cannot tear the picture.
+                desktopDiffDecoders[frame.sessionId]?.reset()
+                desktopListeners[frame.sessionId]?.onMonitorSelected(
+                    frame.ok, frame.message, frame.monitor, frame.width, frame.height
+                )
             }
             is Frame.ClipboardSyncState -> {
                 val listener = clipboardListeners[frame.sessionId]

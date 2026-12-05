@@ -381,6 +381,15 @@ enum Command {
         /// Directory to save frames into (default "desktop-frames").
         #[arg(long, default_value = "desktop-frames")]
         out_dir: String,
+        /// Which display to show: all (default, every display
+        /// stitched into one canvas) or a display index from
+        /// --list-monitors. An older client/server ignores the
+        /// selection and keeps showing the default view.
+        #[arg(long, default_value = "all")]
+        monitor: String,
+        /// List the client's displays and exit (no frames saved).
+        #[arg(long = "list-monitors")]
+        list_monitors: bool,
         /// Scripted input to send after the first frame arrives,
         /// repeatable, in order: move:x,y — click:x,y — key:Name
         /// (e.g. --input move:100,200 --input click:100,200
@@ -957,12 +966,20 @@ async fn main() -> Result<()> {
             frames,
             duration,
             out_dir,
+            monitor,
+            list_monitors,
             input,
         } => {
             let (server, token, tls_options) =
                 operator_auth(&file_cfg, server, operator_token, &tls_args)?;
             let format = desktop::DesktopFormat::parse(&format).ok_or_else(|| {
                 anyhow::anyhow!("bad --format {:?}: use diff, jpeg or png", format)
+            })?;
+            let monitor = desktop::MonitorSelection::parse(&monitor).ok_or_else(|| {
+                anyhow::anyhow!(
+                    "bad --monitor {:?}: use all or a display index (see --list-monitors)",
+                    monitor
+                )
             })?;
             let saved = operator::run_desktop(
                 &server,
@@ -976,6 +993,8 @@ async fn main() -> Result<()> {
                 duration,
                 &out_dir,
                 &input,
+                monitor,
+                list_monitors,
             )
             .await?;
             println!("saved {} frame(s)", saved);

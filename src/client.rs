@@ -2712,6 +2712,50 @@ async fn dispatch_loop(
             } => {
                 desktop_service.keyframe_request(session_id, last_good_seq);
             }
+            Frame::DesktopMonitorsRequest { request_id, .. } => {
+                // Display layout is part of screen sharing: a
+                // client whose owner did not enable --desktop
+                // refuses the list too, with a reason.
+                if opts.desktop.is_none() {
+                    tracing::info!(
+                        "display list request {} refused: sharing not enabled on this client",
+                        request_id
+                    );
+                    send_ctrl_best_effort(
+                        sink,
+                        Frame::DesktopMonitors {
+                            request_id,
+                            ok: false,
+                            message: "desktop sharing is not enabled on this client \
+                                (restart it with --desktop)"
+                                .to_string(),
+                            monitors: Vec::new(),
+                        },
+                    )
+                    .await;
+                } else if let Err(message) = desktop_service.monitors(request_id).await {
+                    send_ctrl_best_effort(
+                        sink,
+                        Frame::DesktopMonitors {
+                            request_id,
+                            ok: false,
+                            message,
+                            monitors: Vec::new(),
+                        },
+                    )
+                    .await;
+                }
+            }
+            Frame::DesktopSelectMonitor { session_id, monitor } => {
+                if opts.desktop.is_none() {
+                    tracing::info!(
+                        "display selection for session {} ignored: sharing not enabled",
+                        session_id
+                    );
+                } else {
+                    desktop_service.select_monitor(session_id, monitor);
+                }
+            }
             Frame::ClipboardSyncState {
                 session_id,
                 enabled,

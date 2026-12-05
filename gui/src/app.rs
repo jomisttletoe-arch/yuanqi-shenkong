@@ -29,8 +29,8 @@ use std::sync::mpsc as std_mpsc;
 use std::time::{Duration, Instant};
 use yuanqi_shenkong::client::ClientEvent;
 use yuanqi_shenkong::config::{validate_token, DomainForward, Forward};
-use yuanqi_shenkong::desktop::{DesktopConfig, DesktopFormat};
-use yuanqi_shenkong::protocol::{ClientInfo, FileEntry, ForwardKind};
+use yuanqi_shenkong::desktop::{DesktopConfig, DesktopFormat, MonitorSelection};
+use yuanqi_shenkong::protocol::{ClientInfo, FileEntry, ForwardKind, MonitorInfo};
 use yuanqi_shenkong::session::SessionEvent;
 use yuanqi_shenkong::tls::{Fingerprint, TlsConnectionInfo};
 
@@ -235,6 +235,16 @@ pub struct GuiApp {
     desktop_frames: u64,
     desktop_error: String,
     desktop_focused: bool,
+    /// Displays of the selected client (multi-monitor selector),
+    /// the client they belong to, and the current selection.
+    /// Default is all displays stitched; a single-display choice
+    /// is applied to a running session at once and re-applied
+    /// after the next start.
+    desktop_monitors: Vec<MonitorInfo>,
+    desktop_monitors_client: Option<u32>,
+    desktop_monitors_pending: bool,
+    desktop_monitor_selection: MonitorSelection,
+    desktop_monitor_status: String,
     /// Operator clipboard sync switch (default off, not
     /// persisted) and its status line.
     clipboard_on: bool,
@@ -339,6 +349,11 @@ impl GuiApp {
             desktop_frames: 0,
             desktop_error: String::new(),
             desktop_focused: false,
+            desktop_monitors: Vec::new(),
+            desktop_monitors_client: None,
+            desktop_monitors_pending: false,
+            desktop_monitor_selection: MonitorSelection::All,
+            desktop_monitor_status: String::new(),
             clipboard_on: false,
             clipboard_status: String::new(),
             window_focused: true,
@@ -618,6 +633,11 @@ impl GuiApp {
         self.desktop_error.clear();
         self.desktop_focused = false;
         self.desktop_last_pos = None;
+        self.desktop_monitors.clear();
+        self.desktop_monitors_client = None;
+        self.desktop_monitors_pending = false;
+        self.desktop_monitor_selection = MonitorSelection::All;
+        self.desktop_monitor_status.clear();
 
         self.shell_running = false;
         self.shell_session = None;
@@ -1385,6 +1405,47 @@ impl GuiApp {
         self.desktop_last_pos = None;
     }
 
+    /// Ask the selected client for its display list (fills the
+    /// selector). The answer — or the old-peer no-answer report —
+    /// arrives as a DesktopMonitors event.
+    fn request_desktop_monitors(&mut self) {
+        let Some(client_id) = self.selected_client else {
+            return;
+        };
+        if !self.operator_connected() || self.desktop_monitors_pending {
+            return;
+        }
+        self.desktop_monitors_pending = true;
+        self.desktop_monitor_status = "正在读取显示器列表… listing displays…".to_string();
+        if !self.send(BackendCmd::ListDesktopMonitors { client_id }) {
+            self.desktop_monitors_pending = false;
+            self.desktop_monitor_status = "backend unavailable".to_string();
+        }
+    }
+
+    /// Apply the selector's current choice to the running
+    /// session, if any. Before a session starts the choice is
+    /// remembered and applied right after DesktopStarted.
+    fn apply_monitor_selection(&mut self) {
+        if let Some(session_id) = self.desktop_session {
+            self.release_all_input();
+            self.desktop_monitor_status = format!(
+                "正在切换到{}… switching to {}…",
+                match self.desktop_monitor_selection {
+                    MonitorSelection::All => "全部显示器".to_string(),
+                    MonitorSelection::Single(i) => format!("显示器 {}", i),
+                },
+                self.desktop_monitor_selection.label()
+            );
+            if !self.send(BackendCmd::SelectDesktopMonitor {
+                session_id,
+                monitor: self.desktop_monitor_selection,
+            }) {
+                self.desktop_monitor_status = "backend unavailable".to_string();
+            }
+        }
+    }
+
     /// Send one desktop input event, but only to the session bound
     /// to the currently selected client (H11 double-check).
     fn send_desktop_input(&mut self, kind: u8, x: u16, y: u16, key: u32, pressed: u8) {
@@ -1876,6 +1937,9 @@ impl GuiApp {
                         "desktop session started (client announced {}x{})",
                         width, height
                     ));
+                    if self.desktop_monitor_selection != MonitorSelection::All {
+                        self.apply_monitor_selection();
+                    }
                 } else {
                     // Orphan: started after we switched client,
                     // timed out, or double-clicked. Stop it on the
@@ -1902,6 +1966,85 @@ impl GuiApp {
                 }
                 // Otherwise stale: ignore.
             }
+            SessionEvent::DesktopMonitors {
+                client_id,
+                ok,
+                message,
+                monitors,
+            } => {
+                if self.selected_client == Some(client_id) {
+                    self.desktop_monitors_pending = false;
+                    if ok {
+                        self.desktop_monitors_client = Some(client_id);
+                        self.desktop_monitor_status = if monitors.len() <= 1 {
+                            format!(
+                                "共 {} 台显示器 {} display(s)",
+                                monitors.len(),
+                                monitors.len()
+                            )
+                        } else {
+                            format!(
+                                "共 {} 台显示器，可选单屏或全部拼接 {} displays; pick one or all stitched",
+                                monitors.len(),
+                                monitors.len()
+                            )
+                        };
+                        self.desktop_monitors = monitors;
+                        // A remembered single-display choice that
+                        // no longer exists falls back to all.
+                        if let MonitorSelection::Single(index) =
+                            self.desktop_monitor_selection
+                        {
+                            if !self
+                                .desktop_monitors
+                                .iter()
+                                .any(|m| m.index == index)
+                            {
+                                self.desktop_monitor_selection = MonitorSelection::All;
+                            }
+                        }
+                    } else {
+                        self.desktop_monitors.clear();
+                        self.desktop_monitors_client = Some(client_id);
+                        self.desktop_monitor_selection = MonitorSelection::All;
+                        self.desktop_monitor_status = sanitize(&message, 512);
+                    }
+                }
+            }
+            SessionEvent::DesktopMonitorSelected {
+                session_id,
+                ok,
+                message,
+                monitor,
+                width,
+                height,
+            } => {
+                if self.desktop_session == Some(session_id) {
+                    // The ack names the selection now in effect
+                    // (the fallback on refusal/disappearance).
+                    self.desktop_monitor_selection = monitor;
+                    if width > 0 && height > 0 {
+                        self.desktop_claimed_size = Some((width, height));
+                    }
+                    self.desktop_monitor_status = if ok {
+                        format!(
+                            "正在显示{} {} ({}x{})",
+                            match monitor {
+                                MonitorSelection::All => "全部显示器".to_string(),
+                                MonitorSelection::Single(i) => format!("显示器 {}", i),
+                            },
+                            monitor.label(),
+                            width,
+                            height
+                        )
+                    } else if message.is_empty() {
+                        "显示器切换未生效 keeping the current view".to_string()
+                    } else {
+                        sanitize(&message, 512)
+                    };
+                    self.push_log(self.desktop_monitor_status.clone());
+                }
+            }
             SessionEvent::DesktopFrame { .. } => {
                 // Frames are intercepted and decoded in the backend;
                 // one arriving here is unexpected and dropped.
@@ -1924,7 +2067,12 @@ impl GuiApp {
             SessionEvent::Error(msg) => {
                 // Request-queue failures from the backend clear the
                 // matching pending state so nothing sticks (M17).
-                if msg.starts_with("desktop request failed") {
+                if msg.starts_with("display list request failed")
+                    || msg.starts_with("display selection failed")
+                {
+                    self.desktop_monitors_pending = false;
+                    self.desktop_monitor_status = sanitize(&msg, 512);
+                } else if msg.starts_with("desktop request failed") {
                     self.pending_desktop = None;
                     self.desktop_error = sanitize(&msg, 512);
                 } else if msg.starts_with("shell request failed") {
@@ -3698,6 +3846,69 @@ impl GuiApp {
             .weak()
             .small(),
         );
+        // Multi-monitor selector: list the selected client's
+        // displays once (and on demand), then show one display or
+        // all of them stitched. Switching mid-session forces a
+        // keyframe at the new canvas size on the client.
+        if self.operator_connected()
+            && self.selected_client.is_some()
+            && self.desktop_monitors_client != self.selected_client
+            && !self.desktop_monitors_pending
+        {
+            self.request_desktop_monitors();
+        }
+        ui.horizontal(|ui| {
+            ui.label("显示器 Display");
+            let selected_text = match self.desktop_monitor_selection {
+                MonitorSelection::All => "全部拼接 All displays".to_string(),
+                MonitorSelection::Single(index) => self
+                    .desktop_monitors
+                    .iter()
+                    .find(|m| m.index == index)
+                    .map(monitor_label)
+                    .unwrap_or_else(|| format!("显示器 {} Display {}", index, index)),
+            };
+            let mut selection = self.desktop_monitor_selection;
+            egui::ComboBox::from_id_salt("yuanqi-desktop-monitor")
+                .selected_text(selected_text)
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(
+                        &mut selection,
+                        MonitorSelection::All,
+                        "全部拼接 All displays",
+                    );
+                    for m in &self.desktop_monitors {
+                        ui.selectable_value(
+                            &mut selection,
+                            MonitorSelection::Single(m.index),
+                            monitor_label(m),
+                        );
+                    }
+                });
+            if selection != self.desktop_monitor_selection {
+                self.desktop_monitor_selection = selection;
+                self.apply_monitor_selection();
+            }
+            if ui
+                .add_enabled(
+                    self.operator_connected()
+                        && self.selected_client.is_some()
+                        && !self.desktop_monitors_pending,
+                    egui::Button::new("刷新 Refresh"),
+                )
+                .clicked()
+            {
+                self.desktop_monitors_client = None;
+                self.request_desktop_monitors();
+            }
+            if !self.desktop_monitor_status.is_empty() {
+                ui.label(
+                    egui::RichText::new(&self.desktop_monitor_status)
+                        .weak()
+                        .small(),
+                );
+            }
+        });
         // Clipboard sync switch: independent of the desktop
         // session (works without screen sharing), default off.
         // The remote client must also have opted in
@@ -4404,6 +4615,21 @@ fn log_timestamp() -> String {
         .unwrap_or(0);
     let day = secs % 86_400;
     format!("{:02}:{:02}:{:02}", day / 3600, (day % 3600) / 60, day % 60)
+}
+
+
+/// One display's selector label: index, platform name, size,
+/// primary marker. The name is remote-controlled text, so it is
+/// sanitised like every other remote string.
+fn monitor_label(m: &MonitorInfo) -> String {
+    format!(
+        "显示器 {} {} {}x{}{}",
+        m.index,
+        sanitize(&m.name, 64),
+        m.width,
+        m.height,
+        if m.primary { "（主屏 primary）" } else { "" }
+    )
 }
 
 fn sanitize(text: &str, max_chars: usize) -> String {

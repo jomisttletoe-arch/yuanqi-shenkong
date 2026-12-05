@@ -80,6 +80,10 @@ fn max_frame_size_for(ty: u8) -> usize {
         | FRAME_DESKTOP_INPUT
         | FRAME_DESKTOP_STOP
         | FRAME_DESKTOP_KEYFRAME_REQUEST
+        | FRAME_DESKTOP_MONITORS_REQUEST
+        | FRAME_DESKTOP_MONITORS
+        | FRAME_DESKTOP_SELECT_MONITOR
+        | FRAME_DESKTOP_SELECT_MONITOR_ACK
         | FRAME_REGISTER_UDP_FORWARD
         | FRAME_UDP_FORWARD_ACK
         | FRAME_UDP_SESSION_CLOSE
@@ -139,6 +143,26 @@ pub const FRAME_DESKTOP_STOP: u8 = 0x34;
 /// decode it as Unknown and ignore it, and the periodic keyframe
 /// still bounds recovery.
 pub const FRAME_DESKTOP_KEYFRAME_REQUEST: u8 = 0x35;
+/// Operator -> server -> client: list the client's displays
+/// (multi-monitor). Older peers decode it as Unknown and ignore
+/// it; the operator times out and falls back to the default view.
+pub const FRAME_DESKTOP_MONITORS_REQUEST: u8 = 0x36;
+/// Client -> server -> operator: the display list (or a refusal).
+pub const FRAME_DESKTOP_MONITORS: u8 = 0x37;
+/// Operator -> server -> client: show one display, or all of them
+/// stitched, in a running desktop session. Older peers ignore it
+/// and keep showing the default view; the session stays up.
+pub const FRAME_DESKTOP_SELECT_MONITOR: u8 = 0x38;
+/// Client -> server -> operator: the selection was applied (or
+/// refused, e.g. that display is gone) plus the new canvas size.
+pub const FRAME_DESKTOP_SELECT_MONITOR_ACK: u8 = 0x39;
+
+/// Monitor selection byte meaning "all displays, stitched into one
+/// canvas". Any other value is a [`MonitorInfo::index`].
+pub const MONITOR_ALL: u8 = 0xFF;
+/// Most displays one DesktopMonitors frame may carry. Real desks
+/// stay far below this; the cap bounds a hostile peer's list.
+pub const MAX_MONITORS: usize = 16;
 // --- tunnel breadth (frame range 0x40-0x4F) ---
 pub const FRAME_REGISTER_UDP_FORWARD: u8 = 0x40;
 pub const FRAME_UDP_FORWARD_ACK: u8 = 0x41;
@@ -230,6 +254,23 @@ pub struct FileEntry {
     pub size: u64,
     /// Last-modified time, seconds since the Unix epoch (0 if unknown).
     pub modified: u64,
+}
+
+/// One display attached to a client, as listed for an operator.
+/// `x`/`y` are the display's top-left corner in the client's
+/// virtual-desktop coordinate space (they can be negative on
+/// Windows when a display sits left of / above the primary one);
+/// `width`/`height` are its pixel size. `index` is the stable
+/// handle a DesktopSelectMonitor frame uses.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MonitorInfo {
+    pub index: u8,
+    pub name: String,
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+    pub primary: bool,
 }
 
 /// A single protocol frame.
@@ -454,6 +495,20 @@ pub enum Frame {
     //                      the top-left pixel.
     //   DesktopStop      : session_id u32
     //   DesktopKeyframeRequest : session_id u32, last_good_seq u32
+    //   DesktopMonitorsRequest : request_id u32, client_id u32
+    //   DesktopMonitors  : request_id u32, ok u8, message
+    //                      (u16-prefixed UTF-8), count u32, then per
+    //                      display: index u8, name (u16-prefixed
+    //                      UTF-8), x i32, y i32, width u32,
+    //                      height u32, primary u8
+    //   DesktopSelectMonitor : session_id u32, monitor u8
+    //                      (MONITOR_ALL = every display stitched
+    //                      into one canvas, the default view;
+    //                      otherwise a MonitorInfo index)
+    //   DesktopSelectMonitorAck : session_id u32, ok u8, message
+    //                      (u16-prefixed UTF-8), monitor u8 (the
+    //                      selection now in effect), width u32,
+    //                      height u32 (the new canvas size)
     //                      (the newest frame the operator holds;
     //                      informational, for logging)
     //
@@ -474,6 +529,25 @@ pub enum Frame {
     // DesktopKeyframeRequest. Keyframes also arrive on their own:
     // first frame, resolution change, reconnect, near-total
     // change, and at least every 300 delta frames.
+    //
+    // Multi-monitor: a session starts on the default view — all
+    // displays stitched into one canvas (on a single-display
+    // machine that is exactly the historical behaviour). The
+    // operator may list displays with DesktopMonitorsRequest
+    // (independent of any session, but the client must have
+    // desktop sharing enabled) and switch a running session to
+    // one display or back to all with DesktopSelectMonitor. A
+    // switch makes the next frame a keyframe at the new canvas
+    // size; input coordinates always address the current canvas,
+    // and the client adds the canvas origin before injecting.
+    // Compatibility: an older server/client decodes the four
+    // multi-monitor types as Unknown and ignores them, so the
+    // list request and the selection simply get no answer — the
+    // operator reports that after a short deadline and the
+    // session keeps showing the default view. Nothing about
+    // DesktopStart changed, so an older operator watching a newer
+    // client sees the stitched canvas and its input lands
+    // correctly with no negotiation at all.
     //
     // The operator must tolerate a frame arriving before the ack
     // (it does not: the client sends the ack first), out-of-order
@@ -522,6 +596,43 @@ pub enum Frame {
     DesktopKeyframeRequest {
         session_id: u32,
         last_good_seq: u32,
+    },
+    /// Operator -> server -> client. List the client's displays.
+    /// Independent of any desktop session; refused (ok=false in
+    /// the answer) when the client owner did not enable desktop
+    /// sharing, so display layout never leaks from a machine
+    /// that did not agree to share its screen.
+    DesktopMonitorsRequest {
+        request_id: u32,
+        client_id: u32,
+    },
+    /// Client -> server -> operator. Answers
+    /// DesktopMonitorsRequest; `monitors` is empty when `ok` is
+    /// false (no display, enumeration failed, sharing disabled).
+    DesktopMonitors {
+        request_id: u32,
+        ok: bool,
+        message: String,
+        monitors: Vec<MonitorInfo>,
+    },
+    /// Operator -> server -> client. Switch a running desktop
+    /// session to one display (`monitor` = a MonitorInfo index)
+    /// or to all displays stitched (`monitor` = MONITOR_ALL).
+    DesktopSelectMonitor {
+        session_id: u32,
+        monitor: u8,
+    },
+    /// Client -> server -> operator. Answers
+    /// DesktopSelectMonitor, and is also sent unsolicited when
+    /// the selected display disappears mid-session (ok=false,
+    /// `monitor` = the fallback selection now in effect).
+    DesktopSelectMonitorAck {
+        session_id: u32,
+        ok: bool,
+        message: String,
+        monitor: u8,
+        width: u32,
+        height: u32,
     },
     // --- tunnel breadth (frame range 0x40-0x4F) ---
     //
@@ -865,6 +976,34 @@ impl std::fmt::Debug for Frame {
                 "DesktopKeyframeRequest {{ session_id: {}, last_good_seq: {} }}",
                 session_id, last_good_seq
             ),
+            Frame::DesktopMonitorsRequest { request_id, client_id } => write!(
+                f,
+                "DesktopMonitorsRequest {{ request_id: {}, client_id: {} }}",
+                request_id, client_id
+            ),
+            Frame::DesktopMonitors { request_id, ok, message, monitors } => write!(
+                f,
+                "DesktopMonitors {{ request_id: {}, ok: {}, message_len: {}, monitors: {} }}",
+                request_id,
+                ok,
+                message.len(),
+                monitors.len()
+            ),
+            Frame::DesktopSelectMonitor { session_id, monitor } => write!(
+                f,
+                "DesktopSelectMonitor {{ session_id: {}, monitor: {} }}",
+                session_id, monitor
+            ),
+            Frame::DesktopSelectMonitorAck { session_id, ok, message, monitor, width, height } => write!(
+                f,
+                "DesktopSelectMonitorAck {{ session_id: {}, ok: {}, message_len: {}, monitor: {}, width: {}, height: {} }}",
+                session_id,
+                ok,
+                message.len(),
+                monitor,
+                width,
+                height
+            ),
             Frame::RegisterUdpForward { remote_port, local_host, local_port } => write!(
                 f,
                 "RegisterUdpForward {{ remote_port: {}, local_host_len: {}, local_port: {} }}",
@@ -1161,6 +1300,10 @@ impl Frame {
             Frame::DesktopInput { .. } => FRAME_DESKTOP_INPUT,
             Frame::DesktopStop { .. } => FRAME_DESKTOP_STOP,
             Frame::DesktopKeyframeRequest { .. } => FRAME_DESKTOP_KEYFRAME_REQUEST,
+            Frame::DesktopMonitorsRequest { .. } => FRAME_DESKTOP_MONITORS_REQUEST,
+            Frame::DesktopMonitors { .. } => FRAME_DESKTOP_MONITORS,
+            Frame::DesktopSelectMonitor { .. } => FRAME_DESKTOP_SELECT_MONITOR,
+            Frame::DesktopSelectMonitorAck { .. } => FRAME_DESKTOP_SELECT_MONITOR_ACK,
             Frame::RegisterUdpForward { .. } => FRAME_REGISTER_UDP_FORWARD,
             Frame::UdpForwardAck { .. } => FRAME_UDP_FORWARD_ACK,
             Frame::UdpPacket { .. } => FRAME_UDP_PACKET,
@@ -1476,6 +1619,62 @@ impl Frame {
                 buf.push(FRAME_DESKTOP_KEYFRAME_REQUEST);
                 put_u32(&mut buf, *session_id);
                 put_u32(&mut buf, *last_good_seq);
+            }
+            Frame::DesktopMonitorsRequest {
+                request_id,
+                client_id,
+            } => {
+                buf.push(FRAME_DESKTOP_MONITORS_REQUEST);
+                put_u32(&mut buf, *request_id);
+                put_u32(&mut buf, *client_id);
+            }
+            Frame::DesktopMonitors {
+                request_id,
+                ok,
+                message,
+                monitors,
+            } => {
+                if monitors.len() > MAX_MONITORS {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "too many monitors",
+                    ));
+                }
+                buf.push(FRAME_DESKTOP_MONITORS);
+                put_u32(&mut buf, *request_id);
+                buf.push(if *ok { 1 } else { 0 });
+                put_str(&mut buf, message)?;
+                put_u32(&mut buf, monitors.len() as u32);
+                for m in monitors {
+                    buf.push(m.index);
+                    put_str(&mut buf, &m.name)?;
+                    put_i32(&mut buf, m.x);
+                    put_i32(&mut buf, m.y);
+                    put_u32(&mut buf, m.width);
+                    put_u32(&mut buf, m.height);
+                    buf.push(if m.primary { 1 } else { 0 });
+                }
+            }
+            Frame::DesktopSelectMonitor { session_id, monitor } => {
+                buf.push(FRAME_DESKTOP_SELECT_MONITOR);
+                put_u32(&mut buf, *session_id);
+                buf.push(*monitor);
+            }
+            Frame::DesktopSelectMonitorAck {
+                session_id,
+                ok,
+                message,
+                monitor,
+                width,
+                height,
+            } => {
+                buf.push(FRAME_DESKTOP_SELECT_MONITOR_ACK);
+                put_u32(&mut buf, *session_id);
+                buf.push(if *ok { 1 } else { 0 });
+                put_str(&mut buf, message)?;
+                buf.push(*monitor);
+                put_u32(&mut buf, *width);
+                put_u32(&mut buf, *height);
             }
             Frame::RegisterUdpForward {
                 remote_port,
@@ -1963,6 +2162,69 @@ impl Frame {
                     last_good_seq,
                 }
             }
+            FRAME_DESKTOP_MONITORS_REQUEST => {
+                let request_id = get_u32(payload, &mut pos)?;
+                let client_id = get_u32(payload, &mut pos)?;
+                ensure_end(payload, pos)?;
+                Frame::DesktopMonitorsRequest {
+                    request_id,
+                    client_id,
+                }
+            }
+            FRAME_DESKTOP_MONITORS => {
+                let request_id = get_u32(payload, &mut pos)?;
+                let ok = get_bool(payload, &mut pos)?;
+                let message = get_str(payload, &mut pos)?;
+                let count = get_u32(payload, &mut pos)? as usize;
+                if count > MAX_MONITORS {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "monitors list too large",
+                    ));
+                }
+                let mut monitors = Vec::with_capacity(count);
+                for _ in 0..count {
+                    monitors.push(MonitorInfo {
+                        index: get_u8(payload, &mut pos)?,
+                        name: get_str(payload, &mut pos)?,
+                        x: get_i32(payload, &mut pos)?,
+                        y: get_i32(payload, &mut pos)?,
+                        width: get_u32(payload, &mut pos)?,
+                        height: get_u32(payload, &mut pos)?,
+                        primary: get_bool(payload, &mut pos)?,
+                    });
+                }
+                ensure_end(payload, pos)?;
+                Frame::DesktopMonitors {
+                    request_id,
+                    ok,
+                    message,
+                    monitors,
+                }
+            }
+            FRAME_DESKTOP_SELECT_MONITOR => {
+                let session_id = get_u32(payload, &mut pos)?;
+                let monitor = get_u8(payload, &mut pos)?;
+                ensure_end(payload, pos)?;
+                Frame::DesktopSelectMonitor { session_id, monitor }
+            }
+            FRAME_DESKTOP_SELECT_MONITOR_ACK => {
+                let session_id = get_u32(payload, &mut pos)?;
+                let ok = get_bool(payload, &mut pos)?;
+                let message = get_str(payload, &mut pos)?;
+                let monitor = get_u8(payload, &mut pos)?;
+                let width = get_u32(payload, &mut pos)?;
+                let height = get_u32(payload, &mut pos)?;
+                ensure_end(payload, pos)?;
+                Frame::DesktopSelectMonitorAck {
+                    session_id,
+                    ok,
+                    message,
+                    monitor,
+                    width,
+                    height,
+                }
+            }
             FRAME_REGISTER_UDP_FORWARD => {
                 let remote_port = get_u16(payload, &mut pos)?;
                 let local_port = get_u16(payload, &mut pos)?;
@@ -2377,15 +2639,164 @@ mod tests {
 
     #[test]
     fn unknown_desktop_type_is_ignored_not_an_error() {
-        // A future 0x36 frame must decode as Unknown, never fail.
-        let payload = vec![0x36u8, 1, 2, 3];
+        // A future 0x3A frame must decode as Unknown, never fail.
+        // (This is also the old-peer story for the multi-monitor
+        // frames: a build without them sees 0x36-0x39 as Unknown,
+        // ignores them, and keeps the session on the default view.)
+        let payload = vec![0x3Au8, 1, 2, 3];
         match Frame::decode_payload(&payload).expect("decode") {
             Frame::Unknown { ty, payload } => {
-                assert_eq!(ty, 0x36);
+                assert_eq!(ty, 0x3A);
                 assert_eq!(payload, vec![1, 2, 3]);
             }
             other => panic!("wrong frame: {:?}", other),
         }
+    }
+
+    #[test]
+    fn desktop_monitor_frames_round_trip() {
+        let f = Frame::DesktopMonitorsRequest {
+            request_id: 9,
+            client_id: 3,
+        };
+        assert_eq!(f.frame_type(), FRAME_DESKTOP_MONITORS_REQUEST);
+        assert!(f.is_control());
+        match round_trip(&f) {
+            Frame::DesktopMonitorsRequest {
+                request_id,
+                client_id,
+            } => assert_eq!((request_id, client_id), (9, 3)),
+            other => panic!("wrong frame: {:?}", other),
+        }
+        // Two displays, one left of the primary (negative x).
+        let monitors = vec![
+            MonitorInfo {
+                index: 0,
+                name: "DP-1".to_string(),
+                x: 0,
+                y: 0,
+                width: 1920,
+                height: 1080,
+                primary: true,
+            },
+            MonitorInfo {
+                index: 1,
+                name: "HDMI-1".to_string(),
+                x: -1280,
+                y: 120,
+                width: 1280,
+                height: 1024,
+                primary: false,
+            },
+        ];
+        let f = Frame::DesktopMonitors {
+            request_id: 9,
+            ok: true,
+            message: String::new(),
+            monitors: monitors.clone(),
+        };
+        assert_eq!(f.frame_type(), FRAME_DESKTOP_MONITORS);
+        match round_trip(&f) {
+            Frame::DesktopMonitors {
+                request_id,
+                ok,
+                monitors: got,
+                ..
+            } => {
+                assert_eq!(request_id, 9);
+                assert!(ok);
+                assert_eq!(got, monitors);
+            }
+            other => panic!("wrong frame: {:?}", other),
+        }
+        // Refusal carries no displays.
+        let f = Frame::DesktopMonitors {
+            request_id: 9,
+            ok: false,
+            message: "no displays found".to_string(),
+            monitors: Vec::new(),
+        };
+        match round_trip(&f) {
+            Frame::DesktopMonitors { ok, monitors, .. } => {
+                assert!(!ok);
+                assert!(monitors.is_empty());
+            }
+            other => panic!("wrong frame: {:?}", other),
+        }
+        for monitor in [0u8, 1, MONITOR_ALL] {
+            let f = Frame::DesktopSelectMonitor {
+                session_id: 7,
+                monitor,
+            };
+            assert_eq!(f.frame_type(), FRAME_DESKTOP_SELECT_MONITOR);
+            match round_trip(&f) {
+                Frame::DesktopSelectMonitor {
+                    session_id,
+                    monitor: got,
+                } => assert_eq!((session_id, got), (7, monitor)),
+                other => panic!("wrong frame: {:?}", other),
+            }
+        }
+        let f = Frame::DesktopSelectMonitorAck {
+            session_id: 7,
+            ok: true,
+            message: String::new(),
+            monitor: 1,
+            width: 1280,
+            height: 1024,
+        };
+        assert_eq!(f.frame_type(), FRAME_DESKTOP_SELECT_MONITOR_ACK);
+        match round_trip(&f) {
+            Frame::DesktopSelectMonitorAck {
+                session_id,
+                ok,
+                monitor,
+                width,
+                height,
+                ..
+            } => assert_eq!(
+                (session_id, ok, monitor, width, height),
+                (7, true, 1, 1280, 1024)
+            ),
+            other => panic!("wrong frame: {:?}", other),
+        }
+        // Strict decode: trailing bytes, a bad bool, and an
+        // over-cap display count are protocol errors.
+        let mut p = vec![FRAME_DESKTOP_SELECT_MONITOR];
+        p.extend_from_slice(&7u32.to_be_bytes());
+        p.push(0);
+        assert!(Frame::decode_payload(&p).is_ok());
+        p.push(0);
+        assert!(Frame::decode_payload(&p).is_err(), "trailing byte rejected");
+        let mut p = vec![FRAME_DESKTOP_MONITORS];
+        p.extend_from_slice(&9u32.to_be_bytes());
+        p.push(2); // bad bool
+        assert!(Frame::decode_payload(&p).is_err());
+        let mut p = vec![FRAME_DESKTOP_MONITORS];
+        p.extend_from_slice(&9u32.to_be_bytes());
+        p.push(1);
+        p.extend_from_slice(&0u16.to_be_bytes()); // empty message
+        p.extend_from_slice(&((MAX_MONITORS + 1) as u32).to_be_bytes());
+        assert!(Frame::decode_payload(&p).is_err(), "count over cap rejected");
+        // Encoding more than the cap fails instead of truncating.
+        let many: Vec<MonitorInfo> = (0..=MAX_MONITORS)
+            .map(|i| MonitorInfo {
+                index: i as u8,
+                name: String::new(),
+                x: 0,
+                y: 0,
+                width: 1,
+                height: 1,
+                primary: false,
+            })
+            .collect();
+        let f = Frame::DesktopMonitors {
+            request_id: 9,
+            ok: true,
+            message: String::new(),
+            monitors: many,
+        };
+        assert!(f.encode_payload().is_err());
     }
 
     #[test]

@@ -34,9 +34,11 @@
 
 use crate::client::{check_download_chunk, random_u32, IdGen, MAX_FILE_SIZE};
 use crate::config::{sanitize_for_log, validate_token};
-use crate::desktop::DesktopFormat;
+use crate::desktop::{DesktopFormat, MonitorSelection};
 use crate::operator::{create_temp_file, rename_replace};
-use crate::protocol::{read_frame, read_frame_limited, ClientInfo, FileEntry, Frame, DATA_CHUNK_SIZE};
+use crate::protocol::{
+    read_frame, read_frame_limited, ClientInfo, FileEntry, Frame, MonitorInfo, DATA_CHUNK_SIZE,
+};
 use crate::sink::{spawn_writer, FrameSink};
 use crate::stats::{TrafficCounters, TrafficSnapshot};
 use crate::tls::{connect_tls, ClientTlsOptions, TlsConnectionInfo};
@@ -155,6 +157,27 @@ pub enum SessionEvent {
     },
     /// A desktop session ended (client stopped, or we stopped it).
     DesktopStopped { session_id: u32 },
+    /// Answer to a display-list request: the client's displays,
+    /// or `ok` false with the reason (sharing disabled, no
+    /// display, or an older client/server that never answered —
+    /// the session then stays on the default stitched view).
+    DesktopMonitors {
+        client_id: u32,
+        ok: bool,
+        message: String,
+        monitors: Vec<MonitorInfo>,
+    },
+    /// A display selection was applied (or refused / fell back):
+    /// `monitor` is the selection now in effect and
+    /// `width`/`height` the canvas size from the next frame on.
+    DesktopMonitorSelected {
+        session_id: u32,
+        ok: bool,
+        message: String,
+        monitor: MonitorSelection,
+        width: u32,
+        height: u32,
+    },
     /// Clipboard sync state for a session: `enabled` is what the
     /// client is actually doing (ack, refusal, drop notice, or
     /// session end), `message` says why.
@@ -316,6 +339,36 @@ impl std::fmt::Debug for SessionEvent {
             SessionEvent::DesktopStopped { session_id } => {
                 write!(f, "DesktopStopped {{ session_id: {} }}", session_id)
             }
+            SessionEvent::DesktopMonitors {
+                client_id,
+                ok,
+                message,
+                monitors,
+            } => write!(
+                f,
+                "DesktopMonitors {{ client_id: {}, ok: {}, message_len: {}, monitors: {} }}",
+                client_id,
+                ok,
+                message.len(),
+                monitors.len()
+            ),
+            SessionEvent::DesktopMonitorSelected {
+                session_id,
+                ok,
+                message,
+                monitor,
+                width,
+                height,
+            } => write!(
+                f,
+                "DesktopMonitorSelected {{ session_id: {}, ok: {}, message_len: {}, monitor: {:?}, width: {}, height: {} }}",
+                session_id,
+                ok,
+                message.len(),
+                monitor,
+                width,
+                height
+            ),
             SessionEvent::ClipboardSyncState {
                 session_id,
                 enabled,
@@ -381,6 +434,13 @@ enum SessionCmd {
     DesktopKeyframeRequest {
         session_id: u32,
         last_good_seq: u32,
+    },
+    DesktopMonitors {
+        client_id: u32,
+    },
+    DesktopSelectMonitor {
+        session_id: u32,
+        monitor: MonitorSelection,
     },
     ClipboardStart {
         session_id: u32,
@@ -477,6 +537,9 @@ struct UploadWait {
 struct DesktopState {
     acked: bool,
     ack_deadline: Instant,
+    /// Deadline for a display-selection ack (an older peer never
+    /// sends one; expiry is reported, the session continues).
+    select_deadline: Option<Instant>,
 }
 
 /// Handle to a live operator session. Cheap to clone; every method
@@ -633,6 +696,30 @@ impl OperatorSession {
         self.send(SessionCmd::DesktopKeyframeRequest {
             session_id,
             last_good_seq,
+        })
+    }
+
+    /// Ask `client_id` to list its displays. The answer arrives
+    /// as a `DesktopMonitors` event; an older client or server
+    /// never answers, which the dispatcher reports after a short
+    /// deadline as `ok: false` (the desktop session, if any,
+    /// keeps showing the default stitched view).
+    pub fn list_desktop_monitors(&self, client_id: u32) -> Result<()> {
+        self.send(SessionCmd::DesktopMonitors { client_id })
+    }
+
+    /// Switch a running desktop session to one display or to all
+    /// displays stitched. The outcome arrives as a
+    /// `DesktopMonitorSelected` event (including the no-answer
+    /// old-peer case, reported after a short deadline).
+    pub fn select_desktop_monitor(
+        &self,
+        session_id: u32,
+        monitor: MonitorSelection,
+    ) -> Result<()> {
+        self.send(SessionCmd::DesktopSelectMonitor {
+            session_id,
+            monitor,
         })
     }
 
@@ -915,6 +1002,11 @@ async fn dispatcher(
     // confirms (an older peer never answers; the deadline turns
     // that into a visible refusal instead of a hanging switch).
     let mut clipboard_sessions: HashMap<u32, Option<Instant>> = HashMap::new();
+    // Display-list requests in flight: request_id -> (client_id,
+    // deadline). An older peer never answers; the deadline turns
+    // that into a visible ok=false event instead of a hanging
+    // selector.
+    let mut monitor_requests: HashMap<u32, (u32, Instant)> = HashMap::new();
     // Desktop frames not yet accepted by the event channel.
     let mut pending_desktop: VecDeque<SessionEvent> = VecDeque::new();
     let mut disconnected_sent = false;
@@ -962,6 +1054,7 @@ async fn dispatcher(
                     &mut downloads,
                     &mut desktop_sessions,
                     &mut clipboard_sessions,
+                    &mut monitor_requests,
                 ).await;
             }
             _ = desktop_notify.notified() => {
@@ -1065,6 +1158,7 @@ async fn dispatcher(
                         desktop_sessions.insert(session_id, DesktopState {
                             acked: false,
                             ack_deadline: Instant::now() + Duration::from_secs(30),
+                            select_deadline: None,
                         });
                         if !send_frame(&sink, Frame::DesktopStart {
                             session_id, client_id, fps, quality, format: format as u8,
@@ -1102,6 +1196,41 @@ async fn dispatcher(
                             };
                             let _ = timeout(
                                 Duration::from_millis(500),
+                                sink.send_control(frame),
+                            )
+                            .await;
+                        }
+                    }
+                    SessionCmd::DesktopMonitors { client_id } => {
+                        let request_id = alloc_id(&mut ids, |id| {
+                            monitor_requests.contains_key(&id)
+                        });
+                        monitor_requests.insert(
+                            request_id,
+                            (client_id, Instant::now() + Duration::from_secs(5)),
+                        );
+                        if !send_frame(&sink, Frame::DesktopMonitorsRequest {
+                            request_id, client_id,
+                        }).await {
+                            monitor_requests.remove(&request_id);
+                            send_event(&event_tx, SessionEvent::DesktopMonitors {
+                                client_id,
+                                ok: false,
+                                message: "control writer gone".to_string(),
+                                monitors: Vec::new(),
+                            }).await;
+                        }
+                    }
+                    SessionCmd::DesktopSelectMonitor { session_id, monitor } => {
+                        if let Some(state) = desktop_sessions.get_mut(&session_id) {
+                            state.select_deadline =
+                                Some(Instant::now() + Duration::from_secs(5));
+                            let frame = Frame::DesktopSelectMonitor {
+                                session_id,
+                                monitor: monitor.to_wire(),
+                            };
+                            let _ = timeout(
+                                Duration::from_secs(2),
                                 sink.send_control(frame),
                             )
                             .await;
@@ -1238,6 +1367,7 @@ async fn dispatcher(
                             &mut desktop_sessions,
                             &mut clipboard_sessions,
                             &mut pending_desktop,
+                            &mut monitor_requests,
                         ).await;
                     }
                 }
@@ -1290,6 +1420,7 @@ async fn sweep_deadlines(
     downloads: &mut HashMap<u32, DownloadState>,
     desktop_sessions: &mut HashMap<u32, DesktopState>,
     clipboard_sessions: &mut HashMap<u32, Option<Instant>>,
+    monitor_requests: &mut HashMap<u32, (u32, Instant)>,
 ) {
     let now = Instant::now();
     let expired: Vec<u32> = shell_sessions
@@ -1385,6 +1516,55 @@ async fn sweep_deadlines(
         )
         .await;
     }
+    // Display-list requests an older peer never answered.
+    let expired: Vec<u32> = monitor_requests
+        .iter()
+        .filter(|(_, (_, deadline))| *deadline <= now)
+        .map(|(id, _)| *id)
+        .collect();
+    for request_id in expired {
+        if let Some((client_id, _)) = monitor_requests.remove(&request_id) {
+            send_event(
+                event_tx,
+                SessionEvent::DesktopMonitors {
+                    client_id,
+                    ok: false,
+                    message: "no answer from the client (multi-monitor may not be \
+                        supported by that client or server version; showing the \
+                        default view)"
+                        .to_string(),
+                    monitors: Vec::new(),
+                },
+            )
+            .await;
+        }
+    }
+    // Display selections an older peer never acknowledged.
+    let expired: Vec<u32> = desktop_sessions
+        .iter()
+        .filter(|(_, s)| s.select_deadline.map(|d| d <= now).unwrap_or(false))
+        .map(|(id, _)| *id)
+        .collect();
+    for session_id in expired {
+        if let Some(state) = desktop_sessions.get_mut(&session_id) {
+            state.select_deadline = None;
+        }
+        send_event(
+            event_tx,
+            SessionEvent::DesktopMonitorSelected {
+                session_id,
+                ok: false,
+                message: "no answer from the client (multi-monitor may not be \
+                    supported by that client or server version; keeping the \
+                    current view)"
+                    .to_string(),
+                monitor: MonitorSelection::All,
+                width: 0,
+                height: 0,
+            },
+        )
+        .await;
+    }
     let expired: Vec<u32> = clipboard_sessions
         .iter()
         .filter(|(_, deadline)| deadline.map(|d| d <= now).unwrap_or(false))
@@ -1428,6 +1608,7 @@ async fn handle_incoming(
     desktop_sessions: &mut HashMap<u32, DesktopState>,
     clipboard_sessions: &mut HashMap<u32, Option<Instant>>,
     pending_desktop: &mut VecDeque<SessionEvent>,
+    monitor_requests: &mut HashMap<u32, (u32, Instant)>,
 ) {
     match frame {
         Frame::Ping => {
@@ -1724,6 +1905,55 @@ async fn handle_incoming(
                     )
                     .await;
                 }
+            }
+        }
+        Frame::DesktopMonitors {
+            request_id,
+            ok,
+            message,
+            monitors,
+        } => {
+            if let Some((client_id, _)) = monitor_requests.remove(&request_id) {
+                send_event(
+                    event_tx,
+                    SessionEvent::DesktopMonitors {
+                        client_id,
+                        ok,
+                        message: sanitize_for_log(&message),
+                        monitors: monitors
+                            .into_iter()
+                            .map(|mut m| {
+                                m.name = sanitize_for_log(&m.name);
+                                m
+                            })
+                            .collect(),
+                    },
+                )
+                .await;
+            }
+        }
+        Frame::DesktopSelectMonitorAck {
+            session_id,
+            ok,
+            message,
+            monitor,
+            width,
+            height,
+        } => {
+            if let Some(state) = desktop_sessions.get_mut(&session_id) {
+                state.select_deadline = None;
+                send_event(
+                    event_tx,
+                    SessionEvent::DesktopMonitorSelected {
+                        session_id,
+                        ok,
+                        message: sanitize_for_log(&message),
+                        monitor: MonitorSelection::from_wire(monitor),
+                        width,
+                        height,
+                    },
+                )
+                .await;
             }
         }
         Frame::ClipboardSyncState {

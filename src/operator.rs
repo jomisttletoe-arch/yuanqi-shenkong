@@ -19,7 +19,7 @@
 
 use crate::client::{check_download_chunk, random_suffix, IdGen, MAX_FILE_SIZE};
 use crate::config::{sanitize_for_log, validate_token};
-use crate::desktop::{encode_png, parse_keyspec, DesktopFormat};
+use crate::desktop::{encode_png, parse_keyspec, DesktopFormat, MonitorSelection};
 use crate::diff::{DiffDecoder, DiffError};
 use crate::protocol::{read_frame, read_frame_limited, ClientInfo, Frame, DATA_CHUNK_SIZE};
 use crate::sink::{spawn_writer, FrameSink};
@@ -1022,6 +1022,66 @@ fn seq_is_newer(seq: u32, last: u32) -> bool {
     diff != 0 && diff < 0x8000_0000
 }
 
+/// List one client's displays (`desktop --list-monitors`).
+/// Prints one line per display; an older client/server never
+/// answers, which is reported instead of hanging.
+async fn list_client_monitors(conn: &mut OperatorConn, client_id: u32) -> Result<u32> {
+    let request_id = conn.ids.next_id();
+    conn.sink
+        .send_control(Frame::DesktopMonitorsRequest {
+            request_id,
+            client_id,
+        })
+        .await
+        .map_err(|_| anyhow::anyhow!("control writer gone"))?;
+    let frame = wait_for(
+        conn,
+        Instant::now() + Duration::from_secs(5),
+        "display list",
+        |f| matches!(f, Frame::DesktopMonitors { request_id: id, .. } if *id == request_id),
+    )
+    .await
+    .map_err(|_| {
+        anyhow::anyhow!(
+            "no answer from the client (multi-monitor may not be supported \
+             by that client or server version)"
+        )
+    })?;
+    match frame {
+        Frame::DesktopMonitors {
+            ok,
+            message,
+            monitors,
+            ..
+        } => {
+            if !ok {
+                anyhow::bail!(
+                    "display list refused: {}",
+                    sanitize_for_log(&message)
+                );
+            }
+            if monitors.is_empty() {
+                println!("client {} reports no displays", client_id);
+            }
+            for m in &monitors {
+                println!(
+                    "display {}: {} {}x{} at {},{}{}",
+                    m.index,
+                    sanitize_for_log(&m.name),
+                    m.width,
+                    m.height,
+                    m.x,
+                    m.y,
+                    if m.primary { " (primary)" } else { "" }
+                );
+            }
+            println!("use --monitor all (default) or --monitor N to pick one");
+            Ok(0)
+        }
+        _ => unreachable!(),
+    }
+}
+
 /// Watch a client's screen: save frames as image files and, if any
 /// `--input` flags were given, send those events after the first
 /// frame arrives.
@@ -1044,8 +1104,10 @@ pub async fn run_desktop(
     duration_secs: u64,
     out_dir: &str,
     inputs: &[String],
+    monitor: MonitorSelection,
+    list_monitors: bool,
 ) -> Result<u32> {
-    if frames == 0 && duration_secs == 0 {
+    if !list_monitors && frames == 0 && duration_secs == 0 {
         anyhow::bail!("desktop needs a limit: pass --frames N or --duration SECONDS");
     }
     let scripted: Vec<ScriptedInput> = inputs
@@ -1055,6 +1117,9 @@ pub async fn run_desktop(
 
     let mut conn = connect_operator(server, token, tls).await?;
     let client_id = resolve_client(&mut conn, selector).await?;
+    if list_monitors {
+        return list_client_monitors(&mut conn, client_id).await;
+    }
     let session_id = conn.ids.next_id();
     conn.sink
         .send_control(Frame::DesktopStart {
@@ -1096,6 +1161,60 @@ pub async fn run_desktop(
             );
         }
         _ => unreachable!(),
+    }
+
+    // Multi-monitor selection: applied right after the start ack.
+    // An older client/server ignores the frame; the wait times
+    // out and the session continues on the default stitched view
+    // (frames arriving meanwhile are skipped by wait_for, and the
+    // diff decoder recovers with a keyframe request if needed).
+    if monitor != MonitorSelection::All {
+        conn.sink
+            .send_control(Frame::DesktopSelectMonitor {
+                session_id,
+                monitor: monitor.to_wire(),
+            })
+            .await
+            .map_err(|_| anyhow::anyhow!("control writer gone"))?;
+        match wait_for(
+            &mut conn,
+            Instant::now() + Duration::from_secs(5),
+            "display selection ack",
+            |f| {
+                matches!(f, Frame::DesktopSelectMonitorAck { session_id: id, .. } if *id == session_id)
+            },
+        )
+        .await
+        {
+            Ok(Frame::DesktopSelectMonitorAck {
+                ok,
+                message,
+                width,
+                height,
+                ..
+            }) => {
+                if ok {
+                    println!(
+                        "showing {}: canvas {}x{}",
+                        monitor.label(),
+                        width,
+                        height
+                    );
+                } else {
+                    println!(
+                        "display selection refused ({}); keeping the default view",
+                        sanitize_for_log(&message)
+                    );
+                }
+            }
+            Ok(_) => unreachable!(),
+            Err(_) => {
+                println!(
+                    "no answer to the display selection (older client or server?); \
+                     keeping the default view"
+                );
+            }
+        }
     }
 
     fs::create_dir_all(out_dir)

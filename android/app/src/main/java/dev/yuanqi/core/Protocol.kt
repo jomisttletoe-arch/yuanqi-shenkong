@@ -63,6 +63,19 @@ const val FRAME_DESKTOP_INPUT = 0x33
 const val FRAME_DESKTOP_STOP = 0x34
 /** Operator -> client: diff decoder lost sync; next frame a keyframe. */
 const val FRAME_DESKTOP_KEYFRAME_REQUEST = 0x35
+/** Operator -> client: list the client's displays (multi-monitor). */
+const val FRAME_DESKTOP_MONITORS_REQUEST = 0x36
+/** Client -> operator: the display list, or a refusal. */
+const val FRAME_DESKTOP_MONITORS = 0x37
+/** Operator -> client: show one display, or all stitched. */
+const val FRAME_DESKTOP_SELECT_MONITOR = 0x38
+/** Client -> operator: selection applied/refused + new canvas size. */
+const val FRAME_DESKTOP_SELECT_MONITOR_ACK = 0x39
+
+/** Monitor selection byte: all displays stitched (the default). */
+const val MONITOR_ALL = 0xFF
+/** Most displays one DesktopMonitors frame may carry. */
+const val MAX_MONITORS = 16
 const val FRAME_REGISTER_UDP_FORWARD = 0x40
 const val FRAME_UDP_FORWARD_ACK = 0x41
 const val FRAME_UDP_PACKET = 0x42
@@ -110,6 +123,21 @@ const val DESKTOP_INPUT_KEY = 2
 
 /** One connected tunnel client, as shown to an operator. */
 data class ClientInfo(val id: Int, val name: String, val peer: String)
+
+/**
+ * One display attached to a client. [x]/[y] are its top-left
+ * corner in virtual-desktop coordinates (can be negative);
+ * [index] is the handle a DesktopSelectMonitor frame uses.
+ */
+data class MonitorInfo(
+    val index: Int,
+    val name: String,
+    val x: Int,
+    val y: Int,
+    val width: Int,
+    val height: Int,
+    val primary: Boolean
+)
 
 /** One directory entry returned by a file listing. */
 data class FileEntry(
@@ -164,6 +192,17 @@ sealed class Frame {
     data class DesktopInput(val sessionId: Int, val kind: Int, val x: Int, val y: Int, val key: Int, val pressed: Int) : Frame()
     data class DesktopStop(val sessionId: Int) : Frame()
     data class DesktopKeyframeRequest(val sessionId: Int, val lastGoodSeq: Int) : Frame()
+    data class DesktopMonitorsRequest(val requestId: Int, val clientId: Int) : Frame()
+    data class DesktopMonitors(
+        val requestId: Int, val ok: Boolean, val message: String,
+        val monitors: List<MonitorInfo>
+    ) : Frame()
+    /** [monitor]: MONITOR_ALL, or a MonitorInfo index. */
+    data class DesktopSelectMonitor(val sessionId: Int, val monitor: Int) : Frame()
+    data class DesktopSelectMonitorAck(
+        val sessionId: Int, val ok: Boolean, val message: String,
+        val monitor: Int, val width: Int, val height: Int
+    ) : Frame()
     data class RegisterUdpForward(val remotePort: Int, val localHost: String, val localPort: Int) : Frame()
     data class UdpForwardAck(val remotePort: Int, val ok: Boolean, val message: String) : Frame()
     /** One UDP datagram for [sessionId] on the forward [remotePort]. */
@@ -386,6 +425,44 @@ object FrameCodec {
                 out.u32(frame.sessionId)
                 out.u32(frame.lastGoodSeq)
             }
+            is Frame.DesktopMonitorsRequest -> {
+                out.u8(FRAME_DESKTOP_MONITORS_REQUEST)
+                out.u32(frame.requestId)
+                out.u32(frame.clientId)
+            }
+            is Frame.DesktopMonitors -> {
+                if (frame.monitors.size > MAX_MONITORS) {
+                    throw IOException("too many monitors")
+                }
+                out.u8(FRAME_DESKTOP_MONITORS)
+                out.u32(frame.requestId)
+                out.u8(if (frame.ok) 1 else 0)
+                out.str(frame.message)
+                out.u32(frame.monitors.size)
+                for (m in frame.monitors) {
+                    out.u8(m.index)
+                    out.str(m.name)
+                    out.i32(m.x)
+                    out.i32(m.y)
+                    out.u32(m.width)
+                    out.u32(m.height)
+                    out.u8(if (m.primary) 1 else 0)
+                }
+            }
+            is Frame.DesktopSelectMonitor -> {
+                out.u8(FRAME_DESKTOP_SELECT_MONITOR)
+                out.u32(frame.sessionId)
+                out.u8(frame.monitor)
+            }
+            is Frame.DesktopSelectMonitorAck -> {
+                out.u8(FRAME_DESKTOP_SELECT_MONITOR_ACK)
+                out.u32(frame.sessionId)
+                out.u8(if (frame.ok) 1 else 0)
+                out.str(frame.message)
+                out.u8(frame.monitor)
+                out.u32(frame.width)
+                out.u32(frame.height)
+            }
             is Frame.RegisterUdpForward -> {
                 out.u8(FRAME_REGISTER_UDP_FORWARD)
                 out.u16(frame.remotePort)
@@ -602,6 +679,56 @@ object FrameCodec {
                     throw IOException("trailing bytes in DesktopKeyframeRequest frame")
                 }
                 Frame.DesktopKeyframeRequest(sessionId, lastGoodSeq)
+            }
+            FRAME_DESKTOP_MONITORS_REQUEST -> {
+                val requestId = r.u32()
+                val clientId = r.u32()
+                if (r.restBytes().isNotEmpty()) {
+                    throw IOException("trailing bytes in DesktopMonitorsRequest frame")
+                }
+                Frame.DesktopMonitorsRequest(requestId, clientId)
+            }
+            FRAME_DESKTOP_MONITORS -> {
+                val requestId = r.u32()
+                val ok = r.bool()
+                val message = r.str()
+                val count = r.u32()
+                if (count < 0 || count > MAX_MONITORS) {
+                    throw IOException("monitors list too large")
+                }
+                val monitors = ArrayList<MonitorInfo>()
+                repeat(count) {
+                    monitors.add(
+                        MonitorInfo(
+                            r.u8(), r.str(), r.i32(), r.i32(),
+                            r.u32(), r.u32(), r.bool()
+                        )
+                    )
+                }
+                if (r.restBytes().isNotEmpty()) {
+                    throw IOException("trailing bytes in DesktopMonitors frame")
+                }
+                Frame.DesktopMonitors(requestId, ok, message, monitors)
+            }
+            FRAME_DESKTOP_SELECT_MONITOR -> {
+                val sessionId = r.u32()
+                val monitor = r.u8()
+                if (r.restBytes().isNotEmpty()) {
+                    throw IOException("trailing bytes in DesktopSelectMonitor frame")
+                }
+                Frame.DesktopSelectMonitor(sessionId, monitor)
+            }
+            FRAME_DESKTOP_SELECT_MONITOR_ACK -> {
+                val sessionId = r.u32()
+                val ok = r.bool()
+                val message = r.str()
+                val monitor = r.u8()
+                val width = r.u32()
+                val height = r.u32()
+                if (r.restBytes().isNotEmpty()) {
+                    throw IOException("trailing bytes in DesktopSelectMonitorAck frame")
+                }
+                Frame.DesktopSelectMonitorAck(sessionId, ok, message, monitor, width, height)
             }
             FRAME_REGISTER_UDP_FORWARD -> {
                 val remotePort = r.u16()

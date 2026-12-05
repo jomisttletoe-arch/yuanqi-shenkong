@@ -11,9 +11,9 @@ use tokio::sync::mpsc;
 use tokio::time::timeout;
 
 use common::*;
-use yuanqi_shenkong::desktop::{encode_frame, DesktopFormat};
+use yuanqi_shenkong::desktop::{encode_frame, DesktopFormat, MonitorSelection};
 use yuanqi_shenkong::diff::{DiffDecoder, DiffEncoder, DiffError};
-use yuanqi_shenkong::protocol::{read_frame, write_frame, Frame};
+use yuanqi_shenkong::protocol::{read_frame, write_frame, Frame, MonitorInfo, MONITOR_ALL};
 use yuanqi_shenkong::session::SessionEvent;
 use yuanqi_shenkong::tls::connect_tls;
 
@@ -252,7 +252,7 @@ async fn files_refused_when_not_enabled() {
 /// frames, synthetic screen. CI has no display to capture, so this
 /// stands in for the capture loop only; server routing, session
 /// dispatch and frame encoding are the production code paths.
-async fn spawn_fake_desktop_client(server: &TestServer) {
+async fn spawn_fake_desktop_client(server: &TestServer, multi_monitor: bool) {
     let (stream, _peer, _info) = connect_tls(&server.endpoint(), &server.pinned_tls(), None)
         .await
         .expect("fake client TLS");
@@ -326,6 +326,66 @@ async fn spawn_fake_desktop_client(server: &TestServer) {
                         tokio::time::sleep(Duration::from_millis(120)).await;
                     }
                 }
+                Ok(Ok(Some(Frame::DesktopMonitorsRequest { request_id, .. }))) if multi_monitor => {
+                    // Two side-by-side displays: 64x48 primary
+                    // plus 32x48; stitched canvas is 96x48.
+                    let _ = write_frame(
+                        &mut writer,
+                        &Frame::DesktopMonitors {
+                            request_id,
+                            ok: true,
+                            message: String::new(),
+                            monitors: vec![
+                                MonitorInfo {
+                                    index: 0,
+                                    name: "FAKE-1".to_string(),
+                                    x: 0,
+                                    y: 0,
+                                    width: 64,
+                                    height: 48,
+                                    primary: true,
+                                },
+                                MonitorInfo {
+                                    index: 1,
+                                    name: "FAKE-2".to_string(),
+                                    x: 64,
+                                    y: 0,
+                                    width: 32,
+                                    height: 48,
+                                    primary: false,
+                                },
+                            ],
+                        },
+                    )
+                    .await;
+                }
+                Ok(Ok(Some(Frame::DesktopSelectMonitor {
+                    session_id,
+                    monitor,
+                }))) if multi_monitor => {
+                    let (ok, width) = match monitor {
+                        MONITOR_ALL => (true, 96),
+                        0 => (true, 64),
+                        1 => (true, 32),
+                        _ => (false, 96),
+                    };
+                    let _ = write_frame(
+                        &mut writer,
+                        &Frame::DesktopSelectMonitorAck {
+                            session_id,
+                            ok,
+                            message: if ok {
+                                String::new()
+                            } else {
+                                "no such display".to_string()
+                            },
+                            monitor: if ok { monitor } else { MONITOR_ALL },
+                            width,
+                            height: 48,
+                        },
+                    )
+                    .await;
+                }
                 Ok(Ok(Some(Frame::Ping))) => {
                     let _ = write_frame(&mut writer, &Frame::Pong).await;
                 }
@@ -340,7 +400,7 @@ async fn spawn_fake_desktop_client(server: &TestServer) {
 #[tokio::test]
 async fn desktop_frames_routed_to_operator() {
     let server = TestServer::start("op-desktop").await;
-    spawn_fake_desktop_client(&server).await;
+    spawn_fake_desktop_client(&server, true).await;
     let (session, mut rx) = spawn_operator(&server).await;
     let id = wait_client_id(&session, &mut rx, "fake-desktop").await;
 
@@ -399,6 +459,137 @@ async fn desktop_frames_routed_to_operator() {
             _ => unreachable!(),
         }
     }
+    session.stop_desktop(session_id).unwrap();
+    session.disconnect();
+}
+
+#[tokio::test]
+async fn desktop_monitors_negotiated_and_selected() {
+    let server = TestServer::start("op-desktop-monitors").await;
+    spawn_fake_desktop_client(&server, true).await;
+    let (session, mut rx) = spawn_operator(&server).await;
+    let id = wait_client_id(&session, &mut rx, "fake-desktop").await;
+
+    // Display list negotiation, before any desktop session.
+    session.list_desktop_monitors(id).unwrap();
+    let ev = wait_event(&mut rx, "display list", |e| {
+        matches!(e, SessionEvent::DesktopMonitors { .. })
+    })
+    .await;
+    match ev {
+        SessionEvent::DesktopMonitors {
+            client_id,
+            ok,
+            monitors,
+            ..
+        } => {
+            assert_eq!(client_id, id);
+            assert!(ok, "display list must succeed");
+            assert_eq!(monitors.len(), 2);
+            assert_eq!(monitors[0].name, "FAKE-1");
+            assert!(monitors[0].primary);
+            assert_eq!((monitors[1].x, monitors[1].width), (64, 32));
+        }
+        _ => unreachable!(),
+    }
+
+    session
+        .start_desktop(id, 10, 80, DesktopFormat::Png)
+        .unwrap();
+    let ev = wait_event(&mut rx, "desktop started", |e| {
+        matches!(e, SessionEvent::DesktopStarted { .. })
+    })
+    .await;
+    let session_id = match ev {
+        SessionEvent::DesktopStarted { session_id, .. } => session_id,
+        _ => unreachable!(),
+    };
+
+    // Single display, then back to all stitched.
+    for (selection, want_width) in [
+        (MonitorSelection::Single(1), 32),
+        (MonitorSelection::All, 96),
+    ] {
+        session
+            .select_desktop_monitor(session_id, selection)
+            .unwrap();
+        let ev = wait_event(&mut rx, "display selected", |e| {
+            matches!(e, SessionEvent::DesktopMonitorSelected { .. })
+        })
+        .await;
+        match ev {
+            SessionEvent::DesktopMonitorSelected {
+                session_id: sid,
+                ok,
+                monitor,
+                width,
+                height,
+                ..
+            } => {
+                assert_eq!(sid, session_id);
+                assert!(ok, "selection must be applied");
+                assert_eq!(monitor, selection);
+                assert_eq!((width, height), (want_width, 48));
+            }
+            _ => unreachable!(),
+        }
+    }
+    session.stop_desktop(session_id).unwrap();
+    session.disconnect();
+}
+
+#[tokio::test]
+async fn desktop_monitors_old_peer_falls_back() {
+    // A client from before multi-monitor decodes the new frame
+    // types as unknown and never answers. The operator must
+    // report that (not hang, not disconnect) and the desktop
+    // session must still start on the default view.
+    let server = TestServer::start("op-desktop-monitors-old").await;
+    spawn_fake_desktop_client(&server, false).await;
+    let (session, mut rx) = spawn_operator(&server).await;
+    let id = wait_client_id(&session, &mut rx, "fake-desktop").await;
+
+    session.list_desktop_monitors(id).unwrap();
+    let ev = wait_event(&mut rx, "display list fallback", |e| {
+        matches!(e, SessionEvent::DesktopMonitors { .. })
+    })
+    .await;
+    match ev {
+        SessionEvent::DesktopMonitors {
+            ok,
+            message,
+            monitors,
+            ..
+        } => {
+            assert!(!ok, "old peer must report failure, not success");
+            assert!(monitors.is_empty());
+            assert!(
+                message.contains("multi-monitor"),
+                "fallback message must explain itself: {:?}",
+                message
+            );
+        }
+        _ => unreachable!(),
+    }
+
+    session
+        .start_desktop(id, 10, 80, DesktopFormat::Png)
+        .unwrap();
+    let ev = wait_event(&mut rx, "desktop started after fallback", |e| {
+        matches!(e, SessionEvent::DesktopStarted { .. })
+    })
+    .await;
+    let session_id = match ev {
+        SessionEvent::DesktopStarted {
+            session_id,
+            width,
+            height,
+        } => {
+            assert_eq!((width, height), (64, 48), "default view unchanged");
+            session_id
+        }
+        _ => unreachable!(),
+    };
     session.stop_desktop(session_id).unwrap();
     session.disconnect();
 }
@@ -671,7 +862,7 @@ async fn desktop_diff_request_falls_back_to_full_frames_on_old_client() {
     // like an older client build. A diff request must degrade to
     // full frames, never to garbage.
     let server = TestServer::start("op-desktop-fallback").await;
-    spawn_fake_desktop_client(&server).await;
+    spawn_fake_desktop_client(&server, true).await;
     let (session, mut rx) = spawn_operator(&server).await;
     let id = wait_client_id(&session, &mut rx, "fake-desktop").await;
     session

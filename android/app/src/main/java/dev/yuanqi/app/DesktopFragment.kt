@@ -39,6 +39,7 @@ import android.view.LayoutInflater
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
+import android.widget.AdapterView
 import android.widget.ArrayAdapter
 import androidx.fragment.app.Fragment
 import dev.yuanqi.app.databinding.FragmentDesktopBinding
@@ -50,6 +51,8 @@ import dev.yuanqi.core.DESKTOP_INPUT_MOUSE_BUTTON
 import dev.yuanqi.core.DESKTOP_INPUT_MOUSE_MOVE
 import dev.yuanqi.core.Keymap
 import dev.yuanqi.core.MAX_CLIPBOARD_TEXT
+import dev.yuanqi.core.MONITOR_ALL
+import dev.yuanqi.core.MonitorInfo
 import dev.yuanqi.core.OperatorClient
 import java.nio.ByteBuffer
 import java.nio.charset.CodingErrorAction
@@ -71,6 +74,12 @@ class DesktopFragment : Fragment() {
     private var clipboardManager: ClipboardManager? = null
     private var clipboardListener: ClipboardManager.OnPrimaryClipChangedListener? = null
 
+    // Multi-monitor selector state (UI thread).
+    private var monitors: List<MonitorInfo> = emptyList()
+    private var monitorsClientId: Int? = null
+    private var selectedMonitor: Int = MONITOR_ALL
+    private var suppressMonitorSpinner = false
+
     private var frameWidth = 0
     private var frameHeight = 0
     private var framesShown = 0
@@ -89,6 +98,24 @@ class DesktopFragment : Fragment() {
     override fun onViewCreated(view: View, savedInstanceState: Bundle?) {
         binding.spinnerFormat.adapter = spinnerAdapter(listOf("Diff (lossless)", "JPEG", "PNG"))
         binding.spinnerKeymap.adapter = spinnerAdapter(listOf("X11 (Linux)", "Windows"))
+        binding.spinnerMonitor.adapter = spinnerAdapter(listOf("全部拼接"))
+        binding.spinnerMonitor.onItemSelectedListener =
+            object : AdapterView.OnItemSelectedListener {
+                override fun onItemSelected(
+                    parent: AdapterView<*>?, view: View?, position: Int, id: Long
+                ) {
+                    if (suppressMonitorSpinner) return
+                    selectedMonitor = if (position == 0) {
+                        MONITOR_ALL
+                    } else {
+                        monitors.getOrNull(position - 1)?.index ?: MONITOR_ALL
+                    }
+                    applyMonitorSelection()
+                }
+
+                override fun onNothingSelected(parent: AdapterView<*>?) {}
+            }
+        binding.buttonRefreshMonitors.setOnClickListener { refreshMonitors() }
         binding.buttonStart.setOnClickListener { startDesktop() }
         binding.buttonStop.setOnClickListener { stopDesktop("已停止观看") }
         binding.buttonType.setOnClickListener { typeText() }
@@ -102,6 +129,89 @@ class DesktopFragment : Fragment() {
     override fun onResume() {
         super.onResume()
         updateTargetLabel()
+        // Fill the display selector for the newly selected
+        // device; switching devices resets to all displays.
+        val selectedId = activity().state.selectedClient?.id
+        if (selectedId != monitorsClientId) {
+            monitors = emptyList()
+            monitorsClientId = null
+            selectedMonitor = MONITOR_ALL
+            setMonitorSpinnerItems()
+            if (selectedId != null) refreshMonitors()
+        }
+    }
+
+    private fun monitorLabel(m: MonitorInfo): String =
+        "显示器 ${m.index} ${m.name} ${m.width}x${m.height}" +
+            if (m.primary) "（主屏）" else ""
+
+    private fun setMonitorSpinnerItems() {
+        if (_binding == null) return
+        suppressMonitorSpinner = true
+        binding.spinnerMonitor.adapter =
+            spinnerAdapter(listOf("全部拼接") + monitors.map { monitorLabel(it) })
+        val position = monitors.indexOfFirst { it.index == selectedMonitor }
+        binding.spinnerMonitor.setSelection(if (position >= 0) position + 1 else 0)
+        suppressMonitorSpinner = false
+    }
+
+    /** Ask the selected device for its display list. */
+    private fun refreshMonitors() {
+        val client = activity().state.selectedClient
+        if (client == null) {
+            binding.textMonitorStatus.text = "还没选中设备，先去“设备”页点一台。"
+            return
+        }
+        binding.textMonitorStatus.text = "正在读取显示器列表…"
+        Thread({
+            try {
+                val list = activity().operator().listDesktopMonitors(client.id)
+                activity().runOnUiThread {
+                    if (_binding == null) return@runOnUiThread
+                    if (activity().state.selectedClient?.id != client.id) {
+                        return@runOnUiThread
+                    }
+                    monitors = list
+                    monitorsClientId = client.id
+                    if (selectedMonitor != MONITOR_ALL &&
+                        list.none { it.index == selectedMonitor }
+                    ) {
+                        selectedMonitor = MONITOR_ALL
+                    }
+                    setMonitorSpinnerItems()
+                    binding.textMonitorStatus.text =
+                        "共 ${list.size} 台显示器；默认全部拼接，选单屏只看那一块。"
+                }
+            } catch (e: Exception) {
+                activity().runOnUiThread {
+                    if (_binding == null) return@runOnUiThread
+                    monitors = emptyList()
+                    monitorsClientId = client.id
+                    selectedMonitor = MONITOR_ALL
+                    setMonitorSpinnerItems()
+                    binding.textMonitorStatus.text =
+                        "读不到显示器列表（对方版本可能不支持多屏），按全部拼接观看：${e.message}"
+                }
+            }
+        }, "ys-desktop-monitors").start()
+    }
+
+    /** Send the selector's choice to the running session, if any. */
+    private fun applyMonitorSelection() {
+        val id = sessionId ?: return
+        val monitor = selectedMonitor
+        binding.textMonitorStatus.text = "正在切换显示器…"
+        Thread({
+            try {
+                activity().operator().selectDesktopMonitor(id, monitor)
+            } catch (e: Exception) {
+                activity().runOnUiThread {
+                    if (_binding != null) {
+                        binding.textMonitorStatus.text = "切换失败：${e.message}"
+                    }
+                }
+            }
+        }, "ys-desktop-select-monitor").start()
     }
 
     override fun onDestroyView() {
@@ -171,6 +281,30 @@ class DesktopFragment : Fragment() {
                             }
                         }
 
+                        override fun onMonitorSelected(
+                            ok: Boolean, message: String, monitor: Int,
+                            width: Int, height: Int
+                        ) {
+                            activity().runOnUiThread {
+                                if (_binding == null) return@runOnUiThread
+                                selectedMonitor = monitor
+                                if (width > 0 && height > 0) {
+                                    frameWidth = width
+                                    frameHeight = height
+                                }
+                                setMonitorSpinnerItems()
+                                binding.textMonitorStatus.text = if (ok) {
+                                    "正在显示" + if (monitor == MONITOR_ALL) {
+                                        "全部拼接 ${width}x$height"
+                                    } else {
+                                        "显示器 $monitor ${width}x$height"
+                                    }
+                                } else {
+                                    "显示器切换未生效：$message"
+                                }
+                            }
+                        }
+
                         override fun onFrame(seq: Int, width: Int, height: Int, format: Int, data: ByteArray) {
                             val bitmap = BitmapFactory.decodeByteArray(data, 0, data.size)
                                 ?: return
@@ -211,6 +345,12 @@ class DesktopFragment : Fragment() {
                     }
                 )
                 sessionId = id
+                if (selectedMonitor != MONITOR_ALL) {
+                    try {
+                        activity().operator().selectDesktopMonitor(id, selectedMonitor)
+                    } catch (ignored: Exception) {
+                    }
+                }
                 activity().runOnUiThread { if (_binding != null) refreshButtons() }
             } catch (e: Exception) {
                 activity().dropOperator()
