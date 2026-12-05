@@ -362,11 +362,11 @@ The client does not share its screen unless explicitly enabled. Once sharing, fr
 # 客户端：显式开启屏幕共享（默认关闭）。
 yuanqi-shenkong client --server YOUR-SERVER:7000 --token YOUR-SECRET-TOKEN \
   --name my-laptop --desktop
-# --desktop-fps N:      capture rate, 1-30 fps (default 5)
-# --desktop-quality N:  JPEG quality 1-100 (default 70; ignored for png/diff)
+# --desktop-fps N:      capture rate, 1-60 fps (default 5)
+# --desktop-quality N:  quality 1-100 (default 70; JPEG quality, or diff compression level 1-33 fast / 34-85 balanced / 86-100 max)
 # --desktop-format F:   diff (default, lossless), jpeg or png
-# --desktop-fps N：     采集帧率，1-30（默认 5）
-# --desktop-quality N： JPEG 质量 1-100（默认 70；png/diff 不用）
+# --desktop-fps N：     采集帧率，1-60（默认 5）
+# --desktop-quality N： 质量 1-100（默认 70；JPEG 质量，或 diff 压缩级别 1-33 快 / 34-85 均衡 / 86-100 最高）
 # --desktop-format F：  diff（默认，无损差分）、jpeg 或 png
 
 # Operator: watch the screen, save frames as image files.
@@ -403,14 +403,14 @@ yuanqi-shenkong desktop --server YOUR-SERVER:7000 --operator-token YOUR-OPERATOR
 Limits, all enforced on the client:
 
 - 桌面共享必须由客户端显式开启（`--desktop`）；没开的客户端会拒绝会话并说明原因，操作端 token 持有者看不到没同意共享的屏幕。
-- 帧率与 JPEG 质量会被钳制进合理范围（帧率 1-30，质量 1-100），且实际值取客户端主人设置与操作端请求两者中较小的一个，操作端调高也越不过主人的上限；帧超过 16 MiB 会被跳过而不是拆断连接。
+- 帧率与质量会被钳制进合理范围（帧率 1-60，质量 1-100；diff 时质量是压缩级别，像素始终无损），且实际值取客户端主人设置与操作端请求两者中较小的一个，操作端调高也越不过主人的上限；帧超过 16 MiB 会被跳过而不是拆断连接。
 - 输入坐标按客户端最后一次采集到的屏幕尺寸校验，超出屏幕的输入会被丢弃（不做钳制，不执行）；键盘事件不带坐标。按键在 Linux 上是 X11 keysym，在 Windows 上是虚拟键码。
 - 差分模式下，首帧、重连、分辨率变化都是关键帧（整幅画面），之后每帧只传变化区域；最多连续 300 帧增量就强制一个关键帧。增量帧在传输中被丢弃或损坏时，操作端整帧丢弃、保留上一幅完整画面并请求关键帧，绝不显示撕裂的画面。大面积噪声画面（视频、照片）无损差分可能比 JPEG 全帧更占带宽，这类场景可显式选 `jpeg`。
 - 新旧端兼容：差分只在操作端请求且客户端主人也选了 `diff` 时才启用；任一端选了全帧格式、或对端是旧版本（不认识差分格式字节），就自动回退全帧（主人选的格式优先），帧头里标明实际格式，不会静默损坏。
 - 命令行操作端没有实时查看窗口：帧存成图片文件，供核查与调试；实时查看窗口由桌面端图形界面（`yuanqi-gui`）提供，安卓端同样能看差分画面。
 
 - Desktop sharing must be explicitly enabled on the client (`--desktop`); a client without it refuses the session with a reason, so an operator-token holder cannot watch a screen the owner never agreed to share.
-- FPS and JPEG quality are clamped into sane ranges (fps 1-30, quality 1-100), and the effective value is the smaller of the client owner's setting and the operator's request — the operator cannot raise it past the owner's cap. A frame over 16 MiB is skipped instead of breaking the connection.
+- FPS and quality are clamped into sane ranges (fps 1-60, quality 1-100; for diff, quality is the compression-effort level and pixels stay lossless), and the effective value is the smaller of the client owner's setting and the operator's request — the operator cannot raise it past the owner's cap. A frame over 16 MiB is skipped instead of breaking the connection.
 - Input coordinates are validated against the screen size the client last captured; out-of-range input is dropped (never clamped, never executed); key events carry no coordinates. Keys are X11 keysyms on Linux and virtual-key codes on Windows.
 - In diff mode the first frame, a reconnect and a resolution change are keyframes (the whole picture); later frames carry only changed rectangles, and a keyframe is forced after at most 300 delta frames. If a delta is dropped or corrupted in transit, the operator discards it whole, keeps the last complete picture and requests a keyframe — a torn picture is never shown. Large noisy areas (video, photos) can cost more lossless-diff bandwidth than JPEG full frames; pick `jpeg` explicitly for that workload.
 - Old/new compatibility: diff is used only when the operator requests it and the client owner also selected `diff`. If either end chose a full-frame format, or the peer is an older build that does not know the diff format byte, the session falls back to full frames (the owner's format wins); every frame header states its actual format, so nothing is silently corrupted.

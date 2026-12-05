@@ -251,7 +251,7 @@ class DesktopFragment : Fragment() {
             showError("桌面会话已经在运行了。")
             return
         }
-        val fps = binding.editFps.text.toString().toIntOrNull()?.coerceIn(1, 30) ?: 5
+        val fps = binding.editFps.text.toString().toIntOrNull()?.coerceIn(1, 60) ?: 5
         val quality = binding.editQuality.text.toString().toIntOrNull()?.coerceIn(1, 100) ?: 70
         val format = when (binding.spinnerFormat.selectedItem.toString()) {
             "PNG" -> DESKTOP_FORMAT_PNG

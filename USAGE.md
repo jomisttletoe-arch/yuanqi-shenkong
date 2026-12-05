@@ -418,8 +418,8 @@ The client does not share its screen by default. To let an operator watch this m
 ```sh
 yuanqi-shenkong client --server YOUR-SERVER:7000 --token YOUR-SECRET-TOKEN \
   --name my-laptop --desktop
-# --desktop-fps N       采集帧率 1-30（默认 5） / capture rate 1-30 fps (default 5)
-# --desktop-quality N   JPEG 质量 1-100（默认 70，png/diff 不用） / JPEG quality 1-100 (default 70; ignored for png/diff)
+# --desktop-fps N       采集帧率 1-60（默认 5） / capture rate 1-60 fps (default 5)
+# --desktop-quality N   质量 1-100（默认 70；JPEG 质量，或 diff 压缩级别 1-33 快 / 34-85 均衡 / 86-100 最高） / quality 1-100 (default 70; JPEG quality, or diff compression level 1-33 fast / 34-85 balanced / 86-100 max)
 # --desktop-format F    diff（默认，无损差分）、jpeg 或 png / diff (default, lossless), jpeg or png
 ```
 
@@ -741,14 +741,14 @@ yuanqi-shenkong desktop --server YOUR-SERVER:7000 --operator-token YOUR-OPERATOR
 #                watch S seconds, then stop (default 0 = no time limit)
 # --out-dir DIR  帧保存目录（默认 desktop-frames）
 #                where frames land (default "desktop-frames")
-# --fps N        请求帧率 1-30（默认 5） / requested fps 1-30 (default 5)
-# --quality N    JPEG 质量 1-100（默认 70，png/diff 不用） / JPEG quality 1-100 (default 70; ignored for png/diff)
+# --fps N        请求帧率 1-60（默认 5） / requested fps 1-60 (default 5)
+# --quality N    质量 1-100（默认 70；JPEG 质量，或 diff 压缩级别 1-33 快 / 34-85 均衡 / 86-100 最高） / quality 1-100 (default 70; JPEG quality, or diff compression level 1-33 fast / 34-85 balanced / 86-100 max)
 # --format F     diff（默认，无损差分）、jpeg 或 png / diff (default, lossless), jpeg or png
 ```
 
-`--frames` 和 `--duration` 至少要有一个非零（两个都为 0 会报错）。帧文件按捕获顺序命名为 `frame-000000.png`、`frame-000001.png`……（jpeg 格式则为 `.jpg`）。帧率与质量会被客户端钳制进合理范围（帧率 1-30，质量 1-100）；单帧超过 16 MiB 会被跳过，而不是拆断连接。`diff` 与 `png` 都是无损的；大面积噪声画面（视频、照片）无损差分可能比 JPEG 全帧更占带宽，这类场景显式选 `jpeg`（有损）。
+`--frames` 和 `--duration` 至少要有一个非零（两个都为 0 会报错）。帧文件按捕获顺序命名为 `frame-000000.png`、`frame-000001.png`……（jpeg 格式则为 `.jpg`）。帧率与质量会被客户端钳制进合理范围（帧率 1-60，质量 1-100；diff 时质量是压缩级别，像素始终无损）；单帧超过 16 MiB 会被跳过，而不是拆断连接。`diff` 与 `png` 都是无损的；大面积噪声画面（视频、照片）无损差分可能比 JPEG 全帧更占带宽，这类场景显式选 `jpeg`（有损）。
 
-At least one of `--frames` / `--duration` must be non-zero (both zero is an error). Frame files are named `frame-000000.png`, `frame-000001.png`, ... in capture order (`.jpg` for JPEG). FPS and quality are clamped by the client into sane ranges (fps 1-30, quality 1-100), and the effective value is the smaller of the client owner's setting and the operator's request — the operator cannot raise it past the owner's cap. A frame over 16 MiB is skipped instead of breaking the connection. `diff` and `png` are lossless; large noisy areas (video, photos) can cost more lossless-diff bandwidth than JPEG full frames, so pick `jpeg` (lossy) explicitly for that workload.
+At least one of `--frames` / `--duration` must be non-zero (both zero is an error). Frame files are named `frame-000000.png`, `frame-000001.png`, ... in capture order (`.jpg` for JPEG). FPS and quality are clamped by the client into sane ranges (fps 1-60, quality 1-100; for diff, quality is the compression-effort level and pixels stay lossless), and the effective value is the smaller of the client owner's setting and the operator's request — the operator cannot raise it past the owner's cap. A frame over 16 MiB is skipped instead of breaking the connection. `diff` and `png` are lossless; large noisy areas (video, photos) can cost more lossless-diff bandwidth than JPEG full frames, so pick `jpeg` (lossy) explicitly for that workload.
 
 发输入事件用 `--input`（可重复，按顺序执行；第一帧到达后才发送）：
 

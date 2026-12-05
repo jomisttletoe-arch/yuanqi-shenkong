@@ -66,7 +66,12 @@
 //!
 //! Reconstruction is pixel-exact: diff frames are lossless. The
 //! lossy alternative remains the explicit JPEG full-frame format
-//! (format byte 1); quality settings do not apply to format 2.
+//! (format byte 1). For format 2 the session `quality` byte is
+//! reused as the compression-effort level instead (see
+//! [`CompressionLevel`]): pixels stay lossless at every level, the
+//! level only trades encoder CPU against payload bytes, so no wire
+//! change was needed and older peers (which ignore quality for
+//! diff) interoperate unchanged.
 
 use std::fmt;
 
@@ -89,6 +94,44 @@ pub const MAX_DIFF_PIXELS: u64 = 40_000_000;
 /// Discarded deltas between repeated keyframe requests while
 /// desynchronised (the first discard always requests at once).
 const KEYFRAME_REQUEST_EVERY: u32 = 25;
+
+/// Encoder effort for diff frames, selected by the session
+/// quality byte (1-100) when the format is diff: 1-33 fast,
+/// 34-85 balanced (the default quality 70 lands here), 86-100
+/// max. Every level is lossless; they differ only in how much
+/// encoder CPU is spent shrinking the payload:
+///
+/// * `Fast`: predictor chosen by residual score, one hash
+///   candidate per position, no indexing inside matches.
+/// * `Balanced`: same filter choice, match tails indexed so the
+///   next positions can reference into the match.
+/// * `Max`: all three predictor filters actually LZ-encoded and
+///   the smallest kept, hash-chain search (up to 4 candidates),
+///   positions inside matches indexed every 4 bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CompressionLevel {
+    Fast,
+    Balanced,
+    Max,
+}
+
+impl CompressionLevel {
+    pub fn from_quality(quality: u8) -> CompressionLevel {
+        match quality {
+            0..=33 => CompressionLevel::Fast,
+            34..=85 => CompressionLevel::Balanced,
+            _ => CompressionLevel::Max,
+        }
+    }
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            CompressionLevel::Fast => "fast",
+            CompressionLevel::Balanced => "balanced",
+            CompressionLevel::Max => "max",
+        }
+    }
+}
 
 const FLAG_KEYFRAME: u8 = 0x01;
 const CODEC_RAW: u8 = 0;
@@ -127,7 +170,41 @@ pub struct EncodedDiff {
 pub struct DiffEncoder {
     reference: Option<Reference>,
     deltas_since_keyframe: u32,
+    level: CompressionLevel,
+    /// Reusable LZ scratch (hash heads + chain links + touched
+    /// slots to reset), so a 30 fps session does not allocate and
+    /// zero a 32K-entry table for every rectangle of every frame.
+    scratch: LzScratch,
 }
+
+/// Hash-table scratch shared across rectangles and frames.
+struct LzScratch {
+    heads: Vec<i32>,
+    prev: Vec<i32>,
+    touched: Vec<u32>,
+}
+
+impl LzScratch {
+    fn new() -> LzScratch {
+        LzScratch {
+            heads: vec![-1; LZ_HASH_SIZE],
+            prev: Vec::new(),
+            touched: Vec::new(),
+        }
+    }
+
+    /// Forget every indexed position (only the slots this run
+    /// touched are reset, not the whole table).
+    fn reset(&mut self) {
+        for &slot in &self.touched {
+            self.heads[slot as usize] = -1;
+        }
+        self.touched.clear();
+    }
+}
+
+const LZ_HASH_BITS: u32 = 15;
+const LZ_HASH_SIZE: usize = 1 << LZ_HASH_BITS;
 
 impl Default for DiffEncoder {
     fn default() -> Self {
@@ -137,10 +214,24 @@ impl Default for DiffEncoder {
 
 impl DiffEncoder {
     pub fn new() -> DiffEncoder {
+        DiffEncoder::with_level(CompressionLevel::Balanced)
+    }
+
+    pub fn with_level(level: CompressionLevel) -> DiffEncoder {
         DiffEncoder {
             reference: None,
             deltas_since_keyframe: 0,
+            level,
+            scratch: LzScratch::new(),
         }
+    }
+
+    pub fn set_level(&mut self, level: CompressionLevel) {
+        self.level = level;
+    }
+
+    pub fn level(&self) -> CompressionLevel {
+        self.level
     }
 
     /// Encode `rgb` (RGB24, row-major) as a keyframe or a delta
@@ -150,7 +241,7 @@ impl DiffEncoder {
     /// is dropped instead, simply do not commit and the next delta
     /// will be diffed against the older reference.
     pub fn encode(
-        &self,
+        &mut self,
         seq: u32,
         width: u16,
         height: u16,
@@ -167,15 +258,34 @@ impl DiffEncoder {
                 height
             ));
         }
-        let reference = self.reference.as_ref().filter(|r| {
-            r.width == width && r.height == height && r.rgb.len() == expected
-        });
+        let reference = self
+            .reference
+            .as_ref()
+            .filter(|r| r.width == width && r.height == height && r.rgb.len() == expected);
         let mut keyframe = force_keyframe
             || reference.is_none()
             || self.deltas_since_keyframe >= KEYFRAME_INTERVAL;
         let mut rects: Vec<(u32, u32, u32, u32)> = Vec::new();
         if !keyframe {
             let reference = reference.expect("checked above");
+            // Static-screen fast path: one whole-frame compare
+            // (memcmp-speed) instead of the per-tile scan.
+            if reference.rgb == rgb {
+                let base_seq = reference.seq;
+                let mut payload = Vec::with_capacity(12);
+                payload.push(DIFF_VERSION);
+                payload.push(0);
+                payload.extend_from_slice(&base_seq.to_be_bytes());
+                payload.extend_from_slice(&crate::desktop::crc32(rgb).to_be_bytes());
+                payload.extend_from_slice(&0u16.to_be_bytes());
+                return Ok(EncodedDiff {
+                    payload,
+                    keyframe: false,
+                    seq,
+                    width,
+                    height,
+                });
+            }
             let (changed, total, merged) = changed_rects(width, height, &reference.rgb, rgb);
             if changed * KEYFRAME_TILE_FRACTION.1 > total * KEYFRAME_TILE_FRACTION.0 {
                 keyframe = true;
@@ -198,7 +308,13 @@ impl DiffEncoder {
         payload.extend_from_slice(&crate::desktop::crc32(rgb).to_be_bytes());
         payload.extend_from_slice(&(rects.len() as u16).to_be_bytes());
         for (x, y, w, h) in rects {
-            let (codec, bytes) = encode_rect(rgb, width as u32, x, y, w, h);
+            let (codec, bytes) = encode_rect(
+                rgb,
+                width as u32,
+                (x, y, w, h),
+                self.level,
+                &mut self.scratch,
+            );
             payload.extend_from_slice(&(x as u16).to_be_bytes());
             payload.extend_from_slice(&(y as u16).to_be_bytes());
             payload.extend_from_slice(&(w as u16).to_be_bytes());
@@ -305,7 +421,7 @@ fn changed_rects(width: u16, height: u16, reference: &[u8], rgb: &[u8]) -> TileS
         open = next_open;
     }
     rects.extend(open);
-    let pixel_rects = rects
+    let pixel_rects: Vec<(u32, u32, u32, u32)> = rects
         .into_iter()
         .map(|(tx0, ty0, tx1, ty1)| {
             let x = tx0 * TILE_SIZE;
@@ -315,7 +431,69 @@ fn changed_rects(width: u16, height: u16, reference: &[u8], rgb: &[u8]) -> TileS
             (x, y, w, h)
         })
         .collect();
-    (changed_count, (tiles_x * tiles_y) as u64, pixel_rects)
+    (
+        changed_count,
+        (tiles_x * tiles_y) as u64,
+        merge_rects(pixel_rects),
+    )
+}
+
+/// Second merge pass over pixel rectangles: greedily fuse the
+/// pair whose bounding box wastes the fewest extra pixels, while
+/// the box stays within 5/4 of the pair's own area. The tile
+/// pass only fuses runs with identical x extent, so an L-shaped
+/// change (a window edge plus its title bar, say) used to ship
+/// as several rectangles, each paying a 13-byte header and its
+/// own filter/LZ stream; fusing near neighbours is cheaper
+/// whenever the unchanged pixels caught in the box compress
+/// well, which flat UI pixels do. A merge is refused when the
+/// bounding box would swallow a third rectangle (rectangles stay
+/// disjoint, so no pixel is ever sent twice). Skipped entirely
+/// for very fragmented changes, where the quadratic scan would
+/// cost more than it saves.
+fn merge_rects(mut rects: Vec<(u32, u32, u32, u32)>) -> Vec<(u32, u32, u32, u32)> {
+    const MAX_MERGE_RECTS: usize = 256;
+    if rects.len() < 2 || rects.len() > MAX_MERGE_RECTS {
+        return rects;
+    }
+    let area = |r: &(u32, u32, u32, u32)| r.2 as u64 * r.3 as u64;
+    loop {
+        // (waste, i, j, bounding box) of the best merge so far.
+        type MergeCandidate = (u64, usize, usize, (u32, u32, u32, u32));
+        let mut best: Option<MergeCandidate> = None;
+        for i in 0..rects.len() {
+            for j in i + 1..rects.len() {
+                let (a, b) = (rects[i], rects[j]);
+                let x = a.0.min(b.0);
+                let y = a.1.min(b.1);
+                let x1 = (a.0 + a.2).max(b.0 + b.2);
+                let y1 = (a.1 + a.3).max(b.1 + b.3);
+                let bbox = (x, y, x1 - x, y1 - y);
+                let own = area(&a) + area(&b);
+                let waste = area(&bbox) - own;
+                if area(&bbox) * 4 > own * 5 {
+                    continue;
+                }
+                // The box must not intersect any third rectangle.
+                let swallows = rects.iter().enumerate().any(|(k, r)| {
+                    k != i && k != j && r.0 < x1 && x < r.0 + r.2 && r.1 < y1 && y < r.1 + r.3
+                });
+                if swallows {
+                    continue;
+                }
+                if best.as_ref().map(|(w, ..)| waste < *w).unwrap_or(true) {
+                    best = Some((waste, i, j, bbox));
+                }
+            }
+        }
+        match best {
+            Some((_, i, j, bbox)) => {
+                rects[i] = bbox;
+                rects.remove(j);
+            }
+            None => return rects,
+        }
+    }
 }
 
 /// Extract one rectangle's pixels as packed RGB24 rows.
@@ -335,58 +513,127 @@ fn rect_pixels(rgb: &[u8], frame_width: u32, x: u32, y: u32, w: u32, h: u32) -> 
 /// so the decoder inverts with the bytes it has already rebuilt.
 fn filter_rect(packed: &[u8], row_bytes: usize, filter: u8) -> Vec<u8> {
     let mut out = vec![0u8; packed.len()];
-    for (i, &byte) in packed.iter().enumerate() {
-        let col = i % row_bytes;
-        let left = if col >= 3 { packed[i - 3] } else { 0 };
-        let up = if i >= row_bytes { packed[i - row_bytes] } else { 0 };
-        let predictor = match filter {
-            FILTER_SUB => left,
-            FILTER_UP => up,
-            FILTER_AVG => ((left as u16 + up as u16) / 2) as u8,
-            _ => 0,
+    for (row, (src, dst)) in packed
+        .chunks_exact(row_bytes)
+        .zip(out.chunks_exact_mut(row_bytes))
+        .enumerate()
+    {
+        let up_row: &[u8] = if row == 0 {
+            &[]
+        } else {
+            &packed[(row - 1) * row_bytes..row * row_bytes]
         };
-        out[i] = byte.wrapping_sub(predictor);
+        for col in 0..row_bytes {
+            let left = if col >= 3 { src[col - 3] } else { 0 };
+            let up = if row == 0 { 0 } else { up_row[col] };
+            let predictor = match filter {
+                FILTER_SUB => left,
+                FILTER_UP => up,
+                FILTER_AVG => ((left as u16 + up as u16) / 2) as u8,
+                _ => 0,
+            };
+            dst[col] = src[col].wrapping_sub(predictor);
+        }
     }
     out
 }
 
-/// Score a filtered buffer: sum of absolute signed residuals.
-/// Lower is more compressible; used to pick one filter per rect
-/// without running the LZ encoder three times.
-fn filter_score(filtered: &[u8]) -> u64 {
-    filtered
-        .iter()
-        .map(|&b| {
-            let v = b as i8 as i64;
-            v.unsigned_abs()
-        })
-        .sum()
+/// Pick the predictor filter with the lowest residual score (sum
+/// of absolute signed residuals) in one pass over the pixels,
+/// without materialising three filtered copies the way the first
+/// version did. Lower is more compressible; the score only
+/// chooses the filter, the LZ encoder still runs once (fast /
+/// balanced) instead of three times.
+fn filter_scores(packed: &[u8], row_bytes: usize) -> [u64; 3] {
+    let mut scores = [0u64; 3]; // Sub, Up, Avg
+    for (row, src) in packed.chunks_exact(row_bytes).enumerate() {
+        let up_row: &[u8] = if row == 0 {
+            &[]
+        } else {
+            &packed[(row - 1) * row_bytes..row * row_bytes]
+        };
+        for col in 0..row_bytes {
+            let byte = src[col];
+            let left = if col >= 3 { src[col - 3] } else { 0 };
+            let up = if row == 0 { 0 } else { up_row[col] };
+            let avg = ((left as u16 + up as u16) / 2) as u8;
+            for (score, predictor) in scores.iter_mut().zip([left, up, avg]) {
+                let residual = byte.wrapping_sub(predictor) as i8 as i64;
+                *score += residual.unsigned_abs();
+            }
+        }
+    }
+    scores
 }
 
-/// Encode one rectangle: raw, or best-filter + LZ, whichever is
-/// smaller on the wire.
+/// The lowest-score predictor filter (fast / balanced choice).
+fn best_filter_by_score(packed: &[u8], row_bytes: usize) -> u8 {
+    let scores = filter_scores(packed, row_bytes);
+    let mut best = 0usize;
+    for i in 1..3 {
+        if scores[i] < scores[best] {
+            best = i;
+        }
+    }
+    [FILTER_SUB, FILTER_UP, FILTER_AVG][best]
+}
+
+/// Encode one rectangle: raw, or predictor filter + LZ, whichever
+/// is smaller on the wire. Effort follows `level` (see
+/// [`CompressionLevel`]).
 fn encode_rect(
     rgb: &[u8],
     frame_width: u32,
-    x: u32,
-    y: u32,
-    w: u32,
-    h: u32,
+    rect: (u32, u32, u32, u32),
+    level: CompressionLevel,
+    scratch: &mut LzScratch,
 ) -> (u8, Vec<u8>) {
+    let (x, y, w, h) = rect;
     let packed = rect_pixels(rgb, frame_width, x, y, w, h);
     let row_bytes = w as usize * 3;
-    let mut best: Option<(u64, u8, Vec<u8>)> = None;
-    for filter in [FILTER_SUB, FILTER_UP, FILTER_AVG] {
+    let filters: &[u8] = match level {
+        CompressionLevel::Max => &[FILTER_SUB, FILTER_UP, FILTER_AVG],
+        _ => &[],
+    };
+    let mut best: Option<Vec<u8>> = None;
+    if filters.is_empty() {
+        let filter = best_filter_by_score(&packed, row_bytes);
         let filtered = filter_rect(&packed, row_bytes, filter);
-        let score = filter_score(&filtered);
-        if best.as_ref().map(|(s, _, _)| score < *s).unwrap_or(true) {
-            best = Some((score, filter, filtered));
+        let mut compressed = Vec::with_capacity(filtered.len() / 2 + 1);
+        compressed.push(filter);
+        compressed.extend_from_slice(&lz_compress(&filtered, level, scratch));
+        best = Some(compressed);
+    } else {
+        // Max: actually encode under every plausible filter,
+        // best score first, keep smallest. A filter whose
+        // residual score is over 3/2 of the best is skipped: it
+        // essentially never wins the LZ round, and on noisy
+        // rectangles (where all scores are alike and the rect
+        // goes raw anyway) the adaptive LZ downgrade below is
+        // what bounds the cost.
+        let scores = filter_scores(&packed, row_bytes);
+        let mut order: Vec<usize> = (0..3).collect();
+        order.sort_by_key(|&i| scores[i]);
+        let best_score = scores[order[0]].max(1);
+        for &i in &order {
+            if scores[i] * 2 > best_score * 3 && best.is_some() {
+                continue;
+            }
+            let filter = filters[i];
+            let filtered = filter_rect(&packed, row_bytes, filter);
+            let mut compressed = Vec::with_capacity(filtered.len() / 2 + 1);
+            compressed.push(filter);
+            compressed.extend_from_slice(&lz_compress(&filtered, level, scratch));
+            if best
+                .as_ref()
+                .map(|b| compressed.len() < b.len())
+                .unwrap_or(true)
+            {
+                best = Some(compressed);
+            }
         }
     }
-    let (_, filter, filtered) = best.expect("three filters tried");
-    let mut compressed = Vec::with_capacity(filtered.len() / 2 + 1);
-    compressed.push(filter);
-    compressed.extend_from_slice(&lz_compress(&filtered));
+    let compressed = best.expect("at least one filter tried");
     if compressed.len() < packed.len() {
         (CODEC_FILTERED_LZ, compressed)
     } else {
@@ -395,17 +642,50 @@ fn encode_rect(
 }
 
 /// Byte-oriented LZ77: literal runs and back-references, token
-/// format in the module docs. One hash-table candidate per
-/// position (the most recent occurrence of the same 3 bytes),
-/// which is plenty for screen content after predictor filtering.
-fn lz_compress(input: &[u8]) -> Vec<u8> {
-    const HASH_BITS: u32 = 15;
-    const HASH_SIZE: usize = 1 << HASH_BITS;
+/// format in the module docs. Positions are indexed in a hash
+/// table of 3-byte sequences (heads + prev-chain links in the
+/// reusable `scratch`); `level` sets how many chain candidates
+/// are tried and how densely match interiors are indexed.
+fn lz_compress(input: &[u8], level: CompressionLevel, scratch: &mut LzScratch) -> Vec<u8> {
     fn hash3(b: &[u8]) -> usize {
         let v = (b[0] as u32) << 16 | (b[1] as u32) << 8 | b[2] as u32;
-        (v.wrapping_mul(0x9e37_79b1) >> (32 - HASH_BITS)) as usize
+        (v.wrapping_mul(0x9e37_79b1) >> (32 - LZ_HASH_BITS)) as usize
     }
-    let mut table = vec![-1i64; HASH_SIZE];
+    // Longest common prefix of input[cand..] and input[pos..],
+    // capped at max_len, compared 8 bytes at a time.
+    fn match_len(input: &[u8], cand: usize, pos: usize, max_len: usize) -> usize {
+        let mut len = 0usize;
+        while len + 8 <= max_len {
+            let a = u64::from_le_bytes(input[cand + len..cand + len + 8].try_into().unwrap());
+            let b = u64::from_le_bytes(input[pos + len..pos + len + 8].try_into().unwrap());
+            let diff = a ^ b;
+            if diff != 0 {
+                return len + (diff.trailing_zeros() / 8) as usize;
+            }
+            len += 8;
+        }
+        while len < max_len && input[cand + len] == input[pos + len] {
+            len += 1;
+        }
+        len
+    }
+    let mut max_chain = match level {
+        CompressionLevel::Max => 4,
+        _ => 1,
+    };
+    let mut level = level;
+    // Adaptive guard for max on incompressible content (photo /
+    // video noise): if matches cover almost nothing of the
+    // first stretch, chain search is pure CPU burn for a rect
+    // that will ship raw anyway, so the rest of the rect drops
+    // to balanced search. Structured screens match early and
+    // never trigger this.
+    let mut matched_bytes = 0usize;
+    let mut downgrade_checked = false;
+    scratch.reset();
+    if scratch.prev.len() < input.len() {
+        scratch.prev.resize(input.len(), -1);
+    }
     let mut out = Vec::with_capacity(input.len() / 2 + 16);
     let mut literal_start = 0usize;
     let mut pos = 0usize;
@@ -420,46 +700,92 @@ fn lz_compress(input: &[u8]) -> Vec<u8> {
             at += n;
         }
     }
-    while pos + 3 <= input.len() {
+    // Index one position; returns the previous head of its chain.
+    fn index(scratch: &mut LzScratch, input: &[u8], pos: usize, hash3: fn(&[u8]) -> usize) -> i32 {
         let h = hash3(&input[pos..pos + 3]);
-        let candidate = table[h];
-        table[h] = pos as i64;
-        let mut match_len = 0usize;
-        let mut match_offset = 0usize;
-        if candidate >= 0 {
+        let head = scratch.heads[h];
+        if head < 0 {
+            scratch.touched.push(h as u32);
+        }
+        scratch.prev[pos] = head;
+        scratch.heads[h] = pos as i32;
+        head
+    }
+    while pos + 3 <= input.len() {
+        let mut candidate = index(scratch, input, pos, hash3);
+        let mut best_len = 0usize;
+        let mut best_offset = 0usize;
+        let max_len = (input.len() - pos).min(130 + 65535);
+        for _ in 0..max_chain {
+            if candidate < 0 {
+                break;
+            }
             let cand = candidate as usize;
             let offset = pos - cand;
-            if (1..=65536).contains(&offset) {
-                let max_len = (input.len() - pos).min(130 + 65535);
-                let mut len = 0;
-                while len < max_len && input[cand + len] == input[pos + len] {
-                    len += 1;
-                }
-                if len >= 4 {
-                    match_len = len;
-                    match_offset = offset;
+            if offset > 65536 {
+                break; // chain only gets older from here
+            }
+            if offset >= 1 {
+                // Cheap reject: a longer match must also match at
+                // the byte just past the current best.
+                if best_len == 0
+                    || (best_len < max_len && input[cand + best_len] == input[pos + best_len])
+                {
+                    let len = match_len(input, cand, pos, max_len);
+                    if len >= 4 && len > best_len {
+                        best_len = len;
+                        best_offset = offset;
+                        if len >= max_len {
+                            break;
+                        }
+                    }
                 }
             }
+            candidate = scratch.prev[cand];
         }
-        if match_len >= 4 {
+        if !downgrade_checked && pos >= 65_536 {
+            downgrade_checked = true;
+            if level == CompressionLevel::Max && matched_bytes * 50 < pos {
+                level = CompressionLevel::Balanced;
+                max_chain = 1;
+            }
+        }
+        if best_len >= 4 {
+            matched_bytes += best_len;
             flush_literals(&mut out, input, literal_start, pos);
-            if match_len < 130 {
+            if best_len < 130 {
                 // 130 would encode as 0xff, the escape byte.
-                out.push(0x80 | (match_len - 3) as u8);
+                out.push(0x80 | (best_len - 3) as u8);
             } else {
                 // 0xff escapes to a u16 extra length (total match
                 // 130 + extra), so flat areas cost one token.
                 out.push(0xff);
-                out.extend_from_slice(&((match_len - 130) as u16).to_be_bytes());
+                out.extend_from_slice(&((best_len - 130) as u16).to_be_bytes());
             }
-            out.extend_from_slice(&((match_offset - 1) as u16).to_be_bytes());
-            // Index the tail of the match so following positions
-            // can reference into it, without paying per byte.
-            let tail = pos + match_len - 1;
-            if tail + 3 <= input.len() {
-                table[hash3(&input[tail..tail + 3])] = tail as i64;
+            out.extend_from_slice(&((best_offset - 1) as u16).to_be_bytes());
+            // Index inside the match so following positions can
+            // reference into it: max indexes every 4th byte,
+            // balanced only the tail, fast none. Indexing is
+            // pure encoder bookkeeping; the token stream is the
+            // same format at every level.
+            let end = pos + best_len;
+            match level {
+                CompressionLevel::Max => {
+                    let mut at = pos + 1;
+                    while at + 3 <= input.len() && at < end {
+                        index(scratch, input, at, hash3);
+                        at += 4;
+                    }
+                }
+                CompressionLevel::Balanced => {
+                    let tail = end - 1;
+                    if tail > pos && tail + 3 <= input.len() {
+                        index(scratch, input, tail, hash3);
+                    }
+                }
+                CompressionLevel::Fast => {}
             }
-            pos += match_len;
+            pos = end;
             literal_start = pos;
         } else {
             pos += 1;
@@ -654,8 +980,7 @@ impl DiffDecoder {
         }
         let keyframe = flags & FLAG_KEYFRAME != 0;
         let base_seq = u32::from_be_bytes([payload[2], payload[3], payload[4], payload[5]]);
-        let expected_crc =
-            u32::from_be_bytes([payload[6], payload[7], payload[8], payload[9]]);
+        let expected_crc = u32::from_be_bytes([payload[6], payload[7], payload[8], payload[9]]);
         let rect_count = u16::from_be_bytes([payload[10], payload[11]]) as usize;
 
         // Start from the right base image, or refuse the delta.
@@ -734,14 +1059,11 @@ impl DiffDecoder {
                         return Err(corrupt("filtered rect without a filter byte"));
                     }
                     let filter = rect_data[0];
-                    if !matches!(
-                        filter,
-                        FILTER_NONE | FILTER_SUB | FILTER_UP | FILTER_AVG
-                    ) {
+                    if !matches!(filter, FILTER_NONE | FILTER_SUB | FILTER_UP | FILTER_AVG) {
                         return Err(corrupt("unknown rect filter"));
                     }
-                    let filtered = lz_decompress(&rect_data[1..], rect_len)
-                        .map_err(DiffError::Corrupt)?;
+                    let filtered =
+                        lz_decompress(&rect_data[1..], rect_len).map_err(DiffError::Corrupt)?;
                     unfilter_rect(&filtered, w as usize * 3, filter)
                 }
                 _ => return Err(corrupt("unknown rect codec")),
@@ -778,7 +1100,11 @@ fn unfilter_rect(filtered: &[u8], row_bytes: usize, filter: u8) -> Vec<u8> {
     for i in 0..filtered.len() {
         let col = i % row_bytes;
         let left = if col >= 3 { out[i - 3] } else { 0 };
-        let up = if i >= row_bytes { out[i - row_bytes] } else { 0 };
+        let up = if i >= row_bytes {
+            out[i - row_bytes]
+        } else {
+            0
+        };
         let predictor = match filter {
             FILTER_SUB => left,
             FILTER_UP => up,
@@ -809,11 +1135,7 @@ mod tests {
                 } else if y % 24 < 3 && x > w / 4 + 16 {
                     (200, 205, 215) // text lines
                 } else {
-                    (
-                        (x * 255 / w.max(1)) as u8,
-                        (y * 255 / h.max(1)) as u8,
-                        160,
-                    )
+                    ((x * 255 / w.max(1)) as u8, (y * 255 / h.max(1)) as u8, 160)
                 };
                 rgb[i] = r;
                 rgb[i + 1] = g;
@@ -857,7 +1179,11 @@ mod tests {
         let key = encode_commit(&mut enc, 0, w, h, &rgb, false);
         assert!(key.keyframe, "first frame must be a keyframe");
         assert_eq!(dec.apply(0, w, h, &key.payload), Ok(true));
-        assert_eq!(dec.current_rgb(), Some(rgb.as_slice()), "pixel-exact keyframe");
+        assert_eq!(
+            dec.current_rgb(),
+            Some(rgb.as_slice()),
+            "pixel-exact keyframe"
+        );
         // Static screen: header-only delta.
         let delta = encode_commit(&mut enc, 1, w, h, &rgb, false);
         assert!(!delta.keyframe);
@@ -1062,9 +1388,11 @@ mod tests {
     fn lz_roundtrip_match_length_boundaries() {
         // Match lengths around the 130 escape boundary: 130 must
         // not encode as the 0xff escape byte itself.
-        for len in [3usize, 4, 127, 128, 129, 130, 131, 132, 200, 259, 260, 261, 1000] {
+        for len in [
+            3usize, 4, 127, 128, 129, 130, 131, 132, 200, 259, 260, 261, 1000,
+        ] {
             let flat = vec![7u8; len];
-            let packed = lz_compress(&flat);
+            let packed = lz_compress(&flat, CompressionLevel::Balanced, &mut LzScratch::new());
             assert_eq!(
                 lz_decompress(&packed, len).unwrap(),
                 flat,
@@ -1072,7 +1400,7 @@ mod tests {
                 len
             );
             let pattern: Vec<u8> = (0..len).map(|i| (i % 251) as u8).collect();
-            let packed = lz_compress(&pattern);
+            let packed = lz_compress(&pattern, CompressionLevel::Balanced, &mut LzScratch::new());
             assert_eq!(
                 lz_decompress(&packed, len).unwrap(),
                 pattern,
@@ -1099,12 +1427,20 @@ mod tests {
             (0..50_000u32).map(|i| (i % 251) as u8).collect::<Vec<_>>(),
             noise,
         ] {
-            let packed = lz_compress(&input);
+            let packed = lz_compress(&input, CompressionLevel::Balanced, &mut LzScratch::new());
             let back = lz_decompress(&packed, input.len()).unwrap();
             assert_eq!(back, input);
         }
         // Flat input compresses hard; corrupt tokens are errors.
-        assert!(lz_compress(&vec![0u8; 100_000]).len() < 3_000);
+        assert!(
+            lz_compress(
+                &vec![0u8; 100_000],
+                CompressionLevel::Balanced,
+                &mut LzScratch::new()
+            )
+            .len()
+                < 3_000
+        );
         assert!(lz_decompress(&[0x80, 0x00, 0x05], 10).is_err()); // offset past start
         assert!(lz_decompress(&[0x05, 1, 2], 6).is_err()); // literal overrun
         assert!(lz_decompress(&[0x00, 1], 5).is_err()); // short output
@@ -1133,8 +1469,88 @@ mod tests {
     }
 
     #[test]
+    fn compression_levels_from_quality_and_pixel_exact() {
+        assert_eq!(CompressionLevel::from_quality(1), CompressionLevel::Fast);
+        assert_eq!(CompressionLevel::from_quality(33), CompressionLevel::Fast);
+        assert_eq!(
+            CompressionLevel::from_quality(34),
+            CompressionLevel::Balanced
+        );
+        assert_eq!(
+            CompressionLevel::from_quality(70),
+            CompressionLevel::Balanced
+        );
+        assert_eq!(
+            CompressionLevel::from_quality(85),
+            CompressionLevel::Balanced
+        );
+        assert_eq!(CompressionLevel::from_quality(86), CompressionLevel::Max);
+        assert_eq!(CompressionLevel::from_quality(100), CompressionLevel::Max);
+        // Every level reconstructs pixel-exactly, and on a
+        // structured screen max never ships more bytes than
+        // balanced (it keeps the smallest of all three filters).
+        let (w, h) = (800, 600);
+        let mut sizes = Vec::new();
+        for level in [
+            CompressionLevel::Fast,
+            CompressionLevel::Balanced,
+            CompressionLevel::Max,
+        ] {
+            let mut rgb = screen(w, h);
+            let mut enc = DiffEncoder::with_level(level);
+            let mut dec = DiffDecoder::new();
+            let mut total = 0usize;
+            for seq in 0..6u32 {
+                if seq > 0 {
+                    paint_rect(
+                        &mut rgb,
+                        w,
+                        100 + seq as usize * 37,
+                        120,
+                        220,
+                        90,
+                        [seq as u8 * 40, 90, 160],
+                    );
+                    paint_rect(&mut rgb, w, 0, 0, 800, 32, [30, 34, 44 + seq as u8]);
+                }
+                let frame = encode_commit(&mut enc, seq, w, h, &rgb, false);
+                total += frame.payload.len();
+                dec.apply(seq, w, h, &frame.payload).unwrap();
+                assert_eq!(dec.current_rgb(), Some(rgb.as_slice()), "level {:?}", level);
+            }
+            sizes.push(total);
+        }
+        assert!(
+            sizes[2] <= sizes[1],
+            "max {} should not exceed balanced {}",
+            sizes[2],
+            sizes[1]
+        );
+    }
+
+    #[test]
+    fn merge_rects_fuses_neighbours_but_not_distant_or_swallowing() {
+        // L-shape neighbours fuse into one bounding box.
+        let merged = merge_rects(vec![(0, 0, 64, 32), (0, 32, 48, 32)]);
+        assert_eq!(merged.len(), 1);
+        // Distant rects stay apart (bounding box mostly waste).
+        let merged = merge_rects(vec![(0, 0, 32, 32), (640, 480, 32, 32)]);
+        assert_eq!(merged.len(), 2);
+        // A merge that would swallow a third rect is refused:
+        // the two arms must not fuse over the middle rect.
+        let merged = merge_rects(vec![(0, 0, 32, 96), (64, 0, 32, 96), (32, 32, 32, 32)]);
+        let total_area: u64 = merged.iter().map(|r| r.2 as u64 * r.3 as u64).sum();
+        assert_eq!(
+            total_area,
+            32 * 96 * 2 + 32 * 32,
+            "no pixel sent twice: {:?}",
+            merged
+        );
+    }
+
+    #[test]
     fn encoder_rejects_bad_geometry() {
-        let enc = DiffEncoder::new();
+        let mut enc = DiffEncoder::new();
         assert!(enc.encode(0, 10, 10, &[0u8; 10], false).is_err());
         assert!(enc.encode(0, 0, 10, &[], false).is_err());
     }

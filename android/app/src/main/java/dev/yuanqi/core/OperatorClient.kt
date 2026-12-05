@@ -678,7 +678,7 @@ class OperatorClient(
     /**
      * Start watching client [clientId]'s screen. Returns the session id.
      * Frames arrive on [listener] until [stopDesktop] is called or the
-     * session ends. [fps] 1-30, [quality] 1-100 (JPEG), [format] 2
+     * session ends. [fps] 1-60, [quality] 1-100 (JPEG quality, or diff compression level), [format] 2
      * (lossless diff, default choice), 0 (PNG) or 1 (JPEG). Diff is
      * used only when the client owner also selected it; otherwise
      * full frames arrive on [DesktopListener.onFrame] instead.

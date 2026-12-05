@@ -19,8 +19,13 @@
 //!   ([`SinkError::Full`]). Memory stays bounded either way.
 //! - **Desktop mailbox**: per desktop session id, full frames
 //!   (PNG/JPEG) coalesce to the latest only, while diff frames
-//!   queue in chain order up to a small cap (dropping one breaks
-//!   the delta chain until the next keyframe). [`FrameSink::send_desktop`]
+//!   queue in chain order up to a small cap. On overflow the
+//!   whole diff queue for the session is dropped (an incoming
+//!   keyframe is kept): once one delta is lost every later delta
+//!   is undecodable until a keyframe, so shipping them would
+//!   only waste the bandwidth the viewer is already short of.
+//!   The drop is reported so the producer requests a keyframe
+//!   and the chain restarts clean. [`FrameSink::send_desktop`]
 //!   never blocks.
 //!
 //! The writer drains with biased priority: control first, then data,
@@ -91,6 +96,18 @@ struct Mailbox {
     notify: Notify,
 }
 
+/// True when `frame` is a diff keyframe (payload flags bit 0,
+/// see diff.rs): self-contained, no reference needed.
+fn is_diff_keyframe(frame: &Frame) -> bool {
+    matches!(
+        frame,
+        Frame::DesktopFrame { format, data, .. }
+            if *format == DESKTOP_FORMAT_DIFF
+                && data.len() >= 2
+                && data[1] & 0x01 != 0
+    )
+}
+
 impl Mailbox {
     fn new() -> Self {
         Mailbox {
@@ -103,7 +120,9 @@ impl Mailbox {
     /// dropped. Diff-frame producers use this to request a
     /// keyframe, since the dropped frame may be the base of the
     /// next delta. Full frames coalesce latest-only; diff frames
-    /// queue in order up to the caps, oldest dropped first.
+    /// queue in order up to the caps, and on overflow the whole
+    /// diff queue (plus the incoming delta) is dropped instead
+    /// of just the oldest — see the module docs.
     fn put(&self, session_id: u32, frame: Frame) -> bool {
         let format = match &frame {
             Frame::DesktopFrame { format, .. } => *format,
@@ -122,8 +141,9 @@ impl Mailbox {
             });
             dropped = queue.len() != before;
         }
+        let incoming_keyframe = is_diff_keyframe(&frame);
         queue.push_back(frame);
-        while queue.len() > DESKTOP_QUEUE_CAP_FRAMES
+        let over_cap = queue.len() > DESKTOP_QUEUE_CAP_FRAMES
             || queue
                 .iter()
                 .map(|f| match f {
@@ -131,10 +151,30 @@ impl Mailbox {
                     _ => 0,
                 })
                 .sum::<usize>()
-                > DESKTOP_QUEUE_CAP_BYTES
-        {
-            queue.pop_front();
+                > DESKTOP_QUEUE_CAP_BYTES;
+        if over_cap {
             dropped = true;
+            if format == DESKTOP_FORMAT_DIFF {
+                // Chain broken: every queued delta (and the
+                // incoming one) is undecodable now. Drop them
+                // all; keep only an incoming keyframe, which
+                // restarts the chain by itself. Full frames in
+                // the queue are self-contained and stay.
+                let incoming = queue.pop_back();
+                queue.retain(|f| {
+                    !matches!(f, Frame::DesktopFrame { format: fmt, .. }
+                        if *fmt == DESKTOP_FORMAT_DIFF)
+                });
+                if incoming_keyframe {
+                    if let Some(frame) = incoming {
+                        queue.push_back(frame);
+                    }
+                }
+            } else {
+                while queue.len() > DESKTOP_QUEUE_CAP_FRAMES {
+                    queue.pop_front();
+                }
+            }
         }
         drop(frames);
         // notify_one stores a permit when nobody is waiting yet, so
@@ -151,7 +191,10 @@ impl Mailbox {
     }
 
     fn clear_all(&self) {
-        self.frames.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        self.frames
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
     }
 
     /// Take one pending frame (lowest session id first, queue
@@ -173,7 +216,10 @@ impl Mailbox {
     }
 
     fn is_empty(&self) -> bool {
-        self.frames.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
+        self.frames
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_empty()
     }
 }
 
@@ -220,7 +266,11 @@ static NEXT_SINK_ID: AtomicU64 = AtomicU64::new(1);
 
 impl fmt::Debug for FrameSink {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "FrameSink {{ closed: {} }}", self.close_state.is_closed())
+        write!(
+            f,
+            "FrameSink {{ closed: {} }}",
+            self.close_state.is_closed()
+        )
     }
 }
 
@@ -263,11 +313,7 @@ impl FrameSink {
         self.send_await(&self.data_tx, frame).await
     }
 
-    async fn send_await(
-        &self,
-        tx: &mpsc::Sender<Frame>,
-        frame: Frame,
-    ) -> Result<(), SinkError> {
+    async fn send_await(&self, tx: &mpsc::Sender<Frame>, frame: Frame) -> Result<(), SinkError> {
         if self.close_state.is_closed() {
             return Err(SinkError::Closed);
         }
@@ -364,19 +410,8 @@ where
     let (data_tx, data_rx) = mpsc::channel(DATA_CAPACITY);
     let mailbox = Arc::new(Mailbox::new());
     let close_state = Arc::new(CloseState::new());
-    let sink = FrameSink::new(
-        control_tx,
-        data_tx,
-        mailbox.clone(),
-        close_state.clone(),
-    );
-    let handle = tokio::spawn(writer_loop(
-        w,
-        control_rx,
-        data_rx,
-        mailbox,
-        close_state,
-    ));
+    let sink = FrameSink::new(control_tx, data_tx, mailbox.clone(), close_state.clone());
+    let handle = tokio::spawn(writer_loop(w, control_rx, data_rx, mailbox, close_state));
     (sink, handle)
 }
 
@@ -516,13 +551,17 @@ mod tests {
         );
         assert!(!sink.send_desktop(desktop_frame(8, 1)));
         match sink.mailbox.take_one() {
-            Some(Frame::DesktopFrame { session_id, seq, .. }) => {
+            Some(Frame::DesktopFrame {
+                session_id, seq, ..
+            }) => {
                 assert_eq!((session_id, seq), (7, 2));
             }
             other => panic!("wrong frame: {:?}", other),
         }
         match sink.mailbox.take_one() {
-            Some(Frame::DesktopFrame { session_id, seq, .. }) => {
+            Some(Frame::DesktopFrame {
+                session_id, seq, ..
+            }) => {
                 assert_eq!((session_id, seq), (8, 1));
             }
             other => panic!("wrong frame: {:?}", other),
@@ -554,38 +593,76 @@ mod tests {
             }
         }
         assert!(sink.mailbox.take_one().is_none());
-        // Past the cap the oldest drops and the drop is reported.
+        // Past the cap the whole diff queue drops (the chain is
+        // broken; later deltas would be undecodable), the drop
+        // is reported so a keyframe is requested, and the
+        // incoming delta goes with it.
         for seq in 0..DESKTOP_QUEUE_CAP_FRAMES as u32 {
             assert!(!sink.send_desktop(diff(seq)));
         }
         assert!(sink.send_desktop(diff(99)), "cap drop must be reported");
+        assert!(
+            sink.mailbox.take_one().is_none(),
+            "no undecodable delta may remain queued"
+        );
+        // An incoming keyframe on overflow is kept: it restarts
+        // the chain by itself.
+        for seq in 0..DESKTOP_QUEUE_CAP_FRAMES as u32 {
+            assert!(!sink.send_desktop(diff(seq)));
+        }
+        let keyframe = Frame::DesktopFrame {
+            session_id: 7,
+            seq: 100,
+            width: 2,
+            height: 2,
+            format: DESKTOP_FORMAT_DIFF,
+            data: vec![1, 0x01], // version 1, keyframe flag
+        };
+        assert!(sink.send_desktop(keyframe), "overflow still reported");
         match sink.mailbox.take_one() {
-            Some(Frame::DesktopFrame { seq, .. }) => assert_eq!(seq, 1),
+            Some(Frame::DesktopFrame { seq, .. }) => assert_eq!(seq, 100),
             other => panic!("wrong frame: {:?}", other),
         }
+        assert!(sink.mailbox.take_one().is_none());
     }
 
     #[tokio::test]
     async fn desktop_stop_clears_mailbox() {
         let (sink, mut control_rx, _d) = detached_sink();
         sink.send_desktop(desktop_frame(7, 1));
-        sink.send_control(Frame::DesktopStop { session_id: 7 }).await.unwrap();
+        sink.send_control(Frame::DesktopStop { session_id: 7 })
+            .await
+            .unwrap();
         assert!(sink.mailbox.take_one().is_none());
-        assert!(matches!(control_rx.recv().await, Some(Frame::DesktopStop { session_id: 7 })));
+        assert!(matches!(
+            control_rx.recv().await,
+            Some(Frame::DesktopStop { session_id: 7 })
+        ));
     }
 
     #[tokio::test]
     async fn terminal_frames_ordered_behind_data() {
         let (sink, mut control_rx, mut data_rx) = detached_sink();
-        sink.send_data(Frame::StreamData { stream_id: 1, data: b"reply".to_vec() })
+        sink.send_data(Frame::StreamData {
+            stream_id: 1,
+            data: b"reply".to_vec(),
+        })
+        .await
+        .unwrap();
+        sink.send_control(Frame::StreamClose { stream_id: 1 })
             .await
             .unwrap();
-        sink.send_control(Frame::StreamClose { stream_id: 1 }).await.unwrap();
         sink.send_control(Frame::Ping).await.unwrap();
         // Close lands in the data channel behind the reply; Ping
         // stays on the control channel.
-        assert!(matches!(data_rx.recv().await, Some(Frame::StreamData { .. })));
-        assert!(matches!(data_rx.recv().await, Some(Frame::StreamClose { stream_id: 1 })));
+        assert!(matches!(
+            data_rx.recv().await,
+            Some(Frame::StreamData { .. })
+        ));
+        assert!(matches!(
+            data_rx.recv().await,
+            Some(Frame::StreamClose { stream_id: 1 })
+        ));
         assert!(matches!(control_rx.recv().await, Some(Frame::Ping)));
     }
 
@@ -593,16 +670,25 @@ mod tests {
     fn try_send_data_reports_full() {
         let (sink, _c, _d) = detached_sink();
         for i in 0..DATA_CAPACITY {
-            sink.try_send_data(Frame::StreamData { stream_id: 1, data: vec![i as u8] })
-                .unwrap();
+            sink.try_send_data(Frame::StreamData {
+                stream_id: 1,
+                data: vec![i as u8],
+            })
+            .unwrap();
         }
         assert_eq!(
-            sink.try_send_data(Frame::StreamData { stream_id: 1, data: vec![] }),
+            sink.try_send_data(Frame::StreamData {
+                stream_id: 1,
+                data: vec![]
+            }),
             Err(SinkError::Full)
         );
         sink.close();
         assert_eq!(
-            sink.try_send_data(Frame::StreamData { stream_id: 1, data: vec![] }),
+            sink.try_send_data(Frame::StreamData {
+                stream_id: 1,
+                data: vec![]
+            }),
             Err(SinkError::Closed)
         );
     }
@@ -617,23 +703,24 @@ mod tests {
         let (sink, writer_task) = spawn_writer(w);
         let (mut client_r, _client_w) = client.into_split();
 
-        sink.send_data(Frame::StreamData { stream_id: 1, data: b"hello".to_vec() })
-            .await
-            .unwrap();
+        sink.send_data(Frame::StreamData {
+            stream_id: 1,
+            data: b"hello".to_vec(),
+        })
+        .await
+        .unwrap();
         sink.send_desktop(desktop_frame(3, 1));
         sink.send_control(Frame::Ping).await.unwrap();
 
         // All queued frames arrive (order across channels may vary).
         let mut seen = Vec::new();
         for _ in 0..3 {
-            let frame = tokio::time::timeout(
-                std::time::Duration::from_secs(5),
-                read_frame(&mut client_r),
-            )
-            .await
-            .unwrap()
-            .unwrap()
-            .expect("frame");
+            let frame =
+                tokio::time::timeout(std::time::Duration::from_secs(5), read_frame(&mut client_r))
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .expect("frame");
             seen.push(format!("{:?}", frame));
         }
         assert_eq!(seen.len(), 3, "frames: {:?}", seen);
@@ -643,7 +730,10 @@ mod tests {
         sink.send_control(Frame::Pong).await.unwrap();
         sink.close();
         assert_eq!(sink.send_control(Frame::Ping).await, Err(SinkError::Closed));
-        let frame = read_frame(&mut client_r).await.unwrap().expect("flushed pong");
+        let frame = read_frame(&mut client_r)
+            .await
+            .unwrap()
+            .expect("flushed pong");
         assert!(matches!(frame, Frame::Pong));
         assert!(read_frame(&mut client_r).await.unwrap().is_none());
         tokio::time::timeout(std::time::Duration::from_secs(5), writer_task)
@@ -651,5 +741,4 @@ mod tests {
             .unwrap()
             .unwrap();
     }
-
 }

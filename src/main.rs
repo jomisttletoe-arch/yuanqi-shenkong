@@ -220,11 +220,13 @@ enum Command {
         /// the client never agreed to share.
         #[arg(long)]
         desktop: bool,
-        /// Desktop capture rate in frames per second (1-30, default 5).
+        /// Desktop capture rate in frames per second (1-60, default 5).
         #[arg(long)]
         desktop_fps: Option<u8>,
-        /// Desktop JPEG quality 1-100 (default 70; ignored for
-        /// png/diff, which are lossless).
+        /// Desktop quality 1-100 (default 70): JPEG quality, or
+        /// for diff the compression-effort level (1-33 fast,
+        /// 34-85 balanced, 86-100 max; still lossless). Ignored
+        /// for png.
         #[arg(long)]
         desktop_quality: Option<u8>,
         /// Desktop frame format: diff (lossless differential,
@@ -391,11 +393,12 @@ enum Command {
         /// Which client: name, id, or peer address (default: first).
         #[arg(long)]
         client: Option<String>,
-        /// Frames per second to request (1-30, default 5).
+        /// Frames per second to request (1-60, default 5).
         #[arg(long, default_value_t = 5)]
         fps: u8,
-        /// JPEG quality 1-100 (default 70; ignored for png/diff,
-        /// which are lossless).
+        /// Quality 1-100 (default 70): JPEG quality, or for
+        /// diff the compression-effort level (1-33 fast, 34-85
+        /// balanced, 86-100 max; still lossless). Ignored for png.
         #[arg(long, default_value_t = 70)]
         quality: u8,
         /// Frame format to request: diff (lossless differential,
@@ -882,8 +885,7 @@ async fn main() -> Result<()> {
                 enable_shell || cli_cfg.and_then(|c| c.enable_shell).unwrap_or(false);
             let enable_files =
                 enable_files || cli_cfg.and_then(|c| c.enable_files).unwrap_or(false);
-            let clipboard_sync =
-                clipboard || cli_cfg.and_then(|c| c.clipboard).unwrap_or(false);
+            let clipboard_sync = clipboard || cli_cfg.and_then(|c| c.clipboard).unwrap_or(false);
             let p2p = p2p || cli_cfg.and_then(|c| c.p2p).unwrap_or(false);
             let tls_options = client_tls_options(
                 &tls_args,
@@ -962,7 +964,15 @@ async fn main() -> Result<()> {
             let (server, token, tls_options) =
                 operator_auth(&file_cfg, server, operator_token, &tls_args)?;
             let path = path.as_deref().unwrap_or(".");
-            operator::run_ls(&server, &token, &tls_options, &client, path, operator_p2p(&file_cfg, p2p)).await
+            operator::run_ls(
+                &server,
+                &token,
+                &tls_options,
+                &client,
+                path,
+                operator_p2p(&file_cfg, p2p),
+            )
+            .await
         }
         Command::Download {
             server,

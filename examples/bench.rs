@@ -33,7 +33,7 @@ use tokio::net::{TcpListener, TcpStream};
 use yuanqi_shenkong::client::{run_client_with_status, ClientEvent, ClientOptions};
 use yuanqi_shenkong::config::Forward;
 use yuanqi_shenkong::desktop::{encode_frame, DesktopFormat};
-use yuanqi_shenkong::diff::{DiffDecoder, DiffEncoder};
+use yuanqi_shenkong::diff::{CompressionLevel, DiffDecoder, DiffEncoder};
 use yuanqi_shenkong::server::{run_server, ServerOptions};
 use yuanqi_shenkong::tls::{load_server_identity, ClientTlsOptions, ServerTlsOptions};
 
@@ -296,8 +296,26 @@ fn diff_bench(
     frames: usize,
     mutate: fn(&mut [u8], u16, u16, u32),
 ) {
+    diff_bench_level(
+        scene,
+        width,
+        height,
+        frames,
+        mutate,
+        CompressionLevel::Balanced,
+    );
+}
+
+fn diff_bench_level(
+    scene: &str,
+    width: u16,
+    height: u16,
+    frames: usize,
+    mutate: fn(&mut [u8], u16, u16, u32),
+    level: CompressionLevel,
+) {
     let mut rgb = synthetic_screen(width, height);
-    let mut encoder = DiffEncoder::new();
+    let mut encoder = DiffEncoder::with_level(level);
     let mut payloads: Vec<Vec<u8>> = Vec::new();
     let mut jpeg_total = 0usize;
     let start = Instant::now();
@@ -339,8 +357,9 @@ fn diff_bench(
         0.0
     };
     println!(
-        "| desktop diff {} {}x{} | {:.1} fps encode | keyframe {} B | delta {:.1} B/frame avg | {:.1} fps decode | jpeg full {:.1} KiB/frame |",
+        "| desktop diff {} {} {}x{} | {:.1} fps encode | keyframe {} B | delta {:.1} B/frame avg | {:.1} fps decode | jpeg full {:.1} KiB/frame |",
         scene,
+        level.as_str(),
         width,
         height,
         frames as f64 / encode_secs,
@@ -425,6 +444,19 @@ async fn main() {
             if quick { 3 } else { 10 },
             mutate_large,
         );
+        // Compression levels on the same scenes (quality byte
+        // 1-33 fast / 34-85 balanced / 86-100 max for diff).
+        for level in [CompressionLevel::Fast, CompressionLevel::Max] {
+            diff_bench_level("small-change", 1920, 1080, jpeg_frames, mutate_small, level);
+            diff_bench_level(
+                "large-change",
+                1920,
+                1080,
+                if quick { 3 } else { 10 },
+                mutate_large,
+                level,
+            );
+        }
         return;
     }
 

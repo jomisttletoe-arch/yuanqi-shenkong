@@ -91,7 +91,7 @@ pub struct GuiConfig {
     /// Default off; the client must also opt in.
     #[serde(default)]
     pub p2p_operator_enabled: bool,
-    /// Desktop capture rate (1-30 fps) when sharing / viewing.
+    /// Desktop capture rate (1-60 fps) when sharing / viewing.
     #[serde(default = "default_desktop_fps")]
     pub desktop_fps: u8,
     /// Desktop JPEG quality (1-100).

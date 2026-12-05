@@ -1192,3 +1192,82 @@ Verified 2026-12-05 on Linux x86_64 (this VM).
   `DesktopFragment` clipboard switch is source-level only.
   Manifest still declares only `INTERNET` (clipboard needs no
   permission).
+
+## Desktop frame rate / encoding optimization (iteration item 5)
+
+Verified 2026-12-05 on Linux x86_64 (this VM, 4 logical CPUs).
+What changed, all inside the existing diff wire format (no
+protocol change, older peers interoperate):
+
+- Capture pacing: deadline grid instead of sleep-then-capture
+  (the old loop delivered 1 / (interval + work)); first frame
+  immediate, overruns re-base instead of bursting catch-ups.
+- Display re-enumeration throttled to twice a second (was every
+  frame); operator monitor switches still apply next frame.
+- FPS cap adjustable 1-60 (was 1-30), still min(owner,
+  operator).
+- Compression level: for diff, the quality byte now selects
+  encoder effort — 1-33 fast, 34-85 balanced (default 70),
+  86-100 max; lossless at every level. Max tries all predictor
+  filters (score-ordered), hash-chain search and denser match
+  indexing, with an adaptive downgrade on incompressible
+  content so noise does not burn CPU for a raw rectangle.
+- Encoder internals: single-pass filter scoring (no three
+  filtered copies), reusable LZ hash scratch, 8-byte match
+  compare, static-screen whole-frame fast path, bounding-box
+  rectangle merging past the tile pass, slicing-by-8 CRC-32
+  (both ends CRC the whole screen per frame), BGRX byte-shuffle
+  fast path in pixel conversion.
+- Backpressure: mailbox/queue overflow now drops the session's
+  whole diff queue (keeping an incoming keyframe) instead of
+  just the oldest delta — once one delta is lost the rest are
+  undecodable, so shipping them only wasted bandwidth. The drop
+  still reports upward and a keyframe restarts the chain;
+  capture-queue drops still never commit the reference.
+
+### Synthetic bench before / after (`YQ_BENCH_DIFF_ONLY=1`, 1920x1080)
+
+Same machine, same scenes as the differential-frames section
+above (gradient + noise patches on a third of the tiles + bars;
+30 frames static/small, 10 large). Encode fps includes the
+bench's reference-frame clone, as before.
+
+| scene | before encode | after encode (balanced) | delta B/frame | before decode | after decode |
+| --- | --- | --- | --- | --- | --- |
+| static | 31.1 fps | 107.2 fps | 12 | 32.5 fps | 131.2 fps |
+| small change (640x24 text band) | 29.5 fps | 99.6 fps | 21,131 | 34.5 fps | 125.2 fps |
+| large change (half-screen fresh noise) | 9.1 fps | 14.0 fps | 3,110,425 | 32.0 fps | 99.0 fps |
+
+PNG full-frame encode of the same screen: 30.4 -> 95.5 fps
+(CRC slicing; still 6076.6 KiB/frame, stored blocks by design).
+Compression levels on the same scenes: fast small-change
+104.7 fps encode / 21,407 B delta, large-change 14.1 fps;
+max small-change 61.6 fps / 21,212 B delta and a smaller
+keyframe (1,851,059 B vs 1,867,791 B balanced), large-change
+5.7 fps with identical bytes — max is for static/structured
+screens on slow links, not for noisy content.
+
+### Xvfb real chain before / after (1280x800, diff, quality 70)
+
+Real server + client (`--desktop`) + CLI operator on loopback,
+screen painted by an X11 painter at 30 Hz (window-like base;
+local = 640x24 text band + moving block; full = whole-screen
+repaint). 6 s per scene, wire bytes from the operator log.
+
+Cap 30 fps, before -> after:
+
+| scene | delivered fps | delta avg | bandwidth |
+| --- | --- | --- | --- |
+| static | 18.8 -> 30.2 | 12 -> 12 B/frame | 0.6 -> 0.7 KiB/s |
+| local change | 18.6 -> 30.2 | 99 -> 200 B/frame | 2.2 -> 6.3 KiB/s |
+| full change | 10.4 -> 28.8 | 2,724 -> 2,698 B/frame | 28.2 -> 76.4 KiB/s |
+
+Cap 60 fps after: static 59.2 fps / 18 B/frame avg (includes
+the periodic keyframe) / 1.4 KiB/s; local 55.9 fps / 113 B /
+6.5 KiB/s; full 30.6 fps / 1,421 B / 43.0 KiB/s. Per-frame
+bytes in the changing scenes are not strictly comparable
+before/after: the painter repaints at 30 Hz, so a higher
+delivered rate samples intermediate states the slower loop
+skipped — bandwidth rises because more frames actually arrive,
+which is the point. No discarded-delta / keyframe-recovery
+lines in any run; sequence numbers contiguous.

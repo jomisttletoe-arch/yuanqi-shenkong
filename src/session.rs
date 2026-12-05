@@ -785,11 +785,7 @@ impl OperatorSession {
     /// `last_good_seq` is the newest frame held, for logging.
     /// Droppable by design: callers throttle and re-ask while
     /// desynchronised.
-    pub fn request_desktop_keyframe(
-        &self,
-        session_id: u32,
-        last_good_seq: u32,
-    ) -> Result<()> {
+    pub fn request_desktop_keyframe(&self, session_id: u32, last_good_seq: u32) -> Result<()> {
         self.send(SessionCmd::DesktopKeyframeRequest {
             session_id,
             last_good_seq,
@@ -809,11 +805,7 @@ impl OperatorSession {
     /// displays stitched. The outcome arrives as a
     /// `DesktopMonitorSelected` event (including the no-answer
     /// old-peer case, reported after a short deadline).
-    pub fn select_desktop_monitor(
-        &self,
-        session_id: u32,
-        monitor: MonitorSelection,
-    ) -> Result<()> {
+    pub fn select_desktop_monitor(&self, session_id: u32, monitor: MonitorSelection) -> Result<()> {
         self.send(SessionCmd::DesktopSelectMonitor {
             session_id,
             monitor,
@@ -966,8 +958,7 @@ pub async fn connect_with_stats(
     let (incoming_tx, incoming_rx) = mpsc::channel::<Incoming>(INCOMING_CHANNEL_CAP);
     // Desktop frame queue: full frames coalesce latest-only, diff
     // frames keep chain order (see queue_desktop_frame).
-    let desktop_slot: Arc<Mutex<VecDeque<Frame>>> =
-        Arc::new(Mutex::new(VecDeque::new()));
+    let desktop_slot: Arc<Mutex<VecDeque<Frame>>> = Arc::new(Mutex::new(VecDeque::new()));
     let desktop_notify = Arc::new(Notify::new());
     {
         let slot = desktop_slot.clone();
@@ -981,7 +972,11 @@ pub async fn connect_with_stats(
                         notify.notify_one();
                     }
                     Ok(Some(frame)) => {
-                        if incoming_tx.send(Incoming::Frame(frame, None)).await.is_err() {
+                        if incoming_tx
+                            .send(Incoming::Frame(frame, None))
+                            .await
+                            .is_err()
+                        {
                             break;
                         }
                     }
@@ -1032,14 +1027,14 @@ fn try_event(tx: &mpsc::Sender<SessionEvent>, ev: SessionEvent) {
 }
 
 /// Queue one desktop frame for the dispatcher. Full frames
-/// coalesce latest-only per session; diff frames keep their order
-/// (dropping one breaks the chain until the next keyframe), subject
-/// to the queue caps, oldest first.
+/// coalesce latest-only per session; diff frames keep their
+/// order up to the queue caps. On overflow the session's whole
+/// diff queue is dropped (an incoming keyframe is kept): once
+/// one delta is lost the rest are undecodable until a keyframe,
+/// and the decoder's keyframe request restarts the chain.
 fn queue_desktop_frame(queue: &mut VecDeque<Frame>, frame: Frame) {
     let Frame::DesktopFrame {
-        session_id,
-        format,
-        ..
+        session_id, format, ..
     } = frame
     else {
         return;
@@ -1050,8 +1045,11 @@ fn queue_desktop_frame(queue: &mut VecDeque<Frame>, frame: Frame) {
                 if *id == session_id && *fmt != DESKTOP_FORMAT_DIFF)
         });
     }
+    let incoming_keyframe = format == DESKTOP_FORMAT_DIFF
+        && matches!(&frame, Frame::DesktopFrame { data, .. }
+            if data.len() >= 2 && data[1] & 0x01 != 0);
     queue.push_back(frame);
-    while queue.len() > DESKTOP_QUEUE_CAP_FRAMES
+    let over_cap = queue.len() > DESKTOP_QUEUE_CAP_FRAMES
         || queue
             .iter()
             .map(|f| match f {
@@ -1059,9 +1057,22 @@ fn queue_desktop_frame(queue: &mut VecDeque<Frame>, frame: Frame) {
                 _ => 0,
             })
             .sum::<usize>()
-            > DESKTOP_QUEUE_CAP_BYTES
-    {
-        queue.pop_front();
+            > DESKTOP_QUEUE_CAP_BYTES;
+    if over_cap && format == DESKTOP_FORMAT_DIFF {
+        let incoming = queue.pop_back();
+        queue.retain(|f| {
+            !matches!(f, Frame::DesktopFrame { session_id: id, format: fmt, .. }
+                if *id == session_id && *fmt == DESKTOP_FORMAT_DIFF)
+        });
+        if incoming_keyframe {
+            if let Some(frame) = incoming {
+                queue.push_back(frame);
+            }
+        }
+    } else if over_cap {
+        while queue.len() > DESKTOP_QUEUE_CAP_FRAMES {
+            queue.pop_front();
+        }
     }
 }
 
@@ -1069,9 +1080,7 @@ fn queue_desktop_frame(queue: &mut VecDeque<Frame>, frame: Frame) {
 /// for room in the event channel.
 fn queue_desktop_event(queue: &mut VecDeque<SessionEvent>, ev: SessionEvent) {
     let SessionEvent::DesktopFrame {
-        session_id,
-        format,
-        ..
+        session_id, format, ..
     } = ev
     else {
         return;
@@ -1082,9 +1091,27 @@ fn queue_desktop_event(queue: &mut VecDeque<SessionEvent>, ev: SessionEvent) {
                 if *id == session_id && *fmt != DESKTOP_FORMAT_DIFF)
         });
     }
+    let incoming_keyframe = format == DESKTOP_FORMAT_DIFF
+        && matches!(&ev, SessionEvent::DesktopFrame { data, .. }
+            if data.len() >= 2 && data[1] & 0x01 != 0);
     queue.push_back(ev);
-    while queue.len() > DESKTOP_QUEUE_CAP_FRAMES {
-        queue.pop_front();
+    if queue.len() > DESKTOP_QUEUE_CAP_FRAMES {
+        if format == DESKTOP_FORMAT_DIFF {
+            let incoming = queue.pop_back();
+            queue.retain(|e| {
+                !matches!(e, SessionEvent::DesktopFrame { session_id: id, format: fmt, .. }
+                    if *id == session_id && *fmt == DESKTOP_FORMAT_DIFF)
+            });
+            if incoming_keyframe {
+                if let Some(ev) = incoming {
+                    queue.push_back(ev);
+                }
+            }
+        } else {
+            while queue.len() > DESKTOP_QUEUE_CAP_FRAMES {
+                queue.pop_front();
+            }
+        }
     }
 }
 
@@ -1097,9 +1124,12 @@ async fn send_frame(sink: &FrameSink, frame: Frame) -> bool {
     )
 }
 
-
 /// Sink for a route: the direct link's sink, or relay.
-fn route_sink(direct_links: &HashMap<u32, DirectLink>, relay: &FrameSink, route: Route) -> FrameSink {
+fn route_sink(
+    direct_links: &HashMap<u32, DirectLink>,
+    relay: &FrameSink,
+    route: Route,
+) -> FrameSink {
     match route {
         Some(client_id) => direct_links
             .get(&client_id)
@@ -1188,10 +1218,7 @@ async fn p2p_attempt_task(
         let outcome_tx = outcome_tx.clone();
         async move {
             let _ = outcome_tx
-                .send(P2pOutcome::Failed {
-                    client_id,
-                    message,
-                })
+                .send(P2pOutcome::Failed { client_id, message })
                 .await;
         }
     };
@@ -1210,7 +1237,11 @@ async fn p2p_attempt_task(
     let ephemeral = match crate::p2p::EphemeralKey::generate() {
         Ok(k) => k,
         Err(e) => {
-            fail(format!("p2p key generation failed: {}; staying on relay", e)).await;
+            fail(format!(
+                "p2p key generation failed: {}; staying on relay",
+                e
+            ))
+            .await;
             return;
         }
     };
@@ -1248,11 +1279,7 @@ async fn p2p_attempt_task(
         return;
     };
     if !ok {
-        fail(format!(
-            "{}; staying on relay",
-            sanitize_for_log(&message)
-        ))
-        .await;
+        fail(format!("{}; staying on relay", sanitize_for_log(&message))).await;
         return;
     }
     let peer_candidates = crate::p2p::parse_candidates(&peer_candidates);
@@ -2171,7 +2198,6 @@ async fn sweep_deadlines(
     }
 }
 
-
 /// A direct link ended: everything that was riding it falls
 /// back to relay. Desktop and clipboard sessions restart over
 /// relay transparently (same session id and parameters; the
@@ -2251,8 +2277,7 @@ async fn handle_link_dead(
                 SessionEvent::DownloadDone {
                     request_id,
                     ok: false,
-                    message: "direct link lost; download again (relay is available)"
-                        .to_string(),
+                    message: "direct link lost; download again (relay is available)".to_string(),
                     path: pending.local,
                 },
             )
@@ -2274,8 +2299,7 @@ async fn handle_link_dead(
                 SessionEvent::DownloadDone {
                     request_id,
                     ok: false,
-                    message: "direct link lost; download again (relay is available)"
-                        .to_string(),
+                    message: "direct link lost; download again (relay is available)".to_string(),
                     path,
                 },
             )
@@ -2782,21 +2806,16 @@ async fn handle_incoming(
         }
         Frame::ClipboardSet { session_id, data } => {
             if clipboard_sessions.contains_key(&session_id) {
-                send_event(
-                    event_tx,
-                    SessionEvent::ClipboardText { session_id, data },
-                )
-                .await;
+                send_event(event_tx, SessionEvent::ClipboardText { session_id, data }).await;
             }
         }
-        Frame::DesktopStop { session_id }
-            if desktop_sessions.remove(&session_id).is_some() => {
-                pending_desktop.retain(|e| {
-                    !matches!(e, SessionEvent::DesktopFrame { session_id: id, .. }
+        Frame::DesktopStop { session_id } if desktop_sessions.remove(&session_id).is_some() => {
+            pending_desktop.retain(|e| {
+                !matches!(e, SessionEvent::DesktopFrame { session_id: id, .. }
                         if *id == session_id)
-                });
-                send_event(event_tx, SessionEvent::DesktopStopped { session_id }).await;
-            }
+            });
+            send_event(event_tx, SessionEvent::DesktopStopped { session_id }).await;
+        }
         _ => {}
     }
 }
@@ -3008,12 +3027,26 @@ mod tests {
     }
 
     #[test]
-    fn desktop_queue_cap_drops_oldest() {
+    fn desktop_queue_cap_drops_whole_diff_chain() {
+        // Overflow breaks the delta chain: the whole diff queue
+        // for the session goes (later deltas are undecodable),
+        // other sessions and full frames are untouched, and an
+        // incoming keyframe is kept to restart the chain.
         let mut q = VecDeque::new();
-        for seq in 0..(DESKTOP_QUEUE_CAP_FRAMES as u32 + 4) {
+        queue_desktop_frame(&mut q, frame(2, 0, DESKTOP_FORMAT_DIFF));
+        for seq in 0..(DESKTOP_QUEUE_CAP_FRAMES as u32 - 1) {
             queue_desktop_frame(&mut q, frame(1, seq, DESKTOP_FORMAT_DIFF));
         }
-        assert_eq!(q.len(), DESKTOP_QUEUE_CAP_FRAMES);
-        assert_eq!(seqs(&q)[0], 4);
+        queue_desktop_frame(&mut q, frame(1, 99, DESKTOP_FORMAT_DIFF));
+        assert_eq!(seqs(&q), vec![0], "only session 2's frame remains");
+        for seq in 0..(DESKTOP_QUEUE_CAP_FRAMES as u32 - 1) {
+            queue_desktop_frame(&mut q, frame(1, seq, DESKTOP_FORMAT_DIFF));
+        }
+        let mut keyframe = frame(1, 100, DESKTOP_FORMAT_DIFF);
+        if let Frame::DesktopFrame { data, .. } = &mut keyframe {
+            *data = vec![1, 0x01]; // version 1, keyframe flag
+        }
+        queue_desktop_frame(&mut q, keyframe);
+        assert_eq!(seqs(&q), vec![0, 100]);
     }
 }

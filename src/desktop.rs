@@ -144,10 +144,14 @@ impl DesktopFormat {
 /// the machine owner's bandwidth cap cannot be overridden remotely.
 #[derive(Debug, Clone, Copy)]
 pub struct DesktopConfig {
-    /// Frames per second to capture (1-30, default 5).
+    /// Frames per second to capture (1-60, default 5). The cap
+    /// is adjustable per session and the effective value is
+    /// min(owner, operator), so the owner keeps the final say.
     pub fps: u8,
-    /// JPEG quality 1-100 (default 70). Ignored for PNG and diff
-    /// (both lossless).
+    /// JPEG quality 1-100 (default 70). Ignored for PNG. For
+    /// diff frames it selects the compression-effort level
+    /// (1-33 fast, 34-85 balanced, 86-100 max; see
+    /// `diff::CompressionLevel`) — pixels stay lossless.
     pub quality: u8,
     pub format: DesktopFormat,
 }
@@ -155,15 +159,67 @@ pub struct DesktopConfig {
 impl DesktopConfig {
     pub fn new(fps: u8, quality: u8, format: DesktopFormat) -> DesktopConfig {
         DesktopConfig {
-            fps: fps.clamp(1, 30),
+            fps: fps.clamp(1, 60),
             quality: quality.clamp(1, 100),
             format,
         }
     }
 
-    /// How long to wait between capture starts.
+    /// Time between capture starts at the configured rate.
     pub fn frame_interval(&self) -> Duration {
-        Duration::from_millis(1000 / self.fps.max(1) as u64)
+        Duration::from_micros(1_000_000 / self.fps.max(1) as u64)
+    }
+}
+
+/// How often the capture loops re-enumerate displays. Every
+/// frame was the audit-H6 behaviour, but enumeration (XRandR /
+/// EnumDisplayMonitors) costs real milliseconds and the layout
+/// changes rarely; twice a second still catches a resolution
+/// change, a hot-plug or a vanished display promptly, and an
+/// operator selection switch applies on the very next frame
+/// through `SessionView` either way.
+pub const MONITOR_ENUM_INTERVAL: Duration = Duration::from_millis(500);
+
+/// Deadline pacer for the capture loops. The first version
+/// slept a full frame interval and *then* captured, so the
+/// delivered rate was 1 / (interval + capture + encode) — a
+/// 30 fps cap delivered ~19 fps on a static 1280x800 screen.
+/// The pacer instead schedules capture *starts* on a fixed
+/// grid: work time comes out of the wait, the first frame goes
+/// immediately, and if work overruns the grid by a whole
+/// interval the grid re-bases to now instead of bursting
+/// catch-up frames (stale pictures are worthless; the newest
+/// frame is the one that matters).
+pub struct FramePacer {
+    interval: Duration,
+    next: std::time::Instant,
+}
+
+impl FramePacer {
+    pub fn new(interval: Duration) -> FramePacer {
+        FramePacer {
+            interval,
+            next: std::time::Instant::now(),
+        }
+    }
+
+    /// Wait until the next scheduled capture start. Returns
+    /// false when the stop channel fired (or disconnected)
+    /// during the wait.
+    pub fn wait(&mut self, stop: &std::sync::mpsc::Receiver<()>) -> bool {
+        let now = std::time::Instant::now();
+        if self.next > now
+            && stop.recv_timeout(self.next - now) != Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+        {
+            return false;
+        }
+        self.next += self.interval;
+        let now = std::time::Instant::now();
+        if self.next <= now {
+            // Behind the grid: re-base rather than burst.
+            self.next = now + self.interval;
+        }
+        true
     }
 }
 
@@ -229,7 +285,10 @@ impl MonitorSelection {
         if s.eq_ignore_ascii_case("all") {
             return Some(MonitorSelection::All);
         }
-        s.parse::<u8>().ok().filter(|i| *i != MONITOR_ALL).map(MonitorSelection::Single)
+        s.parse::<u8>()
+            .ok()
+            .filter(|i| *i != MONITOR_ALL)
+            .map(MonitorSelection::Single)
     }
 
     pub fn label(self) -> String {
@@ -268,16 +327,13 @@ pub fn view_geometry(
     }
     let (origin_x, origin_y, width, height): (i64, i64, u64, u64) = match selection {
         MonitorSelection::Single(index) => {
-            let m = monitors
-                .iter()
-                .find(|m| m.index == index)
-                .ok_or_else(|| {
-                    format!(
-                        "display {} does not exist ({} display(s) attached)",
-                        index,
-                        monitors.len()
-                    )
-                })?;
+            let m = monitors.iter().find(|m| m.index == index).ok_or_else(|| {
+                format!(
+                    "display {} does not exist ({} display(s) attached)",
+                    index,
+                    monitors.len()
+                )
+            })?;
             (m.x as i64, m.y as i64, m.width as u64, m.height as u64)
         }
         MonitorSelection::All => {
@@ -329,10 +385,7 @@ pub fn map_input_coords(view: &ViewGeometry, x: u16, y: u16) -> Result<(i32, i32
 pub fn normalize_monitors(raw: Vec<MonitorInfo>) -> Vec<MonitorInfo> {
     let mut out: Vec<MonitorInfo> = Vec::new();
     for mut m in raw {
-        if m.width == 0
-            || m.height == 0
-            || m.width > u16::MAX as u32
-            || m.height > u16::MAX as u32
+        if m.width == 0 || m.height == 0 || m.width > u16::MAX as u32 || m.height > u16::MAX as u32
         {
             continue;
         }
@@ -479,7 +532,9 @@ impl FrameEncoder {
     pub fn new(cfg: DesktopConfig) -> FrameEncoder {
         FrameEncoder {
             cfg,
-            diff: crate::diff::DiffEncoder::new(),
+            diff: crate::diff::DiffEncoder::with_level(
+                crate::diff::CompressionLevel::from_quality(cfg.quality),
+            ),
         }
     }
 
@@ -542,9 +597,11 @@ pub fn encode_frame(
         // One-shot diff encode is a keyframe (no reference yet).
         // Streaming sessions use FrameEncoder so deltas can build
         // on the previous frame.
-        DesktopFormat::Diff => Ok(crate::diff::DiffEncoder::new()
-            .encode(0, width, height, rgb, true)?
-            .payload),
+        DesktopFormat::Diff => Ok(crate::diff::DiffEncoder::with_level(
+            crate::diff::CompressionLevel::from_quality(quality),
+        )
+        .encode(0, width, height, rgb, true)?
+        .payload),
     }
 }
 
@@ -594,9 +651,49 @@ const fn make_crc_table() -> [u32; 256] {
 
 static CRC_TABLE: [u32; 256] = make_crc_table();
 
+/// Slicing-by-8 tables: table k is the CRC contribution of a
+/// byte k positions from the end of an 8-byte block. Every diff
+/// frame CRCs the whole reconstructed screen on both ends, so
+/// at 1080p this runs over ~6 MB per frame; the byte-at-a-time
+/// loop was a measurable slice of the frame budget.
+const fn make_crc_tables8() -> [[u32; 256]; 8] {
+    let base = make_crc_table();
+    let mut tables = [[0u32; 256]; 8];
+    let mut i = 0;
+    while i < 256 {
+        tables[0][i] = base[i];
+        i += 1;
+    }
+    let mut k = 1;
+    while k < 8 {
+        let mut i = 0;
+        while i < 256 {
+            let c = tables[k - 1][i];
+            tables[k][i] = base[(c & 0xff) as usize] ^ (c >> 8);
+            i += 1;
+        }
+        k += 1;
+    }
+    tables
+}
+
+static CRC_TABLES8: [[u32; 256]; 8] = make_crc_tables8();
+
 /// Running CRC-32 state (pre-final-xor), updated over slices.
 fn crc32_update(mut c: u32, data: &[u8]) -> u32 {
-    for &b in data {
+    let (chunks, remainder) = data.as_chunks::<8>();
+    for chunk in chunks {
+        let v = (c as u64) ^ u64::from_le_bytes(*chunk);
+        c = CRC_TABLES8[7][(v & 0xff) as usize]
+            ^ CRC_TABLES8[6][((v >> 8) & 0xff) as usize]
+            ^ CRC_TABLES8[5][((v >> 16) & 0xff) as usize]
+            ^ CRC_TABLES8[4][((v >> 24) & 0xff) as usize]
+            ^ CRC_TABLES8[3][((v >> 32) & 0xff) as usize]
+            ^ CRC_TABLES8[2][((v >> 40) & 0xff) as usize]
+            ^ CRC_TABLES8[1][((v >> 48) & 0xff) as usize]
+            ^ CRC_TABLES8[0][((v >> 56) & 0xff) as usize];
+    }
+    for &b in remainder {
         c = CRC_TABLE[((c ^ b as u32) & 0xff) as usize] ^ (c >> 8);
     }
     c
@@ -896,14 +993,7 @@ pub fn handle_input_view(
     key: u32,
     pressed: u8,
 ) -> Result<(), String> {
-    validate_input(
-        view.map(|v| (v.width, v.height)),
-        kind,
-        x,
-        y,
-        key,
-        pressed,
-    )?;
+    validate_input(view.map(|v| (v.width, v.height)), kind, x, y, key, pressed)?;
     let (vx, vy) = match view {
         Some(v) if kind == 0 || kind == 1 => map_input_coords(&v, x, y)?,
         _ => (x as i32, y as i32),
@@ -1229,7 +1319,24 @@ mod platform {
         let r_shift = mask_shift(img.red_mask as c_ulong);
         let g_shift = mask_shift(img.green_mask as c_ulong);
         let b_shift = mask_shift(img.blue_mask as c_ulong);
-        if img.bits_per_pixel == 32 {
+        if img.bits_per_pixel == 32
+            && img.red_mask == 0x00ff_0000
+            && img.green_mask == 0x0000_ff00
+            && img.blue_mask == 0x0000_00ff
+        {
+            // The overwhelmingly common layout (little-endian
+            // BGRX): a straight byte shuffle the compiler can
+            // vectorise, no per-pixel mask/shift arithmetic.
+            for y in 0..h {
+                let row = &img.data[y * img.bytes_per_line..y * img.bytes_per_line + w * 4];
+                let out = &mut rgb[y * w * 3..(y + 1) * w * 3];
+                for (src, dst) in row.as_chunks::<4>().0.iter().zip(out.as_chunks_mut::<3>().0) {
+                    dst[0] = src[2];
+                    dst[1] = src[1];
+                    dst[2] = src[0];
+                }
+            }
+        } else if img.bits_per_pixel == 32 {
             for y in 0..h {
                 let row = &img.data[y * img.bytes_per_line..];
                 for x in 0..w {
@@ -1541,29 +1648,32 @@ mod platform {
             cfg.format.as_str()
         );
 
-        let interval = cfg.frame_interval();
+        let mut pacer = super::FramePacer::new(cfg.frame_interval());
         let mut seq: u32 = 0;
         let mut encoder = super::FrameEncoder::new(cfg);
         let mut cur_geometry = start_geometry;
         let mut grab_failures: u32 = 0;
+        let mut last_enum = std::time::Instant::now();
         loop {
-            // Wait for the next tick, or stop early.
-            match stop.recv_timeout(interval) {
-                Ok(()) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
-                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+            // Wait for the next scheduled capture start (the
+            // first frame goes immediately), or stop early.
+            if !pacer.wait(&stop) {
+                break;
             }
-            // Re-enumerate every frame (audit H6, extended): a
-            // resolution change, a display plugged/unplugged, or
-            // an operator selection switch must take effect on
-            // the next frame, never leave us grabbing a stale
-            // rectangle or validating input against a canvas that
-            // no longer exists. A transient enumeration failure
-            // keeps the last known layout.
-            let enumerated = {
-                let _guard = x_lock();
-                enumerate_locked(display)
-            };
-            let (geometry, fell_back) = {
+            // Re-enumerate displays at most twice a second
+            // (audit H6, throttled): a resolution change or a
+            // display plugged/unplugged takes effect within
+            // MONITOR_ENUM_INTERVAL, an operator selection
+            // switch on the next frame via the shared view, and
+            // we never grab a stale rectangle for longer than
+            // that. A transient enumeration failure keeps the
+            // last known layout.
+            let (geometry, fell_back) = if last_enum.elapsed() >= super::MONITOR_ENUM_INTERVAL {
+                last_enum = std::time::Instant::now();
+                let enumerated = {
+                    let _guard = x_lock();
+                    enumerate_locked(display)
+                };
                 let mut view = view.lock().unwrap();
                 let monitors = match enumerated {
                     Ok(m) => m,
@@ -1579,14 +1689,13 @@ mod platform {
                 match view.refresh(monitors) {
                     Ok(v) => v,
                     Err(e) => {
-                        tracing::info!(
-                            "desktop session {}: {}; stopping",
-                            session_id,
-                            e
-                        );
+                        tracing::info!("desktop session {}: {}; stopping", session_id, e);
                         break;
                     }
                 }
+            } else {
+                let view = view.lock().unwrap();
+                (view.geometry.unwrap_or(cur_geometry), false)
             };
             if fell_back {
                 tracing::info!(
@@ -1779,7 +1888,12 @@ mod platform {
     /// Refuse a session start: ack with the reason, close the
     /// display, and end with DesktopStop so the operator exits
     /// cleanly instead of hanging.
-    fn refuse_start(tx: &SyncSender<Frame>, session_id: u32, display: *mut Display, message: String) {
+    fn refuse_start(
+        tx: &SyncSender<Frame>,
+        session_id: u32,
+        display: *mut Display,
+        message: String,
+    ) {
         let _ = tx.send(Frame::DesktopStartAck {
             session_id,
             ok: false,
@@ -2083,8 +2197,7 @@ mod platform {
         fn GetMonitorInfoW(monitor: HMONITOR, info: *mut MonitorInfoExW) -> BOOL;
     }
 
-    type MonitorEnumProc =
-        unsafe extern "system" fn(HMONITOR, HDC, *mut Rect, isize) -> BOOL;
+    type MonitorEnumProc = unsafe extern "system" fn(HMONITOR, HDC, *mut Rect, isize) -> BOOL;
 
     /// EnumDisplayMonitors callback: collect one display into the
     /// Vec behind `data`. Always returns TRUE (keep enumerating);
@@ -2158,12 +2271,7 @@ mod platform {
             // Enumeration unavailable but a primary screen exists:
             // report it as the single display, as before
             // multi-monitor support.
-            let (w, h) = unsafe {
-                (
-                    GetSystemMetrics(SM_CXSCREEN),
-                    GetSystemMetrics(SM_CYSCREEN),
-                )
-            };
+            let (w, h) = unsafe { (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)) };
             if w > 0 && h > 0 && w <= u16::MAX as c_int && h <= u16::MAX as c_int {
                 return Ok(super::fallback_monitors(w as u32, h as u32));
             }
@@ -2283,12 +2391,12 @@ mod platform {
             }
             let mut rgb = vec![0u8; width as usize * height as usize * 3];
             for y in 0..height as usize {
-                for x in 0..width as usize {
-                    let src = y * stride + x * 3;
-                    let dst = (y * width as usize + x) * 3;
-                    rgb[dst] = bgr[src + 2];
-                    rgb[dst + 1] = bgr[src + 1];
-                    rgb[dst + 2] = bgr[src];
+                let row = &bgr[y * stride..y * stride + width as usize * 3];
+                let out = &mut rgb[y * width as usize * 3..(y + 1) * width as usize * 3];
+                for (src, dst) in row.as_chunks::<3>().0.iter().zip(out.as_chunks_mut::<3>().0) {
+                    dst[0] = src[2];
+                    dst[1] = src[1];
+                    dst[2] = src[0];
                 }
             }
             Ok((width as u16, height as u16, rgb))
@@ -2373,21 +2481,19 @@ mod platform {
             cfg.format.as_str()
         );
 
-        let interval = cfg.frame_interval();
+        let mut pacer = super::FramePacer::new(cfg.frame_interval());
         let mut seq: u32 = 0;
         let mut encoder = super::FrameEncoder::new(cfg);
         let mut cur_geometry = start_geometry;
+        let mut last_enum = std::time::Instant::now();
         loop {
-            match stop.recv_timeout(interval) {
-                Ok(()) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
-                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+            if !pacer.wait(&stop) {
+                break;
             }
-            // Re-enumerate every frame, like the Linux loop: a
-            // display plugged/unplugged, a resolution change, or
-            // an operator selection switch takes effect on the
-            // next frame. A transient enumeration failure keeps
-            // the last known layout.
-            let (geometry, fell_back) = {
+            // Re-enumerate at most twice a second, like the
+            // Linux loop (see there for the reasoning).
+            let (geometry, fell_back) = if last_enum.elapsed() >= super::MONITOR_ENUM_INTERVAL {
+                last_enum = std::time::Instant::now();
                 let mut view = view.lock().unwrap();
                 let monitors = match enumerate_monitors() {
                     Ok(m) => m,
@@ -2407,6 +2513,9 @@ mod platform {
                         break;
                     }
                 }
+            } else {
+                let view = view.lock().unwrap();
+                (view.geometry.unwrap_or(cur_geometry), false)
             };
             if fell_back {
                 tracing::info!(
@@ -3062,16 +3171,11 @@ impl DesktopService {
     /// itself. Enumeration runs in the helper so an X11 failure
     /// cannot take the tunnel client with it (audit H6).
     pub async fn monitors(&self, request_id: u32) -> Result<(), String> {
-        self.monitors_with_sink(request_id, self.sink.clone())
-            .await
+        self.monitors_with_sink(request_id, self.sink.clone()).await
     }
 
     /// Like [`DesktopService::monitors`], answering on `sink`.
-    pub async fn monitors_with_sink(
-        &self,
-        request_id: u32,
-        sink: FrameSink,
-    ) -> Result<(), String> {
+    pub async fn monitors_with_sink(&self, request_id: u32, sink: FrameSink) -> Result<(), String> {
         let cmd_tx = {
             let mut inner = self.inner.lock().unwrap();
             if inner.closing {
@@ -3124,7 +3228,10 @@ impl DesktopService {
         };
         if let Some(cmd_tx) = cmd_tx {
             if cmd_tx
-                .try_send(Frame::DesktopSelectMonitor { session_id, monitor })
+                .try_send(Frame::DesktopSelectMonitor {
+                    session_id,
+                    monitor,
+                })
                 .is_err()
             {
                 tracing::warn!(
@@ -3287,9 +3394,9 @@ impl DesktopService {
             })
             .await;
             let notice = match outcome {
-                Ok(Ok(RemoteOutcome::TooLarge { len })) => Some(
-                    crate::clipboard::ClipboardError::TooLarge { len }.to_string(),
-                ),
+                Ok(Ok(RemoteOutcome::TooLarge { len })) => {
+                    Some(crate::clipboard::ClipboardError::TooLarge { len }.to_string())
+                }
                 Ok(Ok(RemoteOutcome::InvalidUtf8)) => {
                     Some(crate::clipboard::ClipboardError::InvalidUtf8.to_string())
                 }
@@ -3640,11 +3747,9 @@ async fn helper_reader(
                     }
                     session_sink
                 };
-                let _ = tokio::time::timeout(
-                    Duration::from_secs(5),
-                    session_sink.send_control(frame),
-                )
-                .await;
+                let _ =
+                    tokio::time::timeout(Duration::from_secs(5), session_sink.send_control(frame))
+                        .await;
             }
             Frame::DesktopStop { session_id } => {
                 let session_sink = {
@@ -3658,11 +3763,9 @@ async fn helper_reader(
                         None => sink.clone(),
                     }
                 };
-                let _ = tokio::time::timeout(
-                    Duration::from_secs(5),
-                    session_sink.send_control(frame),
-                )
-                .await;
+                let _ =
+                    tokio::time::timeout(Duration::from_secs(5), session_sink.send_control(frame))
+                        .await;
             }
             Frame::DesktopMonitors { request_id, .. } => {
                 let pending = {
@@ -3700,8 +3803,7 @@ async fn helper_reader(
                                 && width <= u16::MAX as u32
                                 && height <= u16::MAX as u32
                             {
-                                *entry.size.lock().unwrap() =
-                                    Some((width as u16, height as u16));
+                                *entry.size.lock().unwrap() = Some((width as u16, height as u16));
                             }
                             Some(entry.sink.clone())
                         }
@@ -3726,10 +3828,7 @@ async fn helper_reader(
                     let mut inner = inner.lock().unwrap();
                     let session_sink = inner.clipboard_sessions.get(&session_id).cloned();
                     if session_sink.is_some()
-                        && matches!(
-                            frame,
-                            Frame::ClipboardSyncState { enabled: false, .. }
-                        )
+                        && matches!(frame, Frame::ClipboardSyncState { enabled: false, .. })
                     {
                         inner.clipboard_sessions.remove(&session_id);
                     }
@@ -3762,14 +3861,11 @@ async fn helper_reader(
                 (id, entry.acked, entry.sink.clone())
             })
             .collect();
-        let clipboard_ended: Vec<(u32, FrameSink)> =
-            inner.clipboard_sessions.drain().collect();
-        let monitor_ended: Vec<(u32, FrameSink)> =
-            inner.monitor_requests.drain().collect();
+        let clipboard_ended: Vec<(u32, FrameSink)> = inner.clipboard_sessions.drain().collect();
+        let monitor_ended: Vec<(u32, FrameSink)> = inner.monitor_requests.drain().collect();
         (inner.closing, ended, clipboard_ended, monitor_ended)
     };
-    if !closing && (!ended.is_empty() || !clipboard_ended.is_empty() || !monitor_ended.is_empty())
-    {
+    if !closing && (!ended.is_empty() || !clipboard_ended.is_empty() || !monitor_ended.is_empty()) {
         if !ended.is_empty() {
             tracing::warn!(
                 "desktop helper exited; ending {} desktop session(s)",
@@ -4350,6 +4446,77 @@ mod tests {
     use super::*;
 
     #[test]
+    fn crc32_known_vectors_and_slicing() {
+        assert_eq!(crc32(b""), 0);
+        assert_eq!(crc32(b"123456789"), 0xcbf4_3926);
+        assert_eq!(
+            crc32(b"The quick brown fox jumps over the lazy dog"),
+            0x414f_a339
+        );
+        // Lengths around the 8-byte slicing boundary, checked
+        // against a byte-at-a-time reference.
+        let mut state = 0x1234_5678u32;
+        let mut data = Vec::new();
+        for _ in 0..1027 {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            data.push((state >> 24) as u8);
+        }
+        for len in [0usize, 1, 7, 8, 9, 15, 16, 17, 63, 64, 65, 1027] {
+            let mut c = 0xffff_ffffu32;
+            for &b in &data[..len] {
+                c = CRC_TABLE[((c ^ b as u32) & 0xff) as usize] ^ (c >> 8);
+            }
+            assert_eq!(crc32(&data[..len]), c ^ 0xffff_ffff, "len {}", len);
+        }
+    }
+
+    #[test]
+    fn desktop_config_clamps_fps_to_60() {
+        assert_eq!(DesktopConfig::new(0, 70, DesktopFormat::Diff).fps, 1);
+        assert_eq!(DesktopConfig::new(30, 70, DesktopFormat::Diff).fps, 30);
+        assert_eq!(DesktopConfig::new(60, 70, DesktopFormat::Diff).fps, 60);
+        assert_eq!(DesktopConfig::new(255, 70, DesktopFormat::Diff).fps, 60);
+        assert_eq!(
+            DesktopConfig::new(30, 70, DesktopFormat::Diff).frame_interval(),
+            Duration::from_micros(33_333)
+        );
+    }
+
+    #[test]
+    fn frame_pacer_first_frame_immediate_and_no_burst() {
+        let (_tx, rx) = std::sync::mpsc::channel::<()>();
+        let mut pacer = FramePacer::new(Duration::from_millis(50));
+        let start = std::time::Instant::now();
+        assert!(pacer.wait(&rx), "first frame must not wait");
+        assert!(start.elapsed() < Duration::from_millis(25));
+        // Simulate work overrunning two intervals: the next wait
+        // returns at once (one frame), and the one after waits a
+        // full interval again instead of bursting catch-ups.
+        std::thread::sleep(Duration::from_millis(130));
+        let start = std::time::Instant::now();
+        assert!(pacer.wait(&rx));
+        assert!(
+            start.elapsed() < Duration::from_millis(25),
+            "overrun frame immediate"
+        );
+        let start = std::time::Instant::now();
+        assert!(pacer.wait(&rx));
+        assert!(
+            start.elapsed() >= Duration::from_millis(40),
+            "no catch-up burst: waited {:?}",
+            start.elapsed()
+        );
+        // Stop fires during the wait.
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+        let mut pacer = FramePacer::new(Duration::from_secs(60));
+        assert!(pacer.wait(&rx));
+        tx.send(()).unwrap();
+        assert!(!pacer.wait(&rx), "stop must end the wait");
+    }
+
+    #[test]
     fn png_encoder_produces_a_readable_png() {
         // 2x1 image: red, green. Check the fixed structure by hand:
         // signature, IHDR chunk, one IDAT, IEND; and that the zlib
@@ -4528,8 +4695,14 @@ mod tests {
         );
         assert_eq!(MonitorSelection::from_wire(0), MonitorSelection::Single(0));
         assert_eq!(MonitorSelection::parse("all"), Some(MonitorSelection::All));
-        assert_eq!(MonitorSelection::parse(" ALL "), Some(MonitorSelection::All));
-        assert_eq!(MonitorSelection::parse("1"), Some(MonitorSelection::Single(1)));
+        assert_eq!(
+            MonitorSelection::parse(" ALL "),
+            Some(MonitorSelection::All)
+        );
+        assert_eq!(
+            MonitorSelection::parse("1"),
+            Some(MonitorSelection::Single(1))
+        );
         assert_eq!(MonitorSelection::parse("255"), None);
         assert_eq!(MonitorSelection::parse("left"), None);
         assert_eq!(MonitorSelection::parse(""), None);
@@ -4576,10 +4749,7 @@ mod tests {
         // Canvas (10, 10) on the left display is virtual
         // (-1270, 130); the last canvas pixel is (-1, 1143).
         assert_eq!(map_input_coords(&single, 10, 10).unwrap(), (-1270, 130));
-        assert_eq!(
-            map_input_coords(&single, 1279, 1023).unwrap(),
-            (-1, 1143)
-        );
+        assert_eq!(map_input_coords(&single, 1279, 1023).unwrap(), (-1, 1143));
         let all = view_geometry(&monitors, MonitorSelection::All).unwrap();
         // The primary's top-left sits at canvas (1280, 0).
         assert_eq!(map_input_coords(&all, 1280, 0).unwrap(), (0, 0));
@@ -4642,7 +4812,7 @@ mod tests {
         let out = normalize_monitors(raw);
         assert_eq!(out.len(), 3);
         assert_eq!(out[0].name, "AB"); // control char stripped
-        // Exactly one primary: the first flagged survivor.
+                                       // Exactly one primary: the first flagged survivor.
         assert_eq!(out.iter().filter(|m| m.primary).count(), 1);
         assert!(out[1].primary);
         // No primary flagged at all: first display becomes it.

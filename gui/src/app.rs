@@ -3915,7 +3915,7 @@ impl GuiApp {
         });
         ui.horizontal(|ui| {
             ui.label("fps");
-            ui.add(egui::Slider::new(&mut self.cfg.desktop_fps, 1..=30));
+            ui.add(egui::Slider::new(&mut self.cfg.desktop_fps, 1..=60));
             ui.label("quality");
             ui.add(egui::Slider::new(&mut self.cfg.desktop_quality, 1..=100));
             egui::ComboBox::from_label("format")
@@ -3928,7 +3928,7 @@ impl GuiApp {
         });
         ui.label(
             egui::RichText::new(
-                "fps/quality/format apply to the next desktop session (and to this machine's sharing at next client start).",
+                "fps (1-60) / quality / format apply to the next desktop session. For diff, quality is the compression level: 1-33 fast, 34-85 balanced, 86-100 max (lossless at every level).",
             )
             .weak()
             .small(),
