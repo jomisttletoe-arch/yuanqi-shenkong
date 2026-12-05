@@ -932,6 +932,8 @@ fn build_tls_options(
         ca_cert: settings.ca_cert.clone(),
         server_name: settings.server_name.clone(),
         prompt: Some(registry.prompt_callback(role)),
+        client_cert: settings.client_cert.clone(),
+        client_key: settings.client_key.clone(),
     }
 }
 
@@ -1007,6 +1009,8 @@ mod tests {
                 ca_cert: None,
                 server_name: None,
                 known_hosts: None,
+                client_cert: None,
+                client_key: None,
             },
         };
         assert!(!format!("{:?}", cmd).contains("super-secret"));

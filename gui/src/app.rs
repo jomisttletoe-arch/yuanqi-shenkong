@@ -131,8 +131,17 @@ enum DialogRequest {
         client_id: u32,
         dir: String,
     },
-    /// Pick a custom CA bundle PEM for the TLS settings.
+    /// Pick a PEM file for the TLS settings (CA bundle or mTLS
+    /// client certificate/key).
+    TlsFile(TlsFileKind),
+}
+
+/// Which TLS settings field a file picker is filling.
+#[derive(Clone, Copy, PartialEq)]
+enum TlsFileKind {
     CaCert,
+    ClientCert,
+    ClientKey,
 }
 
 pub struct GuiApp {
@@ -808,21 +817,25 @@ impl GuiApp {
         self.refresh_saved_pin(true);
     }
 
-    /// Pick a custom CA bundle PEM with the native file dialog
-    /// (same off-thread pattern as upload/download).
-    fn pick_ca_cert(&mut self) {
+    /// Pick a TLS PEM file with the native file dialog (same
+    /// off-thread pattern as upload/download).
+    fn pick_tls_file(&mut self, kind: TlsFileKind) {
         if self.dialog.is_some() {
             return;
         }
         let (tx, rx) = std_mpsc::channel();
         std::thread::spawn(move || {
             let picked = rfd::FileDialog::new()
-                .add_filter("PEM certificate", &["pem", "crt", "cer"])
+                .add_filter("PEM certificate", &["pem", "crt", "cer", "key"])
                 .pick_file();
             let _ = tx.send(picked);
         });
-        self.dialog = Some((DialogRequest::CaCert, rx));
-        self.tls_status = "请选择 CA 证书文件（PEM）…".to_string();
+        self.dialog = Some((DialogRequest::TlsFile(kind), rx));
+        self.tls_status = match kind {
+            TlsFileKind::CaCert => "请选择 CA 证书文件（PEM）…".to_string(),
+            TlsFileKind::ClientCert => "请选择 mTLS 客户端证书文件（PEM）…".to_string(),
+            TlsFileKind::ClientKey => "请选择 mTLS 客户端私钥文件（PEM）…".to_string(),
+        };
         self.tls_status_error = false;
     }
 
@@ -996,17 +1009,32 @@ impl GuiApp {
             Err(std_mpsc::TryRecvError::Disconnected) => None,
         };
         let (request, _) = self.dialog.take().unwrap();
-        // The CA picker is a settings action: it works whether or
-        // not the operator is connected.
-        if matches!(request, DialogRequest::CaCert) {
+        // The TLS file pickers are settings actions: they work
+        // whether or not the operator is connected.
+        if let DialogRequest::TlsFile(kind) = request {
+            let label = match kind {
+                TlsFileKind::CaCert => "CA 证书文件",
+                TlsFileKind::ClientCert => "mTLS 客户端证书文件",
+                TlsFileKind::ClientKey => "mTLS 客户端私钥文件",
+            };
             match picked {
                 Some(path) => {
-                    self.cfg.tls_ca_cert = path.display().to_string();
-                    self.tls_status = format!("已选择 CA 证书文件：{}", path.display());
+                    match kind {
+                        TlsFileKind::CaCert => {
+                            self.cfg.tls_ca_cert = path.display().to_string()
+                        }
+                        TlsFileKind::ClientCert => {
+                            self.cfg.tls_client_cert = path.display().to_string()
+                        }
+                        TlsFileKind::ClientKey => {
+                            self.cfg.tls_client_key = path.display().to_string()
+                        }
+                    }
+                    self.tls_status = format!("已选择{}：{}", label, path.display());
                     self.tls_status_error = false;
                 }
                 None => {
-                    self.tls_status = "已取消选择 CA 证书文件。".to_string();
+                    self.tls_status = format!("已取消选择{}。", label);
                     self.tls_status_error = false;
                 }
             }
@@ -1021,7 +1049,7 @@ impl GuiApp {
             return;
         }
         match request {
-            DialogRequest::CaCert => unreachable!("handled above"),
+            DialogRequest::TlsFile(_) => unreachable!("handled above"),
             DialogRequest::Download {
                 client_id,
                 remote,
@@ -1439,9 +1467,14 @@ impl GuiApp {
             SessionEvent::Connected { tls } => {
                 self.operator_state = OperatorState::Connected;
                 self.operator_status = format!(
-                    "connected to {} · TLS 已加密 {}",
+                    "connected to {} · TLS 已加密 {}{}",
                     self.operator_server,
-                    short_fingerprint(&tls.fingerprint)
+                    short_fingerprint(&tls.fingerprint),
+                    if tls.client_cert_confirmed {
+                        " · mTLS 已通过"
+                    } else {
+                        ""
+                    }
                 );
                 self.push_log(format!(
                     "operator connected over TLS ({}, {})",
@@ -1792,9 +1825,14 @@ impl GuiApp {
                     self.client_state = ClientState::Starting;
                 }
                 self.client_status = format!(
-                    "connected to {}, TLS 已加密 {}，authenticating …",
+                    "connected to {}, TLS 已加密 {}{}，authenticating …",
                     sanitize(&peer, 256),
-                    short_fingerprint(&tls.fingerprint)
+                    short_fingerprint(&tls.fingerprint),
+                    if tls.client_cert_confirmed {
+                        "，mTLS 已通过"
+                    } else {
+                        ""
+                    }
                 );
                 self.client_tls = Some(tls);
             }
@@ -2649,9 +2687,73 @@ impl GuiApp {
                 .add_enabled(!connecting && self.dialog.is_none(), egui::Button::new("浏览…"))
                 .clicked()
             {
-                self.pick_ca_cert();
+                self.pick_tls_file(TlsFileKind::CaCert);
             }
         });
+        ui.add_space(4.0);
+        ui.label(
+            egui::RichText::new(
+                "mTLS 客户端证书 Client certificate (PEM)（可选，服务端要求双向认证时填）",
+            )
+            .small()
+            .color(theme::MUTED),
+        );
+        ui.horizontal(|ui| {
+            ui.add_enabled(
+                !connecting,
+                egui::TextEdit::singleline(&mut self.cfg.tls_client_cert)
+                    .hint_text("留空=不出示客户端证书")
+                    .desired_width(218.0),
+            );
+            if ui
+                .add_enabled(!connecting && self.dialog.is_none(), egui::Button::new("浏览…"))
+                .clicked()
+            {
+                self.pick_tls_file(TlsFileKind::ClientCert);
+            }
+        });
+        ui.add_space(4.0);
+        ui.label(
+            egui::RichText::new("mTLS 客户端私钥 Client key (PEM)（与证书一起填）")
+                .small()
+                .color(theme::MUTED),
+        );
+        ui.horizontal(|ui| {
+            ui.add_enabled(
+                !connecting,
+                egui::TextEdit::singleline(&mut self.cfg.tls_client_key)
+                    .hint_text("私钥文件路径，权限请设为仅本人可读")
+                    .desired_width(218.0),
+            );
+            if ui
+                .add_enabled(!connecting && self.dialog.is_none(), egui::Button::new("浏览…"))
+                .clicked()
+            {
+                self.pick_tls_file(TlsFileKind::ClientKey);
+            }
+        });
+        // mTLS configuration status, visible before connecting.
+        let cert_set = !self.cfg.tls_client_cert.trim().is_empty();
+        let key_set = !self.cfg.tls_client_key.trim().is_empty();
+        match (cert_set, key_set) {
+            (true, true) => theme::hint(
+                ui,
+                "mTLS 状态：客户端证书已配置，下次连接/启动时出示；token 仍然必填。Client certificate configured; token still required.",
+            ),
+            (false, false) => theme::hint(
+                ui,
+                "mTLS 状态：未配置客户端证书。服务端开启 --tls-client-ca 时必须填上面两项（用 cert 子命令生成）。",
+            ),
+            _ => {
+                ui.label(
+                    egui::RichText::new(
+                        "mTLS 客户端证书和私钥必须一起填（或都留空）。Client certificate and key must be set together.",
+                    )
+                    .small()
+                    .color(theme::RED),
+                );
+            }
+        }
         ui.add_space(4.0);
         ui.label(
             egui::RichText::new("服务器名 Server name（可选，留空=用服务器地址里的主机名）")
@@ -3559,6 +3661,32 @@ fn show_tls_info(ui: &mut egui::Ui, title: &str, info: &TlsConnectionInfo) {
             .color(theme::MUTED),
     );
     fingerprint_label(ui, &info.fingerprint);
+    // mTLS status of this live connection, as confirmed by the
+    // server where it reports it.
+    let mtls_line = if info.client_cert_confirmed {
+        match info.client_cert_fingerprint {
+            Some(fp) => format!(
+                "mTLS 双向认证已通过 · 客户端证书 {}",
+                crate::tls_ui::short_fingerprint(&fp)
+            ),
+            None => "mTLS 双向认证已通过".to_string(),
+        }
+    } else if info.client_cert_configured {
+        "mTLS 客户端证书已配置（服务端未要求出示）".to_string()
+    } else if info.mtls_required == Some(true) {
+        "mTLS 服务端要求客户端证书".to_string()
+    } else {
+        "mTLS 未启用（服务端未要求客户端证书）".to_string()
+    };
+    ui.label(
+        egui::RichText::new(mtls_line)
+            .small()
+            .color(if info.client_cert_confirmed {
+                theme::GREEN
+            } else {
+                theme::MUTED
+            }),
+    );
 }
 
 /// Dimmed full-window backdrop that swallows clicks, so a modal

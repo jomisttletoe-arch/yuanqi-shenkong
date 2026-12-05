@@ -16,7 +16,11 @@
 //! Every control connection is TLS (see [`crate::tls`]): the server
 //! identity is loaded or generated before listening, plaintext peers
 //! fail the handshake and count toward the auth-failure limiter, and
-//! no auth frame is read until TLS is established.
+//! no auth frame is read until TLS is established. With
+//! `--tls-client-ca` configured, mTLS is required on top: a client
+//! certificate chaining to that CA must verify during the
+//! handshake or the connection is rejected before auth; the
+//! role-bound token is still required either way.
 //!
 //! Backpressure: every peer connection is written by one writer task
 //! fed through a bounded [`FrameSink`]. Relay paths await queue
@@ -858,6 +862,9 @@ struct ServerState {
     traffic_total: Arc<TrafficCounters>,
     /// TLS acceptor for control connections.
     tls_acceptor: TlsAcceptor,
+    /// mTLS required (`--tls-client-ca` configured): the acceptor
+    /// verifies a client certificate during the handshake.
+    mtls_required: bool,
 }
 
 /// Run the server until the process is stopped.
@@ -881,6 +888,21 @@ pub async fn run_server(opts: ServerOptions) -> Result<()> {
         "clients verify this fingerprint on first use, or pin it with --tls-fingerprint {}",
         identity.fingerprint
     );
+    if identity.client_auth_required {
+        tracing::info!(
+            "mTLS required: clients/operators must present a client \
+             certificate issued by the client CA {}              (--tls-client-cert / --tls-client-key); the token is still required",
+            identity
+                .client_ca_path
+                .as_ref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_default()
+        );
+    } else {
+        tracing::info!(
+            "mTLS off: no client certificate is requested              (configure --tls-client-ca to require one)"
+        );
+    }
     let listener = TcpListener::bind(opts.listen).await?;
     let state = Arc::new(ServerState {
         credentials,
@@ -891,6 +913,7 @@ pub async fn run_server(opts: ServerOptions) -> Result<()> {
         conn_limiter: Arc::new(ConnLimiter::default()),
         hub: Arc::new(Hub::new()),
         traffic_total: TrafficCounters::new(),
+        mtls_required: identity.client_auth_required,
         tls_acceptor: identity.acceptor,
     });
     tracing::info!("server listening for TLS clients on {}", opts.listen);
@@ -974,15 +997,16 @@ async fn handle_connection(stream: TcpStream, peer: SocketAddr, state: Arc<Serve
     // reaches auth, and counts toward the auth-failure limiter so
     // handshake flooding trips the same ban as token guessing. The
     // connection cap guard was already acquired before this point.
-    let tls_stream = match accept_tls(
+    let accepted = match accept_tls(
         &state.tls_acceptor,
         stream,
         peer,
         Some(stats.clone()),
+        state.mtls_required,
     )
     .await
     {
-        Ok(stream) => stream,
+        Ok(accepted) => accepted,
         Err(e) => {
             state.auth_limiter.record_failure(peer.ip());
             tracing::info!("peer {} TLS handshake rejected: {}", peer, e);
@@ -990,15 +1014,15 @@ async fn handle_connection(stream: TcpStream, peer: SocketAddr, state: Arc<Serve
         }
     };
     tracing::debug!(
-        "peer {} TLS established (ALPN {:?})",
+        "peer {} TLS established (ALPN {:?}, {})",
         peer,
-        tls_stream
-            .get_ref()
-            .1
-            .alpn_protocol()
-            .map(|p| String::from_utf8_lossy(p).into_owned())
+        accepted.alpn,
+        accepted.protocol_version.as_deref().unwrap_or("TLS")
     );
-    let (mut reader, writer) = tokio::io::split(tls_stream);
+    if let Some(fp) = accepted.client_cert_fingerprint {
+        tracing::info!("peer {} presented client certificate {}", peer, fp);
+    }
+    let (mut reader, writer) = tokio::io::split(accepted.stream);
     let (sink, mut writer_task) = spawn_writer(writer);
 
     // First frame must be an AuthRequest, within 10 seconds, small.

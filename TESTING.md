@@ -856,3 +856,122 @@ this phase.
 - Android: no APK, no device verification. Windows: cross-
   compiled only. Public-CA success path not live-tested with a
   real public certificate. No mTLS/client certificates.
+
+## P2 mTLS 阶段 · P2 mutual TLS phase (2026-12-05)
+
+设计：mTLS 可选开启、默认关。服务端 `--tls-client-ca <ca.pem>`
+（配置 `[server] tls_client_ca`）开启后，rustls
+`WebPkiClientVerifier` 强制客户端证书：无证书/错 CA/过期在握手层
+失败，token 不被处理。客户端/操作端 `--tls-client-cert` +
+`--tls-client-key`（配置 `tls_client_cert` / `tls_client_key`，必须
+成对），私钥权限标准与服务端私钥一致（Unix 过宽只警告提示
+`chmod 600`），私钥内容绝不进日志/错误。证书是第二因子，不替代
+token，双 token 角色绑定与指纹 pin/CA/公开 CA 模型不变。
+ALPN 新增 `yuanqi-shenkong/2`（保留 `/1`）：`/2` 连接上服务端在
+自身握手完成（含客户端证书验证）后发预鉴权 `ServerReady` 帧
+（类型 `0x0F`，flags + 可选 32 字节客户端证书 SHA-256），客户端
+等到并校验该帧（报告指纹必须与本地证书一致）才发 token，解决
+TLS 1.3 客户端先完成握手时 token 可能先发的问题。旧端协商 `/1`
+或无 ALPN 时行为不变；无证书连 mTLS 服务端仍被握手拒绝。证书
+相关 alert（含 rustls 对客户端证书验证失败返回的
+`DecryptError`，仅在本地配了证书时）映射为致命
+`ClientCertificateRejected`，不自动重连。`cert ca` / `cert client`
+子命令用 rcgen 生成 CA 与每台机器的证书（ECDSA P-256，拒绝覆盖，
+key 0600 / cert 0644 / 新目录 0700）。无 CRL，吊销靠轮换 CA。
+GUI 连接卡加证书/私钥路径与 mTLS 状态（区分未配置/已配置未确认/
+服务端已验证/旧服务端未报告）。安卓源码：`ClientIdentity` +
+KeyManager、ALPN `/2,/1`、`ServerReady` 等待校验、PKCS#12 经系统
+文件选择器导入 AndroidKeyStore（私钥不可导出、密码不保存）、
+连接页导入/清除/状态；manifest 仍只有 `INTERNET` 权限。
+
+Design: mTLS optional, off by default. Server `--tls-client-ca
+<ca.pem>` (config `[server] tls_client_ca`) makes rustls
+`WebPkiClientVerifier` require a client certificate: missing /
+wrong-CA / expired fails at the handshake and the token is never
+processed. Clients/operators use `--tls-client-cert` +
+`--tls-client-key` (config `tls_client_cert` / `tls_client_key`,
+must be paired); key-permission handling matches the server key
+(Unix: warn + `chmod 600` hint when too open), and key contents
+never enter logs or errors. The certificate is a second factor,
+not a token replacement; dual-token role binding and the
+pin/CA/public-CA trust model are unchanged. ALPN gains
+`yuanqi-shenkong/2` (`/1` kept): on `/2` the server sends a
+pre-auth `ServerReady` frame (type `0x0F`, flags + optional
+32-byte client-certificate SHA-256) once its side of the
+handshake — including client-certificate verification — is done,
+and the client waits for and validates it (reported fingerprint
+must match the local certificate) before sending the token, so
+TLS 1.3 client-side handshake completion can never leak the token
+early. Older peers negotiating `/1` or no ALPN behave as before;
+a cert-less peer against an mTLS server is still handshake-
+rejected. Certificate alerts (including the `DecryptError`
+rustls returns for failed client-certificate verification, mapped
+only when a certificate is configured locally) become the fatal
+`ClientCertificateRejected` — no reconnect loop. The `cert ca` /
+`cert client` subcommands generate the CA and per-machine
+certificates with rcgen (ECDSA P-256, refuse overwrite, key 0600 /
+cert 0644 / new dir 0700). No CRL; revocation is CA rotation. The
+GUI connection card gains certificate/key paths and mTLS status
+(not configured / configured-unconfirmed / server-verified / old
+server not reporting). Android source: `ClientIdentity` +
+KeyManager, ALPN `/2,/1`, `ServerReady` wait/validation, PKCS#12
+import through the system file picker into the Android KeyStore
+(non-exportable key, password never stored), Connect-tab
+import/clear/status; the manifest still declares only `INTERNET`.
+
+### 验证 · Verification (2026-12-05, this VM)
+
+- `cargo test --release --offline --workspace`: **127 passed**
+  (lib 73 incl. 27 TLS + ServerReady protocol tests, GUI 31,
+  integration 23 incl. new `tests/e2e_mtls.rs` 6). New coverage:
+  correct certificate connects with ServerReady confirmation and
+  fingerprint match; no certificate / wrong CA / expired
+  certificate rejected fatally with an actionable message; mTLS
+  off by default keeps old behaviour (incl. certificate
+  configured but server not requiring it); TOFU + mTLS (with
+  certificate confirms and connects, without one the certificate
+  error precedes any prompt); legacy ALPN `/1` with/without
+  certificate; certificate generation files/permissions/no-
+  overwrite/bad input; client-certificate config errors fail
+  before networking; `DecryptError` alert mapping with/without a
+  configured certificate; end-to-end tunnel echo + operator shell
+  with certificates, no-cert/wrong-CA operator rejection, no-cert
+  client cannot authenticate, mTLS-off regression.
+- `rustfmt --edition 2021 --check tests/common/mod.rs
+  tests/e2e_*.rs examples/bench.rs`: clean.
+  `cargo clippy --release --offline --workspace --all-targets --
+  -D warnings`: clean, zero warnings.
+- Windows GNU cross-compile
+  (`cargo build --release --offline --workspace --target
+  x86_64-pc-windows-gnu`): CLI + GUI both built clean
+  (`yuanqi-shenkong.exe`, `yuanqi-gui.exe`). Cross-compiled only,
+  not run on real Windows.
+- Localhost real-binary run (temp dir, temporary tokens, material
+  generated by the real `cert` subcommand): server with
+  `--tls-client-ca`; client with certificate forwarded an echo
+  (`echo:hello-mtls`) and logged `mTLS client certificate
+  verified`; operator with certificate ran shell
+  (`hello-from-mtls-shell`); no-certificate operator, wrong-CA
+  operator, and no-certificate client were all rejected with
+  `client certificate rejected ...` (client exit code 1, no
+  reconnect loop). Generated permissions checked: CA/client cert
+  644, keys 600.
+- Android: pure-Kotlin core compiles with standalone kotlinc
+  1.9.24 and JVM checks pass (`ServerReady` encode/decode
+  byte-identical to Rust, strict decode rejects unknown flags /
+  missing hash / trailing bytes, ALPN constants). App layer not
+  compiled against the Android SDK in this phase; no APK built,
+  no device run.
+
+### Still open after this pass
+
+- Android: no APK, no device/emulator verification; app-layer
+  compile against the Android SDK and the PKCS#12 import flow are
+  source-level only.
+- Windows: cross-compiled only, never run on real Windows.
+- Public-CA + mTLS combined live path not tested with a real
+  public certificate.
+- GUI mTLS fields/status not screenshot-verified on a live
+  desktop in this phase (unit tests + build only).
+- No CRL: revoking a client certificate means rotating the CA
+  and re-issuing, or waiting for expiry (documented).

@@ -14,6 +14,8 @@
 //! # tls_key = "privkey.pem"
 //! # tls_cert_dir = "."
 //! # tls_names = ["example.com"]
+//! # Optional mTLS: require a client certificate issued by this CA.
+//! # tls_client_ca = "ca.pem"
 //! token = "YOUR-SECRET-CLIENT-TOKEN-AT-LEAST-32-CHARS"
 //! operator_token = "YOUR-SECRET-OPERATOR-TOKEN-AT-LEAST-32"
 //! bind = "0.0.0.0"
@@ -37,6 +39,9 @@
 //! # tls_known_hosts = "known_hosts.toml"
 //! # tls_ca_cert = "ca.pem"
 //! # tls_server_name = "example.com"
+//! # Optional mTLS client certificate (both or neither):
+//! # tls_client_cert = "client-cert.pem"
+//! # tls_client_key = "client-key.pem"
 //! token = "YOUR-SECRET-CLIENT-TOKEN-AT-LEAST-32-CHARS"
 //! forward = ["8080:127.0.0.1:80", "2222:127.0.0.1:22"]
 //! enable_shell = false
@@ -45,7 +50,8 @@
 //! [operator]
 //! server = "example.com:7000"
 //! # tls_fingerprint / tls_known_hosts / tls_ca_cert /
-//! # tls_server_name work here exactly as in [client].
+//! # tls_server_name / tls_client_cert / tls_client_key work here
+//! # exactly as in [client].
 //! operator_token = "YOUR-SECRET-OPERATOR-TOKEN-AT-LEAST-32"
 //! ```
 //!
@@ -173,6 +179,10 @@ pub struct ServerSection {
     pub tls_cert_dir: Option<String>,
     /// Extra SANs (DNS names or IPs) for a generated identity.
     pub tls_names: Option<Vec<String>>,
+    /// Client CA bundle PEM. When set, mTLS is required: every
+    /// client/operator must present a certificate chaining to
+    /// this CA during the handshake. The token is still required.
+    pub tls_client_ca: Option<String>,
 }
 
 #[derive(Deserialize, Default)]
@@ -199,6 +209,12 @@ pub struct ClientSection {
     pub tls_ca_cert: Option<String>,
     /// Name to verify the server certificate against.
     pub tls_server_name: Option<String>,
+    /// mTLS client certificate chain PEM (leaf first). Must be
+    /// set together with `tls_client_key`.
+    pub tls_client_cert: Option<String>,
+    /// mTLS client private key PEM. Must be set together with
+    /// `tls_client_cert`.
+    pub tls_client_key: Option<String>,
 }
 
 /// Shared by the operator subcommands (shell, clients, ls, download,
@@ -219,6 +235,12 @@ pub struct OperatorSection {
     pub tls_ca_cert: Option<String>,
     /// Name to verify the server certificate against.
     pub tls_server_name: Option<String>,
+    /// mTLS client certificate chain PEM (leaf first). Must be
+    /// set together with `tls_client_key`.
+    pub tls_client_cert: Option<String>,
+    /// mTLS client private key PEM. Must be set together with
+    /// `tls_client_cert`.
+    pub tls_client_key: Option<String>,
 }
 
 // Manual Debug impls: config sections hold tokens, and a stray `{:?}`
@@ -255,6 +277,7 @@ impl fmt::Debug for ServerSection {
             .field("tls_key", &self.tls_key)
             .field("tls_cert_dir", &self.tls_cert_dir)
             .field("tls_names", &self.tls_names)
+            .field("tls_client_ca", &self.tls_client_ca)
             .finish()
     }
 }
@@ -277,6 +300,8 @@ impl fmt::Debug for ClientSection {
             .field("tls_known_hosts", &self.tls_known_hosts)
             .field("tls_ca_cert", &self.tls_ca_cert)
             .field("tls_server_name", &self.tls_server_name)
+            .field("tls_client_cert", &self.tls_client_cert)
+            .field("tls_client_key", &self.tls_client_key)
             .finish()
     }
 }
@@ -291,6 +316,8 @@ impl fmt::Debug for OperatorSection {
             .field("tls_known_hosts", &self.tls_known_hosts)
             .field("tls_ca_cert", &self.tls_ca_cert)
             .field("tls_server_name", &self.tls_server_name)
+            .field("tls_client_cert", &self.tls_client_cert)
+            .field("tls_client_key", &self.tls_client_key)
             .finish()
     }
 }

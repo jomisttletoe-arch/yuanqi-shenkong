@@ -47,8 +47,11 @@ socket2 = "0.6"
 # off so the aws-lc-rs provider (and its C build) stays out.
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12", "logging"] }
-# Self-signed server identity generation (ECDSA P-256 via ring).
-rcgen = { version = "0.14", default-features = false, features = ["pem", "ring"] }
+# Self-signed server identity generation and client CA / client
+# certificate issuance for mTLS (ECDSA P-256 via ring). The
+# x509-parser feature lets rcgen parse an existing CA certificate
+# when issuing client certificates (`cert client`).
+rcgen = { version = "0.14", default-features = false, features = ["pem", "ring", "x509-parser"] }
 # PEM parsing for supplied cert/key/CA files uses
 # rustls::pki_types::pem::PemObject (rustls-pemfile is unmaintained,
 # RUSTSEC-2025-0134; its successor lives in rustls-pki-types).
@@ -69,4 +72,4 @@ opt-level = 3
 # over localhost TLS. tokio and rcgen mirror the library's own
 # versions/features; neither ships in the release binaries.
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "time", "sync", "fs"] }
-rcgen = { version = "0.14", default-features = false, features = ["pem", "ring"] }
+rcgen = { version = "0.14", default-features = false, features = ["pem", "ring", "x509-parser"] }

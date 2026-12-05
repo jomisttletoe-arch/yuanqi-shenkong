@@ -1,6 +1,8 @@
 # 元启深空 (yuanqi-shenkong) — Android app
 
-Original code written for this project (Kotlin + standard Android SDK,
+Developed in-house by Yuanqi Shenkong, from the WeChat Official
+Account 元启深空. Original code written for this project (Kotlin +
+standard Android SDK,
 no exotic frameworks, no third-party services, no Cloudflare). The app
 implements the project's own wire protocol from scratch, following the
 Rust core's `src/protocol.rs` field for field, so its frames are
@@ -40,8 +42,9 @@ from this phone is not available on Android and is shown as such.
 ## TLS control channel
 
 Both server connections (tunnel client and operator) are **TLS-only**
-(TLS 1.2/1.3, SNI for DNS names, ALPN `yuanqi-shenkong/1` on
-API 29+; API 26–28 offer no ALPN and still connect). There is no
+(TLS 1.2/1.3, SNI for DNS names, ALPN `yuanqi-shenkong/2` with
+`/1` also offered on API 29+; API 26–28 offer no ALPN and still
+connect). There is no
 plaintext fallback, and **no token is sent before trust is decided**.
 Local forwarded-service sockets stay plain local TCP — that leg talks
 to a LAN service in its own protocol; the server leg of every forward
@@ -83,6 +86,28 @@ Leaf certificate expiry is enforced in every mode (an expired or
 not-yet-valid certificate cannot be approved through). Tunnel trust
 failures are fatal — the client stops with a clear state/log instead
 of retrying; ordinary network failures keep the reconnect/backoff.
+
+**Mutual TLS (optional, off by default).** When the server runs
+with `--tls-client-ca`, this app must present a client certificate
+as a second factor beside the token (the token is still required
+and still decides the role). On the Connect tab's TLS card, import
+a PKCS#12 bundle (.p12/.pfx) through the system file picker and
+enter its password (used once, never stored; no new permission —
+the picker grants access to the one chosen file). Convert the PEM
+pair from the CLI `cert` subcommand first:
+`openssl pkcs12 -export -inkey client-key.pem -in client-cert.pem -out client.p12`.
+The private key and chain move into the Android KeyStore
+(`ClientCertStore.kt`, non-exportable) and are presented through a
+`KeyManager` on both connections; the card shows subject,
+fingerprint, and expiry, and can clear the identity. On ALPN `/2`
+the core waits for the server's pre-auth `ServerReady` frame and
+validates the reported client-certificate fingerprint before
+returning, so no token is sent until the server confirms the
+handshake (including client-certificate verification); the
+connected status shows mTLS only as the server confirmed it. A
+missing/wrong-CA/expired certificate is a fatal
+`TlsClientCertificateException` with an actionable message and no
+reconnect loop.
 Certificate rotation: verify the new fingerprint out of band, use
 **忘记已保存指纹** (forget saved fingerprint) on the Connect tab
 (which also clears the expected-fingerprint field), then reconnect
@@ -121,12 +146,13 @@ android/
       Protocol.kt             #   compiles + tests on a plain JVM
       TunnelClient.kt         #   tunnel client (mirrors Rust client.rs)
       OperatorClient.kt       #   operator (mirrors Rust operator.rs)
-      Tls.kt                  #   TLS control channel: pinning/TOFU/CA trust
+      Tls.kt                  #   TLS control channel: pinning/TOFU/CA trust, mTLS
       TrafficMeter.kt         #   frame-byte counters for the traffic graph
       Tokens.kt               #   split-credential rules (min 32 chars)
       Keymap.kt               #   Android key code -> X11 keysym / Windows VK
     src/main/java/dev/yuanqi/app/     # Android UI only (Activities/Fragments)
       MainActivity.kt  SessionState.kt  TrafficGraphView.kt
+      ClientCertStore.kt      # mTLS client identity in Android KeyStore
       AnimatedLogo.kt         # in-app animated logo playback + fallback
       ConnectFragment.kt  ClientsFragment.kt  ShellFragment.kt
       FilesFragment.kt  DesktopFragment.kt
@@ -139,6 +165,20 @@ The core (`dev.yuanqi.core`) deliberately imports nothing from
 `android.*`, so it can be compiled and tested on a JVM without the
 Android SDK. The UI layer is thin: it owns the connections, drives the
 core from background threads, and posts results to the main thread.
+
+## Status (2026-12-05, mTLS phase)
+
+Mutual-TLS client support implemented in source: `ClientIdentity`
+in core `Tls.kt` (KeyManager presentation, ALPN `/2` + `/1`,
+pre-auth `ServerReady` wait/validation, fatal client-certificate
+rejection), `Frame.ServerReady` in `Protocol.kt` byte-identical to
+the Rust core, PKCS#12 import into the Android KeyStore
+(`ClientCertStore.kt`), and Connect-tab import/clear/status UI.
+Verified source-level only: the pure-Kotlin core compiles with the
+standalone kotlinc and ServerReady codec checks pass on a JVM; the
+app layer has not been compiled against the Android SDK in this
+phase, no APK was built, and nothing has run on a device. The
+manifest still declares exactly one permission (`INTERNET`).
 
 ## Status (2026-12-05, TLS phase)
 

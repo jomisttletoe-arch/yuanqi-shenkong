@@ -217,6 +217,16 @@ pub async fn spawn_client(
     server: &TestServer,
     spec: ClientSpec,
 ) -> (JoinHandle<anyhow::Result<()>>, mpsc::Receiver<ClientEvent>) {
+    spawn_client_tls(server, spec, server.pinned_tls()).await
+}
+
+/// Like [`spawn_client`], with caller-supplied TLS options (mTLS
+/// client certificate, custom CA, ...).
+pub async fn spawn_client_tls(
+    server: &TestServer,
+    spec: ClientSpec,
+    tls: ClientTlsOptions,
+) -> (JoinHandle<anyhow::Result<()>>, mpsc::Receiver<ClientEvent>) {
     let (tx, mut rx) = mpsc::channel::<ClientEvent>(64);
     let opts = ClientOptions {
         server: server.endpoint(),
@@ -228,7 +238,7 @@ pub async fn spawn_client(
         enable_shell: spec.enable_shell,
         enable_files: spec.enable_files,
         stats: None,
-        tls: server.pinned_tls(),
+        tls,
     };
     let task = tokio::spawn(run_client_with_status(opts, Some(tx)));
     let deadline = Instant::now() + WAIT;
@@ -257,6 +267,15 @@ pub async fn spawn_operator(
     operator_connect(&server.endpoint(), OPERATOR_TOKEN, server.pinned_tls())
         .await
         .expect("operator connect")
+}
+
+/// Try to connect an operator session with caller-supplied TLS
+/// options; the error is returned for rejection tests.
+pub async fn try_spawn_operator_tls(
+    server: &TestServer,
+    tls: ClientTlsOptions,
+) -> anyhow::Result<(OperatorSession, mpsc::Receiver<SessionEvent>)> {
+    operator_connect(&server.endpoint(), OPERATOR_TOKEN, tls).await
 }
 
 /// Wait for the next session event matching `pred`, skipping the

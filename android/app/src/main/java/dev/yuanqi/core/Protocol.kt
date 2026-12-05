@@ -40,6 +40,7 @@ const val FRAME_OPERATOR_HELLO = 0x0B
 const val FRAME_LIST_CLIENTS = 0x0C
 const val FRAME_CLIENTS_LIST = 0x0D
 const val FRAME_STREAM_CLOSE_WRITE = 0x0E
+const val FRAME_SERVER_READY = 0x0F
 const val FRAME_SHELL_RUN = 0x10
 const val FRAME_SHELL_OUTPUT = 0x11
 const val FRAME_SHELL_EXIT = 0x12
@@ -90,6 +91,15 @@ sealed class Frame {
     data class StreamClose(val streamId: Int) : Frame()
     /** Half-close: sender will send no more StreamData for this stream. */
     data class StreamCloseWrite(val streamId: Int) : Frame()
+    /**
+     * Server -> client, pre-auth (ALPN "yuanqi-shenkong/2" only): the
+     * server finished its side of the handshake, including client
+     * certificate (mTLS) verification. [clientCertSha256] is the
+     * SHA-256 of the verified client leaf, or null when no client
+     * certificate was presented/required. The client must wait for
+     * this frame before sending its auth token.
+     */
+    data class ServerReady(val mtlsRequired: Boolean, val clientCertSha256: ByteArray?) : Frame()
     object Ping : Frame()
     object Pong : Frame()
     data class ClientHello(val name: String) : Frame()
@@ -162,6 +172,14 @@ object FrameCodec {
             is Frame.StreamCloseWrite -> {
                 out.u8(FRAME_STREAM_CLOSE_WRITE)
                 out.u32(frame.streamId)
+            }
+            is Frame.ServerReady -> {
+                out.u8(FRAME_SERVER_READY)
+                var flags = 0
+                if (frame.mtlsRequired) flags = flags or 0x01
+                if (frame.clientCertSha256 != null) flags = flags or 0x02
+                out.u8(flags)
+                frame.clientCertSha256?.let { out.raw(it) }
             }
             is Frame.Ping -> out.u8(FRAME_PING)
             is Frame.Pong -> out.u8(FRAME_PONG)
@@ -337,6 +355,17 @@ object FrameCodec {
             }
             FRAME_STREAM_CLOSE -> Frame.StreamClose(r.u32())
             FRAME_STREAM_CLOSE_WRITE -> Frame.StreamCloseWrite(r.u32())
+            FRAME_SERVER_READY -> {
+                val flags = r.u8()
+                if (flags and 0x03.inv() != 0) {
+                    throw IOException("unknown ServerReady flags")
+                }
+                val hash = if (flags and 0x02 != 0) r.bytes(32) else null
+                if (r.restBytes().isNotEmpty()) {
+                    throw IOException("trailing bytes in ServerReady frame")
+                }
+                Frame.ServerReady(flags and 0x01 != 0, hash)
+            }
             FRAME_PING -> Frame.Ping
             FRAME_PONG -> Frame.Pong
             FRAME_CLIENT_HELLO -> Frame.ClientHello(r.str())

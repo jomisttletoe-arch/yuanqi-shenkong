@@ -193,6 +193,7 @@ class MainActivity : AppCompatActivity() {
         }
         return TlsOptions(
             pinStore = state,
+            clientIdentity = state.clientCertStore.identity(),
             expectedFingerprint = expected.ifEmpty { null },
             prompt = object : TlsTrustPrompt {
                 override fun confirmFirstUse(request: TlsPromptRequest): Boolean =
@@ -203,7 +204,8 @@ class MainActivity : AppCompatActivity() {
                 state.tlsRole = role
                 state.appendLog(
                     "TLS ${info.protocol} to ${info.endpoint} " +
-                        "(${tlsMethodLabel(info.trustMethod)}, ${info.shortFingerprint()})"
+                        "(${tlsMethodLabel(info.trustMethod)}, ${info.shortFingerprint()}" +
+                        (if (info.clientCertConfirmed) ", mTLS 已通过" else "") + ")"
                 )
                 runOnUiThread { refreshChrome() }
             }

@@ -88,6 +88,16 @@ pub struct GuiConfig {
     /// config directory).
     #[serde(default)]
     pub tls_known_hosts: String,
+    /// mTLS client certificate chain PEM path. Empty means no
+    /// client certificate is presented. Must be set together with
+    /// `tls_client_key`. Applies to both roles.
+    #[serde(default)]
+    pub tls_client_cert: String,
+    /// mTLS client private key PEM path. The file itself is never
+    /// read by the GUI settings layer beyond existence checks;
+    /// its contents never enter the settings file.
+    #[serde(default)]
+    pub tls_client_key: String,
 }
 
 /// Manual Debug: tokens must never be printable (L6).
@@ -111,6 +121,8 @@ impl std::fmt::Debug for GuiConfig {
             .field("tls_ca_cert", &self.tls_ca_cert)
             .field("tls_server_name", &self.tls_server_name)
             .field("tls_known_hosts", &self.tls_known_hosts)
+            .field("tls_client_cert", &self.tls_client_cert)
+            .field("tls_client_key", &self.tls_client_key)
             .finish()
     }
 }
@@ -165,6 +177,8 @@ impl Default for GuiConfig {
             tls_ca_cert: String::new(),
             tls_server_name: String::new(),
             tls_known_hosts: String::new(),
+            tls_client_cert: String::new(),
+            tls_client_key: String::new(),
         }
     }
 }
@@ -189,6 +203,8 @@ const KNOWN_KEYS: &[&str] = &[
     "tls_ca_cert",
     "tls_server_name",
     "tls_known_hosts",
+    "tls_client_cert",
+    "tls_client_key",
 ];
 
 /// Validated TLS settings snapshot handed to the backend for one
@@ -202,6 +218,10 @@ pub struct TlsSettings {
     pub ca_cert: Option<PathBuf>,
     pub server_name: Option<String>,
     pub known_hosts: Option<PathBuf>,
+    /// mTLS client certificate chain PEM, when configured.
+    pub client_cert: Option<PathBuf>,
+    /// mTLS client private key PEM, when configured.
+    pub client_key: Option<PathBuf>,
 }
 
 /// Parse the expected-fingerprint field: empty means no explicit
@@ -301,11 +321,39 @@ impl GuiConfig {
                 ));
             }
         }
+        let client_cert = non_empty_path(&self.tls_client_cert);
+        let client_key = non_empty_path(&self.tls_client_key);
+        match (&client_cert, &client_key) {
+            (Some(cert), Some(key)) => {
+                if !cert.is_file() {
+                    return Err(format!(
+                        "mTLS 客户端证书文件不存在 client certificate file not found: {}",
+                        cert.display()
+                    ));
+                }
+                if !key.is_file() {
+                    return Err(format!(
+                        "mTLS 客户端私钥文件不存在 client key file not found: {}",
+                        key.display()
+                    ));
+                }
+            }
+            (None, None) => {}
+            _ => {
+                return Err(
+                    "mTLS 客户端证书和私钥必须一起填（或都留空）\
+                     client certificate and key must be set together (or both empty)"
+                        .to_string(),
+                )
+            }
+        }
         Ok(TlsSettings {
             fingerprint,
             ca_cert,
             server_name: non_empty_string(&self.tls_server_name),
             known_hosts: non_empty_path(&self.tls_known_hosts),
+            client_cert,
+            client_key,
         })
     }
 
@@ -706,6 +754,8 @@ mod tests {
                 ca_cert: None,
                 server_name: None,
                 known_hosts: None,
+                client_cert: None,
+                client_key: None,
             }
         );
         let _ = std::fs::remove_dir_all(&dir);
@@ -780,6 +830,55 @@ mod tests {
         std::fs::write(&ca, "placeholder\n").unwrap();
         cfg.tls_ca_cert = ca.display().to_string();
         assert_eq!(cfg.tls_settings().unwrap().ca_cert, Some(ca));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+
+    #[test]
+    fn mtls_fields_default_empty_and_validate_together() {
+        // Old gui.toml without the mTLS keys loads empty.
+        let dir = temp_dir("mtls-old");
+        let path = dir.join("gui.toml");
+        std::fs::write(&path, "server = \"example.invalid:7000\"\n").unwrap();
+        let loaded = GuiConfig::load_from(&path);
+        assert_eq!(loaded.config.tls_client_cert, "");
+        assert_eq!(loaded.config.tls_client_key, "");
+        let settings = loaded.config.tls_settings().unwrap();
+        assert_eq!(settings.client_cert, None);
+        assert_eq!(settings.client_key, None);
+
+        // Only one of the pair is a clear error.
+        let mut cfg = GuiConfig {
+            tls_client_cert: "/tmp/client-cert.pem".to_string(),
+            ..Default::default()
+        };
+        let err = cfg.tls_settings().unwrap_err();
+        assert!(err.contains("mTLS"), "got: {}", err);
+        cfg.tls_client_cert = String::new();
+        cfg.tls_client_key = "/tmp/client-key.pem".to_string();
+        assert!(cfg.tls_settings().is_err());
+
+        // Both set but missing on disk is a clear error naming the file.
+        cfg.tls_client_cert = "/nonexistent-dir-xyz/client-cert.pem".to_string();
+        cfg.tls_client_key = "/nonexistent-dir-xyz/client-key.pem".to_string();
+        let err = cfg.tls_settings().unwrap_err();
+        assert!(err.contains("client certificate"), "got: {}", err);
+
+        // Both existing files pass through (contents are the core's job)
+        // and round-trip through save/load as known keys.
+        let cert = dir.join("client-cert.pem");
+        let key = dir.join("client-key.pem");
+        std::fs::write(&cert, "placeholder\n").unwrap();
+        std::fs::write(&key, "placeholder\n").unwrap();
+        cfg.tls_client_cert = cert.display().to_string();
+        cfg.tls_client_key = key.display().to_string();
+        let settings = cfg.tls_settings().unwrap();
+        assert_eq!(settings.client_cert, Some(cert));
+        assert_eq!(settings.client_key, Some(key));
+        cfg.save_to(&path, &toml::Table::new()).unwrap();
+        let loaded = GuiConfig::load_from(&path);
+        assert_eq!(loaded.config, cfg);
+        assert!(loaded.unknown.is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

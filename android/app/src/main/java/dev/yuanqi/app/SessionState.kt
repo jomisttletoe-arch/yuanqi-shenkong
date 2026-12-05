@@ -13,7 +13,9 @@
 // user-entered expected fingerprint are persisted per normalized
 // server endpoint (see core Tls.kt for the trust model), and the last
 // connection's TLS facts are kept for the status UI. Tokens are
-// unchanged by TLS and are never sent before trust is decided.
+// unchanged by TLS and are never sent before trust is decided. The
+// optional mTLS client identity lives in the Android KeyStore (see
+// ClientCertStore); nothing secret about it is kept here.
 
 package dev.yuanqi.app
 
@@ -176,6 +178,9 @@ class SessionState(context: Context) : TlsPinStore {
         }
         edit.apply()
     }
+
+    /** Imported mTLS client certificate (Android KeyStore backed). */
+    val clientCertStore = ClientCertStore()
 
     /** The tunnel client (this phone as a client), when started. */
     @Volatile

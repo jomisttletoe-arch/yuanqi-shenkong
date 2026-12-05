@@ -13,12 +13,15 @@
 
 package dev.yuanqi.app
 
+import android.net.Uri
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.view.LayoutInflater
 import android.view.View
 import android.view.ViewGroup
+import android.widget.EditText
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AlertDialog
 import androidx.fragment.app.Fragment
 import dev.yuanqi.app.databinding.FragmentConnectBinding
@@ -38,6 +41,19 @@ class ConnectFragment : Fragment() {
     // fingerprint under another server.
     private var loadedExpectedEndpoint: String? = null
     private var loadedExpectedValue: String = ""
+
+    // Imported mTLS client certificate facts, cached so the 1s
+    // refresh does not hit the Android KeyStore every tick.
+    private var clientCertInfo: ClientCertInfo? = null
+    private var clientCertInfoLoaded = false
+
+    // System file picker for the PKCS#12 client certificate bundle.
+    // No storage permission: the picker grants access to the one
+    // file the user chooses.
+    private val pickClientCert =
+        registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+            if (uri != null) askClientCertPassword(uri)
+        }
 
     private val handler = Handler(Looper.getMainLooper())
     private val refresher = object : Runnable {
@@ -70,6 +86,10 @@ class ConnectFragment : Fragment() {
         binding.switchFiles.isChecked = state.enableFiles
         loadExpectedFingerprint(SessionState.endpointForText(state.server))
         binding.buttonForgetFingerprint.setOnClickListener { onForgetFingerprintClicked() }
+        binding.buttonImportClientCert.setOnClickListener {
+            pickClientCert.launch(arrayOf("*/*"))
+        }
+        binding.buttonClearClientCert.setOnClickListener { onClearClientCertClicked() }
         binding.switchShell.setOnCheckedChangeListener { _, checked ->
             state.enableShell = checked
             refreshOptIns()
@@ -200,6 +220,87 @@ class ConnectFragment : Fragment() {
             .show()
     }
 
+    /**
+     * Ask for the PKCS#12 bundle password, then import on a
+     * background thread. The password is used once and wiped; it is
+     * never stored or logged.
+     */
+    private fun askClientCertPassword(uri: Uri) {
+        val input = EditText(requireContext()).apply {
+            hint = "证书文件（.p12）密码，没有密码就留空"
+            inputType = android.text.InputType.TYPE_CLASS_TEXT or
+                android.text.InputType.TYPE_TEXT_VARIATION_PASSWORD
+            importantForAutofill = View.IMPORTANT_FOR_AUTOFILL_NO
+        }
+        AlertDialog.Builder(requireContext())
+            .setTitle("导入客户端证书")
+            .setMessage(
+                "输入这个 .p12 文件的密码。导入后私钥只存在本机系统密钥库里、" +
+                    "不可导出，密码不会保存。证书是第二重身份，令牌仍然必填。"
+            )
+            .setView(input)
+            .setPositiveButton("导入") { _, _ ->
+                val password = input.text.toString().toCharArray()
+                input.text.clear()
+                importClientCert(uri, password)
+            }
+            .setNegativeButton("取消", null)
+            .show()
+    }
+
+    private fun importClientCert(uri: Uri, password: CharArray) {
+        val state = activity().state
+        Thread {
+            val result = try {
+                val stream = requireContext().contentResolver.openInputStream(uri)
+                    ?: throw IllegalArgumentException("读不到选中的文件，请重新选择")
+                stream.use { state.clientCertStore.importPkcs12(it, password) }
+            } catch (e: Exception) {
+                e
+            } finally {
+                password.fill('\u0000')
+            }
+            activity().runOnUiThread {
+                when (result) {
+                    is ClientCertInfo -> {
+                        clientCertInfo = result
+                        clientCertInfoLoaded = true
+                        state.lastError = null
+                        state.appendLog(
+                            "mTLS client certificate imported (${result.subject}, " +
+                                "expires ${result.notAfter})"
+                        )
+                    }
+                    is Exception -> {
+                        state.lastError = result.message ?: "客户端证书导入失败"
+                        state.appendLog("client certificate import failed: ${result.message}")
+                    }
+                }
+                refresh()
+            }
+        }.start()
+    }
+
+    private fun onClearClientCertClicked() {
+        val state = activity().state
+        AlertDialog.Builder(requireContext())
+            .setTitle("清除客户端证书？")
+            .setMessage(
+                "清除后本机不再出示客户端证书。服务器开启双向认证（mTLS）时，" +
+                    "连接会被拒绝，直到重新导入。令牌不受影响。"
+            )
+            .setPositiveButton("确认清除") { _, _ ->
+                if (state.clientCertStore.clear()) {
+                    state.appendLog("mTLS client certificate cleared")
+                }
+                clientCertInfo = null
+                clientCertInfoLoaded = true
+                refresh()
+            }
+            .setNegativeButton("取消", null)
+            .show()
+    }
+
     private fun refreshOptIns() {
         val state = activity().state
         binding.textOptShell.text =
@@ -290,5 +391,27 @@ class ConnectFragment : Fragment() {
         b.buttonForgetFingerprint.isEnabled =
             endpoint != null && (savedPin != null || expected.isNotEmpty() ||
                 b.editExpectedFingerprint.text.toString().isNotBlank())
+        // mTLS status: imported identity plus, when connected, what
+        // the server actually confirmed. Local configuration alone
+        // is never shown as verified.
+        if (!clientCertInfoLoaded) {
+            clientCertInfo = state.clientCertStore.info()
+            clientCertInfoLoaded = true
+        }
+        val cert = clientCertInfo
+        b.textMtlsStatus.text = when {
+            tls != null && connected && tls.clientCertConfirmed ->
+                "mTLS 双向认证已通过：服务器已验证本机客户端证书" +
+                    (tls.clientCertFingerprint?.let { "\n$it" } ?: "")
+            cert != null ->
+                "已导入客户端证书：${cert.subject}\n指纹 ${cert.fingerprint}" +
+                    "\n到期 ${cert.notAfter}。连接时出示，令牌仍然必填。"
+            tls != null && connected && tls.mtlsRequired == true ->
+                "服务器要求 mTLS 双向认证，但本机未导入客户端证书。"
+            else ->
+                "未导入客户端证书。服务器开启双向认证（--tls-client-ca）时必须导入，" +
+                    "否则连接会被拒绝、令牌不发出。"
+        }
+        b.buttonClearClientCert.isEnabled = cert != null
     }
 }

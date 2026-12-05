@@ -17,7 +17,11 @@
 //! a persistent identity (its fingerprint is logged at startup) and
 //! clients verify it by public CA, by a pinned --tls-fingerprint, by
 //! a custom --tls-ca-cert, or by confirming it once on first use
-//! (stored in the known-hosts file).
+//! (stored in the known-hosts file). Optional mutual TLS: the server
+//! can require a client certificate (--tls-client-ca) and
+//! clients/operators present one (--tls-client-cert/--tls-client-key);
+//! `cert ca` / `cert client` generate a CA and client certificates.
+//! The certificate is a second factor; the token is still required.
 //! The server multiplexes many proxied connections over it, so a machine
 //! inside a LAN can expose local services on the server's public ports.
 //! The same control connection also carries remote control: an operator
@@ -65,6 +69,15 @@ struct TlsClientArgs {
     /// the host part of --server).
     #[arg(long = "tls-server-name")]
     tls_server_name: Option<String>,
+    /// Client certificate chain PEM (leaf first) for mutual TLS,
+    /// presented when the server requires one (--tls-client-ca).
+    /// Must be given together with --tls-client-key.
+    #[arg(long = "tls-client-cert")]
+    tls_client_cert: Option<PathBuf>,
+    /// Client private key PEM (unencrypted PKCS#8, EC, or RSA)
+    /// for mutual TLS. Keep it owner-only (chmod 600).
+    #[arg(long = "tls-client-key")]
+    tls_client_key: Option<PathBuf>,
 }
 
 /// 元启深空 — self-contained intranet penetration (tunnel).
@@ -121,6 +134,15 @@ enum Command {
         /// included.
         #[arg(long = "tls-name")]
         tls_name: Vec<String>,
+        /// Client CA bundle PEM: require mutual TLS. Every client
+        /// and operator must present a client certificate issued
+        /// by this CA (--tls-client-cert/--tls-client-key) during
+        /// the handshake, or the connection is rejected before
+        /// authentication. The token is still required. Generate
+        /// a CA and client certificates with the cert subcommand.
+        /// Omit to keep mTLS off (no client certificate requested).
+        #[arg(long = "tls-client-ca")]
+        tls_client_ca: Option<PathBuf>,
     },
     /// Run as the client inside the LAN: connect out and forward ports.
     Client {
@@ -303,10 +325,58 @@ enum Command {
         #[arg(long)]
         input: Vec<String>,
     },
+    /// Generate mutual-TLS material: a client CA and client
+    /// certificates for --tls-client-ca / --tls-client-cert.
+    Cert {
+        #[command(subcommand)]
+        command: CertCommand,
+    },
     /// Internal: desktop capture/input helper process (spawned by
     /// the client so an X11 failure cannot kill the tunnel).
     #[command(hide = true)]
     DesktopHelper,
+}
+
+#[derive(Subcommand)]
+enum CertCommand {
+    /// Generate a self-signed client CA: ca.pem + ca-key.pem in
+    /// --out-dir (refuses to overwrite). Give ca.pem to the server
+    /// (--tls-client-ca); keep ca-key.pem private, preferably off
+    /// the server — it can issue accepted client certificates.
+    Ca {
+        /// Directory to write ca.pem and ca-key.pem into
+        /// (created owner-only when missing).
+        #[arg(long = "out-dir", default_value = "mtls")]
+        out_dir: PathBuf,
+        /// CA common name.
+        #[arg(long, default_value = "yuanqi-shenkong client CA")]
+        name: String,
+        /// Validity in days.
+        #[arg(long, default_value_t = 3650)]
+        days: u32,
+    },
+    /// Issue one client certificate from a client CA:
+    /// client-cert.pem + client-key.pem in --out-dir (refuses to
+    /// overwrite). Issue a separate certificate per
+    /// client/operator.
+    Client {
+        /// Client CA certificate PEM (ca.pem from `cert ca`).
+        #[arg(long = "ca-cert")]
+        ca_cert: PathBuf,
+        /// Client CA private key PEM (ca-key.pem from `cert ca`).
+        #[arg(long = "ca-key")]
+        ca_key: PathBuf,
+        /// Directory to write client-cert.pem and client-key.pem
+        /// into (created owner-only when missing).
+        #[arg(long = "out-dir", default_value = "mtls-client")]
+        out_dir: PathBuf,
+        /// Certificate common name, e.g. the machine/operator name.
+        #[arg(long)]
+        name: String,
+        /// Validity in days.
+        #[arg(long, default_value_t = 825)]
+        days: u32,
+    },
 }
 
 fn init_logging() {
@@ -384,6 +454,8 @@ fn client_tls_options(
     cfg_known_hosts: Option<&String>,
     cfg_ca_cert: Option<&String>,
     cfg_server_name: Option<&String>,
+    cfg_client_cert: Option<&String>,
+    cfg_client_key: Option<&String>,
 ) -> Result<tls::ClientTlsOptions> {
     let fingerprint = match args.tls_fingerprint.as_ref().or(cfg_fingerprint) {
         Some(text) => Some(
@@ -411,6 +483,14 @@ fn client_tls_options(
         } else {
             None
         },
+        client_cert: args
+            .tls_client_cert
+            .clone()
+            .or_else(|| cfg_client_cert.map(PathBuf::from)),
+        client_key: args
+            .tls_client_key
+            .clone()
+            .or_else(|| cfg_client_key.map(PathBuf::from)),
     })
 }
 
@@ -440,6 +520,8 @@ fn operator_auth(
         op.and_then(|o| o.tls_known_hosts.as_ref()),
         op.and_then(|o| o.tls_ca_cert.as_ref()),
         op.and_then(|o| o.tls_server_name.as_ref()),
+        op.and_then(|o| o.tls_client_cert.as_ref()),
+        op.and_then(|o| o.tls_client_key.as_ref()),
     )?;
     Ok((server, token, tls))
 }
@@ -480,6 +562,7 @@ async fn main() -> Result<()> {
             tls_key,
             tls_cert_dir,
             tls_name,
+            tls_client_ca,
         } => {
             let srv = file_cfg.as_ref().and_then(|c| c.server.as_ref());
             let listen = listen
@@ -529,6 +612,8 @@ async fn main() -> Result<()> {
                 } else {
                     srv.and_then(|s| s.tls_names.clone()).unwrap_or_default()
                 },
+                client_ca: tls_client_ca
+                    .or_else(|| srv.and_then(|s| s.tls_client_ca.clone()).map(PathBuf::from)),
             };
             tracing::info!("元启深空 server starting");
             server::run_server(server::ServerOptions {
@@ -620,6 +705,8 @@ async fn main() -> Result<()> {
                 cli_cfg.and_then(|c| c.tls_known_hosts.as_ref()),
                 cli_cfg.and_then(|c| c.tls_ca_cert.as_ref()),
                 cli_cfg.and_then(|c| c.tls_server_name.as_ref()),
+                cli_cfg.and_then(|c| c.tls_client_cert.as_ref()),
+                cli_cfg.and_then(|c| c.tls_client_key.as_ref()),
             )?;
             tracing::info!("元启深空 client starting");
             client::run_client(client::ClientOptions {
@@ -731,6 +818,54 @@ async fn main() -> Result<()> {
             println!("saved {} frame(s)", saved);
             Ok(())
         }
+        Command::Cert { command } => match command {
+            CertCommand::Ca {
+                out_dir,
+                name,
+                days,
+            } => {
+                let ca = tls::generate_client_ca(&out_dir, &name, days)?;
+                println!("client CA certificate: {}", ca.cert_path.display());
+                println!("client CA private key: {} (keep private, chmod 600)", ca.key_path.display());
+                println!("client CA fingerprint: {}", ca.fingerprint);
+                println!();
+                println!("Next steps:");
+                println!(
+                    "  server:  yuanqi-shenkong server ... --tls-client-ca {}",
+                    ca.cert_path.display()
+                );
+                println!(
+                    "  issue:   yuanqi-shenkong cert client --ca-cert {} --ca-key {} --name NAME --out-dir DIR",
+                    ca.cert_path.display(),
+                    ca.key_path.display()
+                );
+                Ok(())
+            }
+            CertCommand::Client {
+                ca_cert,
+                ca_key,
+                out_dir,
+                name,
+                days,
+            } => {
+                let issued =
+                    tls::issue_client_certificate(&ca_cert, &ca_key, &out_dir, &name, days)?;
+                println!("client certificate: {}", issued.cert_path.display());
+                println!(
+                    "client private key: {} (keep private, chmod 600)",
+                    issued.key_path.display()
+                );
+                println!("client certificate fingerprint: {}", issued.fingerprint);
+                println!();
+                println!("Use it on a client or operator command:");
+                println!(
+                    "  --tls-client-cert {} --tls-client-key {}",
+                    issued.cert_path.display(),
+                    issued.key_path.display()
+                );
+                Ok(())
+            }
+        },
         Command::DesktopHelper => desktop::run_helper(),
     }
 }

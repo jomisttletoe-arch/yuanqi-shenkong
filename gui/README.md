@@ -2,13 +2,14 @@
 
 桌面客户端：连接服务器、管理已连接客户端、跑远程命令、传文件、看远程桌面。
 纯 Rust（egui/eframe），与命令行工具共用同一份协议代码。
-出自微信公众号「元启深空」。
+由元启深空自研，出自微信公众号「元启深空」。
 
 A native desktop app for the tunnel tool: connect as a client, manage
 connected clients, run remote shell commands, transfer files, and watch
 a remote desktop. Pure Rust (egui/eframe), sharing the exact same
 protocol code as the CLI — no second implementation.
-From the WeChat official account 「元启深空」 (Yuanqi Shenkong).
+Developed in-house by Yuanqi Shenkong, from the WeChat Official
+Account 元启深空.
 
 ## 运行 / Run
 
@@ -126,15 +127,35 @@ connect — upgrade the server; there is no plaintext fallback.
   - 已保存指纹文件 Known-hosts file：留空用默认位置
     （OS 配置目录下 `yuanqi-shenkong/known_hosts.toml`），界面上会
     显示实际使用的路径。
+  - mTLS 客户端证书 Client certificate (PEM) 与客户端私钥
+    Client key (PEM)：服务端开启双向 TLS（`--tls-client-ca`）时
+    两个都要填（有浏览按钮；只填一个会报错），下次连接/启动时
+    出示。证书用命令行 `cert` 子命令生成（见 USAGE.md「双向
+    TLS」）。TLS 区会显示 mTLS 配置状态；连接成功后顶栏状态牌
+    和 TLS 区显示的状态以服务端确认为准（已验证 / 服务端未
+    要求 / 未配置），本地配了不等于已通过。证书被拒（没配、
+    CA 不对、已过期）是致命错误，不会自动重连，界面会直接
+    显示原因。证书是第二重身份，token 仍然必填。
   **TLS settings** (connection card, apply to the next
   connect/start, all optional): expected fingerprint (only that
   fingerprint is accepted; a malformed value is rejected before
   connecting; empty means first-use confirmation), CA certificate
   PEM path (strict verification, no fallback; empty means public
   roots), server name override (empty derives it from the
-  address), and known-hosts file (empty means the default
+  address), known-hosts file (empty means the default
   `yuanqi-shenkong/known_hosts.toml` in the OS config directory;
-  the effective path is shown).
+  the effective path is shown), and the mTLS client certificate
+  and client key PEM paths (both required when the server has
+  mutual TLS on via `--tls-client-ca`; only one set is an error;
+  browse buttons included). Generate certificates with the CLI
+  `cert` subcommand (see "Mutual TLS" in USAGE.md). The TLS area
+  shows the mTLS configuration status, and after connecting, the
+  header pill and TLS area show what the server confirmed
+  (verified / not required by the server / not configured) —
+  local configuration alone never counts as verified. A rejected
+  certificate (not configured, wrong CA, expired) is fatal, does
+  not auto-reconnect, and the reason is shown in the UI. The
+  certificate is a second factor; the token is still required.
 - **已保存指纹与忘记**：连接卡片显示当前服务器已保存的指纹。
   **忘记已保存指纹 Forget saved fingerprint** 会先弹窗确认——只有
   确认服务器有意更换了证书/身份（重装、轮换）时才忘记；忘记后下次

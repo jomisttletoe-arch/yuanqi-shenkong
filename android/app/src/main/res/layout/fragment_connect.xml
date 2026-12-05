@@ -169,6 +169,50 @@
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
                 android:text="只在确认服务器换了证书时才忘记。忘记后下次连接会重新核对指纹；预期指纹一栏也会一并清空。" />
+
+            <TextView
+                style="@style/YsLabel"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="mTLS 客户端证书（双向认证，可选）" />
+
+            <TextView
+                android:id="@+id/text_mtls_status"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:text="未导入客户端证书。服务器开启双向认证（--tls-client-ca）时必须导入，否则连接会被拒绝、令牌不发出。"
+                android:textColor="@color/ys_text"
+                android:textSize="14sp" />
+
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="8dp"
+                android:orientation="horizontal">
+
+                <Button
+                    android:id="@+id/button_import_client_cert"
+                    style="@style/YsButtonGhost"
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_weight="1"
+                    android:text="导入客户端证书（.p12）" />
+
+                <Button
+                    android:id="@+id/button_clear_client_cert"
+                    style="@style/YsButtonGhost"
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_marginLeft="8dp"
+                    android:layout_weight="1"
+                    android:text="清除客户端证书" />
+            </LinearLayout>
+
+            <TextView
+                style="@style/YsHint"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="证书是第二重身份，令牌仍然必填。导入后私钥只存在本机系统密钥库里、不可导出，文件密码不保存。PEM 证书先转成 .p12 再导入（方法见使用说明）。" />
         </LinearLayout>
 
         <TextView

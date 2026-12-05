@@ -5,10 +5,10 @@
 A self-contained intranet penetration (tunnel) and remote control tool, written from scratch in Rust. One binary, no Cloudflare, no third-party tunnel service, no dependency on any existing tunnel program.
 
 > 出自微信公众号「元启深空」。
-> 由元启深空团队自研。第一阶段是穿透；第二阶段是远程控制（远程 shell + 文件访问）；第三阶段是远程桌面；三个阶段均已完成。客户端↔服务端、操作端↔服务端的所有控制连接默认走 TLS 1.2/1.3 加密，没有明文模式。
+> 由元启深空自研。第一阶段是穿透；第二阶段是远程控制（远程 shell + 文件访问）；第三阶段是远程桌面；三个阶段均已完成。客户端↔服务端、操作端↔服务端的所有控制连接默认走 TLS 1.2/1.3 加密，没有明文模式。
 
 > From the WeChat Official Account 元启深空.
-> Self-developed by the 元启深空 team. Phase 1 is the tunnel; phase 2 is remote control (remote shell + file access); phase 3 is remote desktop. All three phases are done. Every client↔server and operator↔server control connection uses TLS 1.2/1.3 by default; there is no plaintext mode.
+> Developed in-house by Yuanqi Shenkong. Phase 1 is the tunnel; phase 2 is remote control (remote shell + file access); phase 3 is remote desktop. All three phases are done. Every client↔server and operator↔server control connection uses TLS 1.2/1.3 by default; there is no plaintext mode.
 
 详细使用说明见 [USAGE.md](USAGE.md)（中英双语）：搭建、客户端、操作端、图形界面、安卓应用、安全说明与故障排查。
 
@@ -22,7 +22,7 @@ For the detailed usage guide, see [USAGE.md](USAGE.md) (Chinese + English): setu
 - 凭证是分开的：客户端用**客户端 token**（服务端 `--token`），操作端用**操作端 token**（服务端 `--operator-token`），两个 token 必须不同。角色由出示的是哪个 token 决定——拿客户端 token 以操作端身份连接会被拒绝，反之亦然。服务端没配置操作端 token 时，操作端一律连不上（安全默认）。控制连接断开后，客户端会按退避策略重连并重新注册转发。
 - **远程控制**走同一条控制连接：操作端（`shell` / `clients` / `ls` / `download` / `upload` / `desktop`）用操作端 token 连接服务端，按名称、id 或对端地址选中一台已连接的客户端，服务端把请求路由给该客户端并把应答传回。只有一台客户端在线时可以省略 `--client`；多于一台时必须显式写 `--client`，否则命令会报错并列出在线客户端。见下文。
 - 客户端的远程 shell、文件访问、远程桌面默认全部关闭，分别用 `--enable-shell`、`--enable-files`、`--desktop` 显式开启。没开启的功能被请求时，客户端会立即明确拒绝并说明原因，操作端不会干等。
-- **控制连接一律 TLS**：客户端↔服务端、操作端↔服务端都走 TLS 1.2/1.3（支持时协商 ALPN `yuanqi-shenkong/1`），默认开启、没有明文模式也没有明文回退。**这是破坏性变更**：旧版明文客户端/操作端连不上新版服务端，新版也连不上旧版明文服务端，升级时所有端一起升。服务端身份靠证书指纹固定（pinning）或 CA 校验确认，token 仍然必填——TLS 负责加密和确认服务端身份，不替代 token。细节见下文「TLS 与首次连接」。
+- **控制连接一律 TLS**：客户端↔服务端、操作端↔服务端都走 TLS 1.2/1.3（支持时协商 ALPN `yuanqi-shenkong/2`，旧端用 `/1`），默认开启、没有明文模式也没有明文回退。**这是破坏性变更**：旧版明文客户端/操作端连不上新版服务端，新版也连不上旧版明文服务端，升级时所有端一起升。服务端身份靠证书指纹固定（pinning）或 CA 校验确认，token 仍然必填——TLS 负责加密和确认服务端身份，不替代 token。还可可选开启双向 TLS（mTLS，默认关）：服务端要求每台客户端/操作端出示客户端证书，作为 token 之外的第二重身份。细节见下文「TLS 与首次连接」。
 
 - **Server** runs on a machine with a public address. It listens for client control connections and exposes forwarded ports.
 - **Client** runs on a machine inside a LAN. It opens one persistent control connection to the server and registers its port forwards.
@@ -30,7 +30,7 @@ For the detailed usage guide, see [USAGE.md](USAGE.md) (Chinese + English): setu
 - Credentials are split: clients present the **client token** (server `--token`), operators present the **operator token** (server `--operator-token`), and the two must differ. The role is bound to which token matched — connecting as an operator with the client token is rejected, and vice versa. If the server has no operator token configured, operators cannot connect at all (the secure default). If the control connection drops, the client reconnects with backoff and re-registers its forwards.
 - **Remote control** rides the same control connection: an operator (`shell` / `clients` / `ls` / `download` / `upload` / `desktop`) connects to the server with the operator token, picks a connected client by name, id, or peer address, and the server routes the request to that client and relays the answer back. `--client` may be omitted only when exactly one client is connected; with more than one, it is required and the command otherwise fails listing the connected clients. See below.
 - Remote shell, file access, and remote desktop on the client are all off by default and are opted into separately with `--enable-shell`, `--enable-files`, and `--desktop`. A request for a disabled feature is refused immediately with a reason; the operator never hangs waiting.
-- **Control connections are always TLS**: client↔server and operator↔server both use TLS 1.2/1.3 (negotiating ALPN `yuanqi-shenkong/1` where supported), on by default, with no plaintext mode and no plaintext fallback. **This is a breaking change**: old plaintext clients/operators cannot connect to a new server, and new peers cannot connect to an old plaintext server — upgrade every end together. The server's identity is confirmed by certificate-fingerprint pinning or CA verification, and the token is still required — TLS encrypts and authenticates the server; it does not replace the token. See "TLS and First Connection" below.
+- **Control connections are always TLS**: client↔server and operator↔server both use TLS 1.2/1.3 (negotiating ALPN `yuanqi-shenkong/2` where supported, `/1` for older peers), on by default, with no plaintext mode and no plaintext fallback. **This is a breaking change**: old plaintext clients/operators cannot connect to a new server, and new peers cannot connect to an old plaintext server — upgrade every end together. The server's identity is confirmed by certificate-fingerprint pinning or CA verification, and the token is still required — TLS encrypts and authenticates the server; it does not replace the token. Mutual TLS (mTLS) can optionally be turned on (off by default): the server then requires every client/operator to present a client certificate as a second factor beside the token. See "TLS and First Connection" below.
 
 ## 快速开始 · Quick Start
 
@@ -103,6 +103,7 @@ allow_privileged_ports = false  # true allows remote ports below 1024
 # tls_key = "path/to/key.pem"    # optional unencrypted PKCS8/EC/RSA key; needs tls_cert too
 # tls_cert_dir = "path/to/dir"   # optional dir for the generated identity (default: working dir)
 # tls_names = ["YOUR-DOMAIN"]    # optional extra SAN names for the generated certificate
+# tls_client_ca = "path/to/ca.pem"  # optional mTLS: require client certs from this CA (default off)
 
 # client.toml
 [client]
@@ -117,6 +118,8 @@ enable_files = false      # remote file access opt-in (default off)
 # tls_known_hosts = "path/to/known_hosts.toml"  # optional pinned-fingerprint store
 # tls_ca_cert = "path/to/ca.pem"  # optional custom CA (strict chain + hostname, no TOFU)
 # tls_server_name = "YOUR-DOMAIN" # optional name checked against the certificate
+# tls_client_cert = "path/to/client-cert.pem" # optional mTLS client cert chain; needs tls_client_key
+# tls_client_key = "path/to/client-key.pem"   # optional mTLS client key (chmod 600); needs tls_client_cert
 
 # operator.toml
 [operator]
@@ -126,6 +129,8 @@ operator_token = "YOUR-OPERATOR-TOKEN"
 # tls_known_hosts = "path/to/known_hosts.toml"  # optional pinned-fingerprint store
 # tls_ca_cert = "path/to/ca.pem"  # optional custom CA (strict chain + hostname, no TOFU)
 # tls_server_name = "YOUR-DOMAIN" # optional name checked against the certificate
+# tls_client_cert = "path/to/client-cert.pem" # optional mTLS client cert chain; needs tls_client_key
+# tls_client_key = "path/to/client-key.pem"   # optional mTLS client key (chmod 600); needs tls_client_cert
 ```
 
 配置文件里有 token：在 Unix 上，如果配置文件能被组或其他用户读到，程序会大声警告；请把权限收紧到仅本人可读（`chmod 600 server.toml`）。
@@ -184,9 +189,9 @@ Logs are one line per event (connection open/close, auth, forward status). Logs 
 
 ## TLS 与首次连接 · TLS and First Connection
 
-所有控制连接（客户端↔服务端、操作端↔服务端）都走 TLS 1.2/1.3，支持时协商 ALPN `yuanqi-shenkong/1`。TLS 默认开启，没有明文模式、没有明文回退：旧版明文端连不上新版服务端，新版端也连不上旧版明文服务端，升级必须所有端一起升。token 仍然必填；TLS 加密流量并确认服务端身份，不替代 token。本工具不做双向 TLS（没有客户端证书），客户端/操作端身份仍由 token 决定。
+所有控制连接（客户端↔服务端、操作端↔服务端）都走 TLS 1.2/1.3，支持时协商 ALPN `yuanqi-shenkong/2`（旧端协商 `/1`，无 ALPN 的旧安卓也能连）。TLS 默认开启，没有明文模式、没有明文回退：旧版明文端连不上新版服务端，新版端也连不上旧版明文服务端，升级必须所有端一起升。token 仍然必填；TLS 加密流量并确认服务端身份，不替代 token。双向 TLS（mTLS）可选开启、默认关：开启后客户端/操作端还要出示客户端证书，证书是第二重身份，不替代 token，角色仍由 token 决定（见下文「双向 TLS」）。
 
-Every control connection (client↔server and operator↔server) uses TLS 1.2/1.3, negotiating ALPN `yuanqi-shenkong/1` where supported. TLS is on by default with no plaintext mode and no plaintext fallback: old plaintext peers cannot connect to a new server, and new peers cannot connect to an old plaintext server — upgrade every end together. The token is still required; TLS encrypts the traffic and authenticates the server, it does not replace the token. There is no mutual TLS (no client certificates); client/operator identity is still decided by the token.
+Every control connection (client↔server and operator↔server) uses TLS 1.2/1.3, negotiating ALPN `yuanqi-shenkong/2` where supported (`/1` for older peers; older Android without ALPN still connects). TLS is on by default with no plaintext mode and no plaintext fallback: old plaintext peers cannot connect to a new server, and new peers cannot connect to an old plaintext server — upgrade every end together. The token is still required; TLS encrypts the traffic and authenticates the server, it does not replace the token. Mutual TLS (mTLS) is optional and off by default: when on, clients/operators must also present a client certificate — a second factor that does not replace the token, and the role is still decided by the token (see "Mutual TLS" below).
 
 ### 服务端身份 · Server Identity
 
@@ -201,26 +206,30 @@ Server TLS options (config keys `tls_cert` / `tls_key` / `tls_cert_dir` / `tls_n
 - `--tls-cert` + `--tls-key`：用自己的证书，比如 CA 签发的域名证书。证书是 PEM 链（叶子证书在最前），私钥是未加密的 PKCS8/EC/RSA PEM。两个必须一起给，只给一个会报错。也可以给自己生成的自签名证书+私钥。
 - `--tls-cert-dir`：自动生成身份的存放目录（默认当前工作目录）。
 - `--tls-name`（可重复）：给自动生成的证书加额外的 SAN 名称。生成证书的 SAN 固定包含 `localhost`、`127.0.0.1`、`::1` 和监听 IP，再加上这里给的名字。
+- `--tls-client-ca`（配置文件 `tls_client_ca`）：开启双向 TLS。给了这个 CA 文件后，每台客户端和每个操作端都必须在握手时出示该 CA 签发的客户端证书，否则在鉴权前就被拒绝、token 不会被处理。不给则 mTLS 关闭、行为与以前完全一致。生成 CA 和证书见下文「双向 TLS」。
 
 - `--tls-cert` + `--tls-key`: bring your own certificate, e.g. a CA-issued domain certificate. The certificate is a PEM chain (leaf first); the key is an unencrypted PKCS8/EC/RSA PEM. Both must be given together — only one is an error. A supplied self-signed certificate + key works too.
 - `--tls-cert-dir`: where the generated identity lives (default: the working directory).
 - `--tls-name` (repeatable): extra SAN names for the generated certificate. Its SANs always include `localhost`, `127.0.0.1`, `::1`, and the listen IP, plus any names given here.
+- `--tls-client-ca` (config `tls_client_ca`): turn on mutual TLS. With this CA file set, every client and operator must present a client certificate issued by that CA during the handshake, or the connection is rejected before authentication and the token is never processed. Omit it and mTLS stays off, behaviour exactly as before. See "Mutual TLS" below for generating the CA and certificates.
 
 ### 客户端/操作端如何信任服务端 · How Clients and Operators Trust the Server
 
-客户端和操作端共用同一套 TLS 参数（配置文件对应 `tls_fingerprint` / `tls_known_hosts` / `tls_ca_cert` / `tls_server_name`）：
+客户端和操作端共用同一套 TLS 参数（配置文件对应 `tls_fingerprint` / `tls_known_hosts` / `tls_ca_cert` / `tls_server_name` / `tls_client_cert` / `tls_client_key`）：
 
-Clients and operators share the same TLS options (config keys `tls_fingerprint` / `tls_known_hosts` / `tls_ca_cert` / `tls_server_name`):
+Clients and operators share the same TLS options (config keys `tls_fingerprint` / `tls_known_hosts` / `tls_ca_cert` / `tls_server_name` / `tls_client_cert` / `tls_client_key`):
 
 - `--tls-fingerprint`：预期的服务端证书 SHA256 指纹。给了就必须精确匹配，否则在发送 token 之前直接失败。如果它和已保存的 pin 不一致，同样直接失败——不会悄悄改信新指纹。
 - `--tls-known-hosts`：保存已确认指纹（pin）的文件。默认在操作系统配置目录的 `yuanqi-shenkong/known_hosts.toml`，按服务端地址 `host:port` 分条，权限 0600。
 - `--tls-ca-cert`：自定义 CA 证书。给了就严格校验证书链和主机名，校验不过直接失败，不会退回首次确认（TOFU）流程。
 - `--tls-server-name`：校验时用的服务器名（证书 SAN 要覆盖它）；不写则用连接地址里的主机名。服务端证书是给域名签的、你却用 IP 连接时，用这个参数填域名。
+- `--tls-client-cert` + `--tls-client-key`：mTLS 客户端证书链（叶子在前）和私钥（未加密 PKCS8/EC/RSA PEM），必须一起给。服务端开启 `--tls-client-ca` 时必填；私钥请设为仅本人可读（`chmod 600`），权限过宽时程序会警告。私钥内容绝不进日志。
 
 - `--tls-fingerprint`: the expected server certificate SHA256 fingerprint. If given, it must match exactly or the connection fails before any token is sent. If it differs from a stored pin, that also fails hard — trust never silently moves to a new fingerprint.
 - `--tls-known-hosts`: the file storing confirmed fingerprints (pins). Default: `yuanqi-shenkong/known_hosts.toml` in the OS config directory, keyed by endpoint `host:port`, mode 0600.
 - `--tls-ca-cert`: a custom CA certificate. If given, chain and hostname are verified strictly; failure is final, with no fallback to the first-use confirmation (TOFU) flow.
 - `--tls-server-name`: the server name checked against the certificate SANs; defaults to the host in the connect address. Use it when the certificate was issued for a domain but you connect by IP.
+- `--tls-client-cert` + `--tls-client-key`: the mTLS client certificate chain (leaf first) and private key (unencrypted PKCS8/EC/RSA PEM); both must be given together. Required when the server runs with `--tls-client-ca`. Keep the key owner-only (`chmod 600`); the program warns when it is readable by others. Key contents never enter the logs.
 
 信任流程，逐条说清：
 
@@ -242,10 +251,46 @@ The trust flow, exactly:
 6. Fingerprint mismatch against a stored pin: connection refused, with no "connect anyway" option. First verify out of band whether the server really changed certificates (reinstall, regenerated identity, and CA-certificate swaps all change it). Once rotation is confirmed legitimate, deliberately delete the old pin (GUI/Android have a forget-saved-fingerprint button; on the CLI, remove the entry from the known-hosts file), then reconnect and confirm, or update the `--tls-fingerprint` value.
 7. An expired certificate is always refused, even if its fingerprint matches the pin exactly. Check both system clocks first, then replace the certificate.
 
-图形界面里，连接卡会显示 TLS 状态、完整指纹和信任方式（pin / CA），设置里有预期指纹、CA 证书路径、服务器名和 known-hosts 路径，保存过的指纹旁有忘记按钮；首次连接弹确认框，指纹不一致时只弹警告、只能关闭。安卓连接页同样有 TLS 卡：状态、完整指纹、预期指纹、已保存指纹和忘记按钮，首次连接弹窗确认，指纹不一致只能关闭，CA 校验通过则自动连接。
+图形界面里，连接卡会显示 TLS 状态、完整指纹和信任方式（pin / CA），设置里有预期指纹、CA 证书路径、服务器名、known-hosts 路径和 mTLS 客户端证书/私钥路径，保存过的指纹旁有忘记按钮；首次连接弹确认框，指纹不一致时只弹警告、只能关闭；连接后还会显示 mTLS 是否已通过服务端验证。安卓连接页同样有 TLS 卡：状态、完整指纹、预期指纹、已保存指纹、忘记按钮和 mTLS 客户端证书导入/清除，首次连接弹窗确认，指纹不一致只能关闭，CA 校验通过则自动连接。
 
-In the GUI, the connection card shows TLS status, the full fingerprint, and the trust method (pin / CA); settings hold the expected fingerprint, CA certificate path, server name, and known-hosts path, with a forget button next to the saved fingerprint. First connection pops a confirmation modal; a mismatch shows a close-only warning. The Android Connect tab likewise has a TLS card — status, full fingerprint, expected fingerprint, saved fingerprint, and a forget button — with a first-connect confirmation dialog, a close-only mismatch warning, and automatic connection when CA verification passes.
+In the GUI, the connection card shows TLS status, the full fingerprint, and the trust method (pin / CA); settings hold the expected fingerprint, CA certificate path, server name, known-hosts path, and the mTLS client certificate/key paths, with a forget button next to the saved fingerprint. First connection pops a confirmation modal; a mismatch shows a close-only warning; once connected it also shows whether mTLS was verified by the server. The Android Connect tab likewise has a TLS card — status, full fingerprint, expected fingerprint, saved fingerprint, a forget button, and mTLS client-certificate import/clear — with a first-connect confirmation dialog, a close-only mismatch warning, and automatic connection when CA verification passes.
 
+
+
+### 双向 TLS（mTLS，可选，默认关）· Mutual TLS (mTLS, Optional, Off by Default)
+
+默认情况下只有服务端出示证书，客户端/操作端靠 token 证明身份。给服务端加上 `--tls-client-ca` 后开启双向 TLS：每台客户端和每个操作端还必须在 TLS 握手时出示一张由该 CA 签发的客户端证书。没有证书、证书不是这个 CA 签的、或者证书已过期，连接在握手层就被拒绝，token 不会被处理、也不会发出（新端协商 ALPN `yuanqi-shenkong/2`，等服务端确认握手完成才发 token；旧端协商 `/1` 或无 ALPN 时行为不变，只是会被握手拒绝）。证书是第二重身份，不替代 token：token 仍然必填，客户端/操作端角色仍由出示的是哪个 token 决定，服务端指纹 pin / CA 校验也照旧。mTLS 关闭时（不给 `--tls-client-ca`）行为与以前完全一致，不要求也不检查客户端证书；这时客户端配了证书也能正常连，只是服务端不会验证它。
+
+By default only the server presents a certificate, and clients/operators prove who they are with the token. Adding `--tls-client-ca` to the server turns on mutual TLS: every client and operator must also present a client certificate issued by that CA during the TLS handshake. No certificate, a certificate from a different CA, or an expired certificate is rejected at the handshake layer — the token is never processed and never sent (new peers negotiate ALPN `yuanqi-shenkong/2` and wait for the server to confirm the handshake before sending the token; older peers negotiating `/1` or no ALPN behave as before and are simply rejected by the handshake). The certificate is a second factor, not a token replacement: the token is still required, the client/operator role is still decided by which token matched, and server fingerprint pinning / CA verification work exactly as before. With mTLS off (no `--tls-client-ca`) behaviour is exactly as before — no client certificate is requested or checked; a client that has one configured still connects, the server just does not verify it.
+
+生成 CA 和每台机器的证书（用自带 `cert` 子命令，不用装别的工具）：
+
+Generate the CA and one certificate per machine (built-in `cert` subcommand, nothing else to install):
+
+```sh
+# 1) 生成客户端 CA：mtls/ca.pem + mtls/ca-key.pem（拒绝覆盖已有文件）
+# 1) Generate the client CA: mtls/ca.pem + mtls/ca-key.pem (refuses to overwrite)
+yuanqi-shenkong cert ca --out-dir mtls
+
+# 2) 每台客户端/操作端各签一张（名字写机器名，方便认）
+# 2) Issue one certificate per client/operator (name it after the machine)
+yuanqi-shenkong cert client --ca-cert mtls/ca.pem --ca-key mtls/ca-key.pem \
+  --name my-laptop --out-dir mtls-my-laptop
+yuanqi-shenkong cert client --ca-cert mtls/ca.pem --ca-key mtls/ca-key.pem \
+  --name my-operator --out-dir mtls-my-operator
+```
+
+- 服务端只需要 `ca.pem`：`yuanqi-shenkong server ... --tls-client-ca mtls/ca.pem`（配置文件 `[server] tls_client_ca`）。`ca-key.pem` 是签发钥匙，能签出被服务端接受的证书，务必私密保存、最好不要放在服务端上；丢了就重建 CA 并给所有机器重发证书。
+- 每台机器拿到自己的 `client-cert.pem`（证书链）和 `client-key.pem`（私钥，权限 0600），连接时加 `--tls-client-cert client-cert.pem --tls-client-key client-key.pem`（配置文件 `[client]` / `[operator]` 的 `tls_client_cert` / `tls_client_key`）。图形界面在连接卡的 TLS 区填这两个路径；安卓在连接页导入 `.p12` 文件（PEM 先转：`openssl pkcs12 -export -inkey client-key.pem -in client-cert.pem -out client.p12`），私钥进系统密钥库、不可导出，文件密码不保存。
+- 每台机器单独一张证书，不要共用：哪台丢了只影响哪台。当前没有吊销列表（CRL）：要吊销某张证书，换一个新 CA、给其余机器重发、服务端换上新 `ca.pem`；或者等它过期。证书有效期默认客户端 825 天（`--days` 可改），签发时想清楚。
+- 开启 mTLS 后，所有客户端和操作端都必须有证书，包括图形界面和安卓；没证书的旧端连不上，这是预期行为。服务端启动日志会写明 mTLS 开/关，连接日志会记录已验证的客户端证书指纹（公开信息）；客户端/操作端连接后显示的 mTLS 状态以服务端确认为准，不是本地配了就算通过。
+- 证书被拒时错误信息会直接说清是客户端证书问题（没导入、CA 不对或已过期），且是致命错误、不会自动重连空转；处理好证书再连。
+
+- The server needs only `ca.pem`: `yuanqi-shenkong server ... --tls-client-ca mtls/ca.pem` (config `[server] tls_client_ca`). `ca-key.pem` is the issuing key — it can mint certificates the server accepts — so keep it private and preferably off the server; if it is lost, create a new CA and re-issue every machine's certificate.
+- Each machine gets its own `client-cert.pem` (chain) and `client-key.pem` (private key, mode 0600) and connects with `--tls-client-cert client-cert.pem --tls-client-key client-key.pem` (config `tls_client_cert` / `tls_client_key` in `[client]` / `[operator]`). In the GUI, fill both paths in the connection card's TLS area; on Android, import a `.p12` file on the Connect tab (convert the PEM pair first: `openssl pkcs12 -export -inkey client-key.pem -in client-cert.pem -out client.p12`) — the key goes into the system key store, non-exportable, and the file password is not stored.
+- Issue a separate certificate per machine; never share one, so losing one machine only affects that machine. There is no revocation list (CRL) yet: to revoke a certificate, create a new CA, re-issue the remaining machines, and point the server at the new `ca.pem` — or wait for it to expire. Client certificates default to 825 days (`--days` to change); choose deliberately.
+- Once mTLS is on, every client and operator needs a certificate, GUI and Android included; older peers without one cannot connect, and that is expected. The server startup log states whether mTLS is on or off, and connection logs record the verified client-certificate fingerprint (public information). The mTLS status clients/operators show after connecting is what the server confirmed, not merely what is configured locally.
+- A rejected certificate produces an error that says so plainly (not imported, wrong CA, or expired) and is fatal — no reconnect loop. Fix the certificate, then connect again.
 
 ## 远程控制（第二阶段）· Remote Control (Phase 2)
 
@@ -432,18 +477,20 @@ These limits are built in; the behaviour you may notice:
 - **第二阶段（已完成）：**远程 shell（Windows：cmd / PowerShell；Linux：sh）与文件访问（列目录 / 下载 / 上传），走同一条控制连接，带超时、输出上限、SHA-256 校验和受限文件根目录；两者在客户端默认关闭，分别用 `--enable-shell` / `--enable-files` 开启。
 - **第三阶段（已完成）：**远程桌面——看屏幕加键盘鼠标（见上文）。
 - **TLS（已完成）：**所有控制连接 TLS 1.2/1.3，服务端自签名身份自动生成并持久化，客户端/操作端指纹 pinning 首次确认，支持 CA 证书与自定义 CA；无明文模式，旧版明文端不兼容（见「TLS 与首次连接」）。
+- **双向 TLS（已完成，可选默认关）：**服务端 `--tls-client-ca` 要求客户端证书，`cert` 子命令生成 CA 与每台机器的证书，证书与 token 双重要求（见「双向 TLS」）。
 
 - **Phase 1 (done):** TCP port forwarding, token auth, auto-reconnect, multiple forwards, concurrent connections.
 - **Phase 2 (done):** remote shell (Windows: cmd / PowerShell; Linux: sh) and file access (list / download / upload) over the same control channel, with timeouts, output caps, SHA-256 verification, and a confined file root; both are off by default on the client and opted into with `--enable-shell` / `--enable-files`.
 - **Phase 3 (done):** remote desktop — screen viewing plus keyboard and mouse (see above).
 - **TLS (done):** TLS 1.2/1.3 on every control connection, a generated persistent self-signed server identity, fingerprint pinning with first-use confirmation on clients/operators, and support for CA-issued certificates and custom CAs; no plaintext mode, and old plaintext peers are incompatible (see "TLS and First Connection").
+- **Mutual TLS (done, optional, off by default):** server `--tls-client-ca` requires client certificates, the `cert` subcommand generates the CA and per-machine certificates, and certificate + token are both required (see "Mutual TLS").
 
 ## 安全说明 · Security Notes
 
 - **操作端 token 权限很大：拿到它的人可以在每一台已连接且开启了对应功能的客户端上执行命令、移动文件、看屏幕。**把两个 token 都当 root 密码对待：至少 32 字符、随机生成、互不相同、不分享、不提交、泄露就轮换。客户端 token 只够让一台机器作为隧道客户端连上来，不能拿来当操作端用；只转发端口的客户端如果没开 `--enable-shell` / `--enable-files` / `--desktop`，操作端对它什么远程功能都用不了。
 - 服务端没配置操作端 token 时操作端连不上；不需要远程控制就别配。需要更细的隔离时，用 `[server.client_tokens]` 给每台客户端独立 token（共享客户端 token 随之失效），用 `[server.client_ports]` 限定每台客户端能注册的远程端口；特权远程端口（小于 1024）默认拒绝。
 - 鉴权失败有限速和临时 IP 封禁，连接数有上限，但这只是减速带，不是替代强 token 的理由。
-- 控制连接走 TLS 1.2/1.3 加密，服务端身份由指纹 pin 或 CA 校验确认，token 仍然必填。首次连接确认指纹时，务必和服务端启动日志逐字核对——随手点确认等于把信任交给中间人。指纹不一致时没有「仍然连接」，先带外核实是不是正常轮换。服务端私钥（`yuanqi-server-key.pem`）绝不分享、不提交；证书过期会被拒绝，哪怕 pin 对得上。TLS 不替代防火墙和访问控制：控制端口仍建议只对需要连接的来源开放。
+- 控制连接走 TLS 1.2/1.3 加密，服务端身份由指纹 pin 或 CA 校验确认，token 仍然必填。首次连接确认指纹时，务必和服务端启动日志逐字核对——随手点确认等于把信任交给中间人。指纹不一致时没有「仍然连接」，先带外核实是不是正常轮换。服务端私钥（`yuanqi-server-key.pem`）绝不分享、不提交；证书过期会被拒绝，哪怕 pin 对得上。开启 mTLS 后，CA 私钥（`ca-key.pem`）和每台机器的客户端私钥同样绝不分享、不提交，CA 私钥最好不放服务端；客户端证书没有吊销列表，吊销靠换 CA 重发。TLS 不替代防火墙和访问控制：控制端口仍建议只对需要连接的来源开放。
 - 转发出来的公网端口暴露的是本地服务本身：那个服务自己的协议（比如明文 HTTP）不会因为隧道加密而变安全，公网访问者到服务端这一段、以及客户端到本地服务这一段本地 TCP，都是服务自身协议的明文或密文，隧道只加密客户端↔服务端这一段。本地服务该上 HTTPS、该设密码的，照样要做。
 - token 优先用环境变量（`YUANQI_TOKEN` / `YUANQI_OPERATOR_TOKEN`）或配置文件传，少写在命令行里（命令行参数对同机其他用户可能可见）。配置文件在 Unix 上请设为仅本人可读（`chmod 600`），组/其他用户可读时程序会警告。绝不要把真实的 token、密钥或服务器地址提交到本仓库。
 - 日志不记录 token、shell 命令文本、文件内容或桌面帧内容；客户端名、文件名进日志前会清洗控制字符。
@@ -452,7 +499,7 @@ These limits are built in; the behaviour you may notice:
 - **The operator token is powerful: anyone holding it can run commands, move files, and watch the screen on every connected client that has the matching feature enabled.** Treat both tokens like root passwords: at least 32 characters, randomly generated, different from each other, never shared, never committed, rotated when they leak. The client token only lets a machine connect as a tunnel client; it cannot be used as an operator credential. A forwarding-only client that never enabled `--enable-shell` / `--enable-files` / `--desktop` exposes no remote-control surface to operators at all.
 - With no operator token configured on the server, operators cannot connect; do not configure one if you do not need remote control. For finer isolation, give each client its own token via `[server.client_tokens]` (the shared client token then stops working) and restrict registerable remote ports via `[server.client_ports]`; privileged remote ports (below 1024) are refused by default.
 - Auth failures are rate-limited with temporary IP bans and connection counts are capped, but that is a speed bump, not a substitute for strong tokens.
-- Control connections are encrypted with TLS 1.2/1.3, the server's identity is confirmed by fingerprint pin or CA verification, and the token is still required. When confirming a fingerprint on first connection, compare it character by character with the server's startup log — confirming blindly hands your trust to a man in the middle. A fingerprint mismatch has no "connect anyway"; verify out of band that it is a legitimate rotation first. Never share or commit the server private key (`yuanqi-server-key.pem`); an expired certificate is refused even when the pin matches. TLS does not replace a firewall and access controls: still expose the control port only to sources that need it.
+- Control connections are encrypted with TLS 1.2/1.3, the server's identity is confirmed by fingerprint pin or CA verification, and the token is still required. When confirming a fingerprint on first connection, compare it character by character with the server's startup log — confirming blindly hands your trust to a man in the middle. A fingerprint mismatch has no "connect anyway"; verify out of band that it is a legitimate rotation first. Never share or commit the server private key (`yuanqi-server-key.pem`); an expired certificate is refused even when the pin matches. With mTLS on, the CA private key (`ca-key.pem`) and each machine's client key get the same treatment — never shared, never committed, CA key preferably off the server — and with no revocation list, revoking means rotating the CA and re-issuing. TLS does not replace a firewall and access controls: still expose the control port only to sources that need it.
 - A forwarded public port exposes the local service itself: that service's own protocol (plain HTTP, say) does not become secure because the tunnel is encrypted. The public-visitor-to-server leg and the client-to-local-service leg (plain local TCP) carry whatever the service's own protocol is; the tunnel encrypts only the client↔server leg. If the local service needs HTTPS or a password, it still does.
 - Prefer passing tokens via the environment (`YUANQI_TOKEN` / `YUANQI_OPERATOR_TOKEN`) or a config file rather than the command line (command-line arguments may be visible to other users on the same machine). On Unix, keep config files owner-only (`chmod 600`); the program warns if they are group- or world-readable. Never commit a real token, key, or server address to this repository.
 - Logs never contain tokens, shell command text, file contents, or desktop frame contents; client names and file names are sanitized of control characters before logging.

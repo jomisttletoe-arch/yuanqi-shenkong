@@ -46,6 +46,7 @@ fn max_frame_size_for(ty: u8) -> usize {
         FRAME_DESKTOP_FRAME => MAX_FRAME_SIZE,
         FRAME_FILE_LIST_RESULT | FRAME_CLIENTS_LIST => 4 * 1024 * 1024,
         FRAME_AUTH_RESPONSE
+        | FRAME_SERVER_READY
         | FRAME_REGISTER_FORWARD
         | FRAME_FORWARD_ACK
         | FRAME_OPEN_STREAM
@@ -87,6 +88,12 @@ pub const FRAME_CLIENTS_LIST: u8 = 0x0D;
 /// Half-close: sender will send no more StreamData for this stream,
 /// but may still receive. Old peers decode it as Unknown and ignore it.
 pub const FRAME_STREAM_CLOSE_WRITE: u8 = 0x0E;
+/// Server -> client, pre-auth, only on ALPN `yuanqi-shenkong/2`
+/// connections: the TLS handshake (including client-certificate
+/// verification when mTLS is required) completed on the server side,
+/// so the client may now send its auth frame. Older peers negotiate
+/// ALPN `yuanqi-shenkong/1` (or none) and never see this frame.
+pub const FRAME_SERVER_READY: u8 = 0x0F;
 pub const FRAME_SHELL_RUN: u8 = 0x10;
 pub const FRAME_SHELL_OUTPUT: u8 = 0x11;
 pub const FRAME_SHELL_EXIT: u8 = 0x12;
@@ -134,6 +141,21 @@ pub enum Frame {
     AuthRequest { token: String },
     /// Server -> client. Answers an AuthRequest.
     AuthResponse { ok: bool, message: String },
+    /// Server -> client. Pre-auth handshake confirmation, sent only
+    /// when ALPN `yuanqi-shenkong/2` was negotiated, immediately
+    /// after the server side of the TLS handshake completes. This
+    /// matters for mTLS under TLS 1.3: the client side of the
+    /// handshake finishes before the server has verified the client
+    /// certificate, so without this frame a client could write its
+    /// auth token into a connection the server is about to reject.
+    /// With it, the token is only ever sent after the server has
+    /// accepted the handshake. `client_cert_sha256` is the SHA-256
+    /// fingerprint of the client leaf certificate the server
+    /// verified, when one was presented.
+    ServerReady {
+        mtls_required: bool,
+        client_cert_sha256: Option<[u8; 32]>,
+    },
     /// Client -> server. Ask the server to listen on `remote_port` and
     /// forward connections to `local_host:local_port`.
     RegisterForward {
@@ -362,6 +384,15 @@ impl std::fmt::Debug for Frame {
             Frame::AuthResponse { ok, message } => {
                 write!(f, "AuthResponse {{ ok: {}, message_len: {} }}", ok, message.len())
             }
+            Frame::ServerReady {
+                mtls_required,
+                client_cert_sha256,
+            } => write!(
+                f,
+                "ServerReady {{ mtls_required: {}, client_cert: {} }}",
+                mtls_required,
+                client_cert_sha256.is_some()
+            ),
             Frame::RegisterForward { remote_port, local_host, local_port } => write!(
                 f,
                 "RegisterForward {{ remote_port: {}, local_host_len: {}, local_port: {} }}",
@@ -667,6 +698,7 @@ impl Frame {
         match self {
             Frame::AuthRequest { .. } => FRAME_AUTH_REQUEST,
             Frame::AuthResponse { .. } => FRAME_AUTH_RESPONSE,
+            Frame::ServerReady { .. } => FRAME_SERVER_READY,
             Frame::RegisterForward { .. } => FRAME_REGISTER_FORWARD,
             Frame::ForwardAck { .. } => FRAME_FORWARD_ACK,
             Frame::OpenStream { .. } => FRAME_OPEN_STREAM,
@@ -712,6 +744,23 @@ impl Frame {
                 buf.push(FRAME_AUTH_RESPONSE);
                 buf.push(if *ok { 1 } else { 0 });
                 put_bytes(&mut buf, message.as_bytes());
+            }
+            Frame::ServerReady {
+                mtls_required,
+                client_cert_sha256,
+            } => {
+                buf.push(FRAME_SERVER_READY);
+                let mut flags = 0u8;
+                if *mtls_required {
+                    flags |= 0x01;
+                }
+                if client_cert_sha256.is_some() {
+                    flags |= 0x02;
+                }
+                buf.push(flags);
+                if let Some(hash) = client_cert_sha256 {
+                    put_bytes(&mut buf, hash);
+                }
             }
             Frame::RegisterForward {
                 remote_port,
@@ -995,6 +1044,25 @@ impl Frame {
                 let ok = get_bool(payload, &mut pos)?;
                 let message = get_string(payload, &mut pos)?;
                 Frame::AuthResponse { ok, message }
+            }
+            FRAME_SERVER_READY => {
+                let flags = get_u8(payload, &mut pos)?;
+                if flags & !0x03 != 0 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "unknown ServerReady flags",
+                    ));
+                }
+                let client_cert_sha256 = if flags & 0x02 != 0 {
+                    Some(get_hash(payload, &mut pos)?)
+                } else {
+                    None
+                };
+                ensure_end(payload, pos)?;
+                Frame::ServerReady {
+                    mtls_required: flags & 0x01 != 0,
+                    client_cert_sha256,
+                }
             }
             FRAME_REGISTER_FORWARD => {
                 let remote_port = get_u16(payload, &mut pos)?;
@@ -1571,6 +1639,36 @@ mod tests {
             session_id: 1, seq: 0, width: 1, height: 1, format: 1, data: vec![]
         }.is_control());
         assert!(Frame::Ping.is_control());
+    }
+
+
+    #[test]
+    fn server_ready_round_trip_and_strict_decode() {
+        for (mtls_required, hash) in [
+            (false, None),
+            (true, Some([7u8; 32])),
+            (false, Some([9u8; 32])),
+        ] {
+            let f = Frame::ServerReady {
+                mtls_required,
+                client_cert_sha256: hash,
+            };
+            assert_eq!(f.frame_type(), FRAME_SERVER_READY);
+            assert!(f.is_control());
+            match round_trip(&f) {
+                Frame::ServerReady {
+                    mtls_required: m,
+                    client_cert_sha256: h,
+                } => assert_eq!((m, h), (mtls_required, hash)),
+                other => panic!("wrong frame: {:?}", other),
+            }
+        }
+        // Unknown flag bits, a missing hash, and trailing bytes are
+        // all protocol errors (ALPN /2 defines this exact shape).
+        assert!(Frame::decode_payload(&[FRAME_SERVER_READY, 0x04]).is_err());
+        assert!(Frame::decode_payload(&[FRAME_SERVER_READY, 0x02]).is_err());
+        assert!(Frame::decode_payload(&[FRAME_SERVER_READY, 0x00, 1]).is_err());
+        assert!(Frame::decode_payload(&[FRAME_SERVER_READY]).is_err());
     }
 
     #[test]

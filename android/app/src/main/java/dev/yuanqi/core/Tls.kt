@@ -1,8 +1,9 @@
 // 元启深空 (yuanqi-shenkong) — Android client: TLS control channel.
 //
 // Original code written for this project. The control connection to the
-// server is always TLS (1.2 or 1.3, ALPN "yuanqi-shenkong/1" where the
-// platform supports ALPN); there is no plaintext fallback. Local
+// server is always TLS (1.2 or 1.3, ALPN "yuanqi-shenkong/2" with
+// "/1" offered for older servers, where the platform supports ALPN);
+// there is no plaintext fallback. Local
 // forwarded-service sockets are a different leg (this device to a LAN
 // service) and stay plain local TCP in TunnelClient.
 //
@@ -26,6 +27,19 @@
 //     Rejection, dismissal, timeout, or a missing prompt handler fails
 //     before auth.
 //
+// Mutual TLS is optional and off unless a client identity is
+// configured: when the server requires a client certificate
+// (--tls-client-ca), the identity from TlsOptions.clientIdentity is
+// presented during the handshake, and a missing/wrong/expired
+// certificate fails the handshake (or, under TLS 1.3, the pre-auth
+// ServerReady wait) before any token is sent. On ALPN "/2" the
+// server sends a ServerReady frame once its side of the handshake
+// (including client-certificate verification) is complete; this
+// connector waits for and validates it before returning, so the
+// auth token is only ever sent after the server confirmed the
+// handshake. The certificate is a second factor: the token is
+// still required and still decides the role.
+//
 // Certificate expiry (leaf notBefore/notAfter) is enforced in every
 // mode, including pinned and TOFU: an expired or not-yet-valid leaf
 // cannot be approved through. The TLS handshake itself (signature
@@ -42,7 +56,9 @@
 
 package dev.yuanqi.core
 
+import java.io.DataInputStream
 import java.io.IOException
+import java.net.SocketTimeoutException
 import java.net.IDN
 import java.net.InetSocketAddress
 import java.security.KeyStore
@@ -56,6 +72,7 @@ import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.ExecutionException
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.TimeoutException
+import javax.net.ssl.KeyManager
 import javax.net.ssl.SNIHostName
 import javax.net.ssl.SSLContext
 import javax.net.ssl.SSLParameters
@@ -63,8 +80,11 @@ import javax.net.ssl.SSLSocket
 import javax.net.ssl.TrustManagerFactory
 import javax.net.ssl.X509TrustManager
 
-/** ALPN protocol offered for the control channel (API 29+). */
-const val TLS_ALPN_PROTOCOL = "yuanqi-shenkong/1"
+/** ALPN protocol offered first for the control channel (API 29+). */
+const val TLS_ALPN_PROTOCOL = "yuanqi-shenkong/2"
+
+/** ALPN protocol of older servers; still accepted, no ServerReady. */
+const val TLS_ALPN_PROTOCOL_V1 = "yuanqi-shenkong/1"
 
 /** How the server certificate came to be trusted for one connection. */
 enum class TlsTrustMethod {
@@ -93,7 +113,22 @@ data class TlsInfo(
     val protocol: String,
     val cipherSuite: String,
     /** Negotiated ALPN protocol, or null when none was negotiated. */
-    val alpnProtocol: String?
+    val alpnProtocol: String?,
+    /** A client certificate identity was configured for this connection. */
+    val clientCertConfigured: Boolean = false,
+    /**
+     * The server confirmed (ServerReady) that it verified our client
+     * certificate. False when mTLS is off or the server is too old
+     * to report it; never inferred from local configuration alone.
+     */
+    val clientCertConfirmed: Boolean = false,
+    /**
+     * Whether the server requires mTLS, as reported in ServerReady;
+     * null when the server did not report it (ALPN "/1" or no ALPN).
+     */
+    val mtlsRequired: Boolean? = null,
+    /** Canonical fingerprint of the client leaf, when known. */
+    val clientCertFingerprint: String? = null
 ) {
     /** Short fingerprint for compact status lines. */
     fun shortFingerprint(): String = shortFingerprint(fingerprint)
@@ -145,12 +180,28 @@ interface TlsTrustPrompt {
     fun confirmFirstUse(request: TlsPromptRequest): Boolean
 }
 
+/**
+ * A client certificate identity for mutual TLS. Implemented by the
+ * app layer over the Android KeyStore (the private key never leaves
+ * it); the core only asks for key managers at connect time.
+ */
+interface ClientIdentity {
+    /** Key managers presenting the client certificate chain. */
+    @Throws(Exception::class)
+    fun keyManagers(): Array<KeyManager>
+
+    /** Canonical SHA-256 fingerprint of the client leaf, if known. */
+    val fingerprint: String?
+}
+
 /** TLS settings for one client (tunnel or operator). */
 data class TlsOptions(
     val pinStore: TlsPinStore? = null,
     /** Optional user-entered expected fingerprint (any accepted form). */
     val expectedFingerprint: String? = null,
     val prompt: TlsTrustPrompt? = null,
+    /** mTLS client identity; null presents no client certificate. */
+    val clientIdentity: ClientIdentity? = null,
     /** Called once per established connection, before auth is sent. */
     val onTlsInfo: ((TlsInfo) -> Unit)? = null,
     val connectTimeoutMs: Int = 10_000,
@@ -199,6 +250,13 @@ class TlsTrustRejectedException(message: String) : TlsException(message)
 
 /** The leaf certificate itself is unusable (expired, missing, ...). */
 class TlsCertificateException(message: String) : TlsException(message)
+
+/**
+ * The server rejected (or requires) a client certificate: none was
+ * presented, or it was issued by the wrong CA, or it expired. Fatal:
+ * retrying unchanged will not help, and no token was sent.
+ */
+class TlsClientCertificateException(message: String) : TlsException(message)
 
 // -- fingerprints ---------------------------------------------------------
 
@@ -567,7 +625,9 @@ private class CapturingTrustManager : X509TrustManager {
     }
 
     override fun checkClientTrusted(chain: Array<X509Certificate>, authType: String) {
-        throw CertificateException("client certificates are not used by this app")
+        // This manager only ever validates the server side; client
+        // certificate presentation is the KeyManager's job.
+        throw CertificateException("unexpected client-certificate validation request")
     }
 
     override fun getAcceptedIssuers(): Array<X509Certificate> = emptyArray()
@@ -658,8 +718,21 @@ object TlsConnector {
         }
 
         val capture = CapturingTrustManager()
+        val keyManagers = options.clientIdentity?.let { identity ->
+            try {
+                identity.keyManagers()
+            } catch (e: Exception) {
+                // Never include key material in the message; the
+                // cause text from the key store is enough to act on.
+                throw TlsClientCertificateException(
+                    "the configured client certificate could not be loaded " +
+                        "(${e.message ?: e.javaClass.simpleName}); re-import the " +
+                        "client certificate in the app. No token was sent."
+                )
+            }
+        }
         val context = SSLContext.getInstance("TLS")
-        context.init(null, arrayOf(capture), null)
+        context.init(keyManagers, arrayOf(capture), null)
         val socket = context.socketFactory.createSocket() as SSLSocket
         onSocket(socket)
         try {
@@ -674,6 +747,9 @@ object TlsConnector {
                 socket.startHandshake()
             } catch (e: IOException) {
                 capture.failure?.let { throw it }
+                if (looksLikeClientCertRejection(e, options.clientIdentity != null)) {
+                    throw clientCertRejected(endpoint, options, e)
+                }
                 throw e
             }
             capture.failure?.let { throw it }
@@ -686,7 +762,9 @@ object TlsConnector {
                 )
             }
             val alpn = negotiatedAlpn(socket)
-            if (!alpn.isNullOrEmpty() && alpn != TLS_ALPN_PROTOCOL) {
+            if (!alpn.isNullOrEmpty() &&
+                alpn != TLS_ALPN_PROTOCOL && alpn != TLS_ALPN_PROTOCOL_V1
+            ) {
                 throw TlsException(
                     "the server negotiated ALPN \"$alpn\" instead of " +
                         "\"$TLS_ALPN_PROTOCOL\"; this does not look like a " +
@@ -727,6 +805,15 @@ object TlsConnector {
                 storedBytes, expectedBytes, actualBytes, caChainOk, hostnameOk
             )
             if (decision.kind == TlsDecisionKind.PROMPT_TOFU) {
+                // On ALPN "/2", consume ServerReady on the provisional
+                // socket too: an mTLS rejection then surfaces before
+                // the user is asked to confirm a fingerprint for a
+                // connection that could never authenticate. The
+                // reconnect after approval waits again on its own
+                // socket.
+                if (alpn == TLS_ALPN_PROTOCOL) {
+                    waitServerReady(socket, endpoint, options)
+                }
                 if (options.pinStore == null) {
                     throw TlsTrustRejectedException(
                         "the server certificate for $endpoint is not CA-verified " +
@@ -801,6 +888,45 @@ object TlsConnector {
                     throw IllegalStateException("unreachable TOFU decision")
             }
 
+            // ALPN "/2": wait for the server's pre-auth ServerReady
+            // so the token is only sent after the server finished
+            // verifying our client certificate (TLS 1.3 lets the
+            // client side of the handshake complete first). Older
+            // servers ("/1" or no ALPN) send nothing and the caller
+            // authenticates immediately, as before.
+            var mtlsRequired: Boolean? = null
+            var clientCertConfirmed = false
+            var clientCertFingerprint = options.clientIdentity?.fingerprint
+            if (alpn == TLS_ALPN_PROTOCOL) {
+                val ready = waitServerReady(socket, endpoint, options)
+                mtlsRequired = ready.mtlsRequired
+                val reported = ready.clientCertSha256?.let { formatFingerprint(it) }
+                if (ready.mtlsRequired && reported == null) {
+                    throw clientCertRejected(endpoint, options, null)
+                }
+                if (reported != null && options.clientIdentity == null) {
+                    throw TlsException(
+                        "the server reported a verified client certificate " +
+                            "($reported) but none is configured in the app; " +
+                            "connection refused, no token was sent"
+                    )
+                }
+                if (reported != null && clientCertFingerprint != null &&
+                    canonicalFingerprint(clientCertFingerprint) != reported
+                ) {
+                    throw TlsClientCertificateException(
+                        "the server verified a different client certificate " +
+                            "($reported) than the one configured in the app " +
+                            "(${canonicalFingerprint(clientCertFingerprint)}); " +
+                            "connection refused, no token was sent"
+                    )
+                }
+                if (reported != null) {
+                    clientCertConfirmed = true
+                    clientCertFingerprint = reported
+                }
+            }
+
             val info = TlsInfo(
                 endpoint = endpoint,
                 host = normalizedHost,
@@ -809,7 +935,11 @@ object TlsConnector {
                 trustMethod = method,
                 protocol = protocol,
                 cipherSuite = session.cipherSuite,
-                alpnProtocol = alpn?.takeIf { it.isNotEmpty() }
+                alpnProtocol = alpn?.takeIf { it.isNotEmpty() },
+                clientCertConfigured = options.clientIdentity != null,
+                clientCertConfirmed = clientCertConfirmed,
+                mtlsRequired = mtlsRequired,
+                clientCertFingerprint = clientCertFingerprint
             )
             try {
                 options.onTlsInfo?.invoke(info)
@@ -855,7 +985,7 @@ object TlsConnector {
             val setter = params.javaClass.getMethod(
                 "setApplicationProtocols", Array<String>::class.java
             )
-            setter.invoke(params, arrayOf(TLS_ALPN_PROTOCOL))
+            setter.invoke(params, arrayOf(TLS_ALPN_PROTOCOL, TLS_ALPN_PROTOCOL_V1))
         } catch (ignored: Exception) {
             // No ALPN support on this platform: offer none.
         }
@@ -884,6 +1014,91 @@ object TlsConnector {
         } catch (e: Exception) {
             null
         }
+    }
+
+    /**
+     * Read and validate the pre-auth ServerReady frame (ALPN "/2").
+     * A clean EOF or a TLS alert here means the server aborted after
+     * the handshake — under TLS 1.3 that is how a missing/wrong/
+     * expired client certificate surfaces — so it is reported as a
+     * fatal client-certificate rejection, not a retryable drop. A
+     * timeout stays a plain (retryable) IOException.
+     */
+    private fun waitServerReady(
+        socket: SSLSocket,
+        endpoint: String,
+        options: TlsOptions
+    ): Frame.ServerReady {
+        val frame = try {
+            FrameCodec.readFrame(DataInputStream(socket.inputStream))
+        } catch (e: SocketTimeoutException) {
+            throw IOException(
+                "timed out waiting for the server to confirm the TLS handshake " +
+                    "for $endpoint; no token was sent"
+            )
+        } catch (e: IOException) {
+            throw clientCertRejected(endpoint, options, e)
+        }
+        return when (frame) {
+            is Frame.ServerReady -> frame
+            null -> throw clientCertRejected(endpoint, options, null)
+            else -> throw TlsException(
+                "the server sent an unexpected pre-auth frame " +
+                    "(${frame.javaClass.simpleName}) for $endpoint; " +
+                    "connection refused, no token was sent"
+            )
+        }
+    }
+
+    /** Fatal, actionable client-certificate rejection. */
+    private fun clientCertRejected(
+        endpoint: String,
+        options: TlsOptions,
+        cause: IOException?
+    ): TlsClientCertificateException {
+        val detail = cause?.message?.takeIf { it.isNotBlank() }
+            ?.let { " ($it)" } ?: ""
+        val hint = if (options.clientIdentity == null) {
+            "This server requires a client certificate (mTLS) and none is " +
+                "imported in the app. Import the client certificate issued " +
+                "for this device (Connect tab), then reconnect."
+        } else {
+            "The imported client certificate was rejected: it may be " +
+                "expired, or issued by a different CA than the server " +
+                "trusts. Re-issue/import the certificate for this device."
+        }
+        return TlsClientCertificateException(
+            "client certificate rejected by $endpoint$detail. $hint " +
+                "No token was sent."
+        )
+    }
+
+    /** Heuristic for certificate alerts in platform handshake errors. */
+    private fun looksLikeClientCertRejection(
+        e: IOException,
+        certConfigured: Boolean
+    ): Boolean {
+        var current: Throwable? = e
+        while (current != null) {
+            val text = (current.message ?: "").lowercase()
+            if ("certificate required" in text || "certificate_required" in text ||
+                "unknown ca" in text || "unknown_ca" in text ||
+                "bad certificate" in text || "bad_certificate" in text ||
+                "certificate expired" in text || "certificate_expired" in text ||
+                "alert number 116" in text || "alert number 48" in text ||
+                "alert number 42" in text || "alert number 45" in text ||
+                // rustls reports failed client-certificate
+                // verification as decrypt_error; only meaningful
+                // when we actually presented a certificate.
+                (certConfigured &&
+                    ("decrypt_error" in text || "decrypt error" in text ||
+                        "alert number 51" in text))
+            ) {
+                return true
+            }
+            current = current.cause
+        }
+        return false
     }
 
     /** The platform default (system CA store) X.509 trust manager. */

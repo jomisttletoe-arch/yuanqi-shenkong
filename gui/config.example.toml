@@ -41,3 +41,8 @@ tls_server_name = ""
 # Known-hosts file with saved fingerprints. Empty = default
 # (known_hosts.toml in the OS config directory).
 tls_known_hosts = ""
+# mTLS client certificate + key (PEM paths). Both empty = no client
+# certificate presented. Set both when the server requires mutual
+# TLS (--tls-client-ca); generate them with `yuanqi-shenkong cert`.
+tls_client_cert = ""
+tls_client_key = ""

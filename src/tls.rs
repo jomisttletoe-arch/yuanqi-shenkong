@@ -2,10 +2,32 @@
 //! identity.
 //!
 //! Every control connection (tunnel client or operator) is TLS 1.2 or
-//! 1.3 with ALPN `yuanqi-shenkong/1`. There is no plaintext mode and
-//! no silent fallback: a peer that does not speak TLS, or whose
-//! certificate is not trusted under the rules below, never sees an
-//! auth token or any application frame.
+//! 1.3 with ALPN `yuanqi-shenkong/2` (falling back to
+//! `yuanqi-shenkong/1` for older peers, and accepting no ALPN from
+//! older Android). There is no plaintext mode and no silent
+//! fallback: a peer that does not speak TLS, or whose certificate
+//! is not trusted under the rules below, never sees an auth token
+//! or any application frame.
+//!
+//! Optional mutual TLS: with `--tls-client-ca` configured, the
+//! server requires a client certificate chaining to that CA during
+//! the handshake; no certificate, a certificate from another CA, or
+//! an expired one fails the handshake and no auth frame is read or
+//! processed. Clients/operators present one with
+//! `--tls-client-cert` / `--tls-client-key`. The certificate is a
+//! second factor only: the role-bound token is still required and
+//! still decides client vs operator. On ALPN `/2` connections the
+//! server sends a pre-auth `ServerReady` frame once its side of
+//! the handshake (including client-certificate verification) has
+//! completed, and the client waits for it before sending its auth
+//! token — under TLS 1.3 the client side of the handshake finishes
+//! before the server verifies the client certificate, so this is
+//! what guarantees the token is never written into a connection
+//! the server is about to reject for a bad client certificate.
+//! Older peers on ALPN `/1` (or no ALPN) never see that frame and
+//! behave exactly as before; a legacy peer without a client
+//! certificate is still rejected by an mTLS server at the
+//! handshake, it just learns about it from the TLS alert instead.
 //!
 //! How a client decides to trust the server certificate, in order:
 //!
@@ -73,10 +95,21 @@ use tokio::net::{lookup_host, TcpStream};
 use tokio::time::timeout;
 use tokio_rustls::{TlsAcceptor, TlsConnector};
 
-/// ALPN protocol offered by Rust clients and required to match when a
-/// client offers ALPN at all. A client that offers no ALPN (older
-/// Android cannot set it) is still accepted.
+/// Legacy ALPN protocol. Peers negotiating this (older clients, or
+/// an older server) get the original behaviour: no pre-auth
+/// `ServerReady` frame.
 pub const ALPN_PROTOCOL: &[u8] = b"yuanqi-shenkong/1";
+/// Current ALPN protocol. The server sends a pre-auth
+/// `ServerReady` frame on these connections (see the module docs),
+/// and the client waits for it before sending its auth token.
+pub const ALPN_PROTOCOL_V2: &[u8] = b"yuanqi-shenkong/2";
+
+/// ALPN protocols this build offers (client) / accepts (server),
+/// most preferred first. A client that offers no ALPN (older
+/// Android cannot set it) is still accepted.
+fn alpn_protocols() -> Vec<Vec<u8>> {
+    vec![ALPN_PROTOCOL_V2.to_vec(), ALPN_PROTOCOL.to_vec()]
+}
 
 /// Generated server certificate file name (in the cert directory).
 pub const SERVER_CERT_FILE: &str = "yuanqi-server-cert.pem";
@@ -246,11 +279,27 @@ pub struct TlsConnectionInfo {
     pub protocol_version: Option<String>,
     /// e.g. `TLS13_AES_256_GCM_SHA384`.
     pub cipher_suite: Option<String>,
-    /// Negotiated ALPN, e.g. `yuanqi-shenkong/1`.
+    /// Negotiated ALPN, e.g. `yuanqi-shenkong/2`.
     pub alpn: Option<String>,
     /// Name the certificate was checked against (endpoint host or
     /// the `--tls-server-name` override).
     pub server_name: String,
+    /// A client certificate is configured locally
+    /// (`--tls-client-cert` / `--tls-client-key`).
+    pub client_cert_configured: bool,
+    /// Leaf fingerprint of the configured client certificate, when
+    /// one is configured. Public; safe to log and display.
+    pub client_cert_fingerprint: Option<Fingerprint>,
+    /// Whether the server requires a client certificate (mTLS), as
+    /// reported in its pre-auth `ServerReady` frame. `None` when
+    /// the server did not report it (older server on ALPN `/1`).
+    pub mtls_required: Option<bool>,
+    /// The server confirmed in `ServerReady` that it verified a
+    /// client certificate whose fingerprint matches the configured
+    /// one. False when no certificate is configured, when the
+    /// server did not request one (mTLS off), or when the server
+    /// is too old to report it.
+    pub client_cert_confirmed: bool,
 }
 
 impl fmt::Display for TlsConnectionInfo {
@@ -262,7 +311,13 @@ impl fmt::Display for TlsConnectionInfo {
             self.trust_method,
             self.protocol_version.as_deref().unwrap_or("TLS"),
             self.cipher_suite.as_deref().unwrap_or("unknown suite")
-        )
+        )?;
+        if self.client_cert_confirmed {
+            write!(f, ", mTLS client certificate verified")?;
+        } else if self.client_cert_configured {
+            write!(f, ", client certificate configured")?;
+        }
+        Ok(())
     }
 }
 
@@ -324,6 +379,14 @@ pub struct ClientTlsOptions {
     /// First-use confirmation callback; `None` means non-interactive
     /// (first use then fails with the fingerprint + flag to pass).
     pub prompt: Option<TrustPrompt>,
+    /// Client certificate chain PEM (`--tls-client-cert`, leaf
+    /// first) presented when the server requests one (mTLS). Must
+    /// be configured together with `client_key`; neither means no
+    /// client certificate is presented.
+    pub client_cert: Option<PathBuf>,
+    /// Client private key PEM (`--tls-client-key`, unencrypted
+    /// PKCS#8/EC/RSA). Never logged or included in errors.
+    pub client_key: Option<PathBuf>,
 }
 
 impl fmt::Debug for ClientTlsOptions {
@@ -334,6 +397,8 @@ impl fmt::Debug for ClientTlsOptions {
             .field("ca_cert", &self.ca_cert)
             .field("server_name", &self.server_name)
             .field("prompt", &self.prompt.as_ref().map(|_| "<prompt callback>"))
+            .field("client_cert", &self.client_cert)
+            .field("client_key", &self.client_key)
             .finish()
     }
 }
@@ -350,6 +415,13 @@ pub struct ServerTlsOptions {
     /// Extra SANs for a generated identity (DNS names or IPs),
     /// repeatable `--tls-name`. Ignored for a supplied cert/key.
     pub names: Vec<String>,
+    /// Client CA bundle PEM (`--tls-client-ca`). When set, mTLS is
+    /// required: every client/operator must present a certificate
+    /// chaining to this CA during the handshake, or the connection
+    /// is rejected before any auth frame is read. `None` (default)
+    /// keeps the original behaviour: no client certificate is
+    /// requested. The token is still required either way.
+    pub client_ca: Option<PathBuf>,
 }
 
 // ---------------------------------------------------------------------------
@@ -411,6 +483,12 @@ pub enum TlsError {
     Connect { server: String, reason: String },
     /// Server identity could not be loaded or generated.
     Identity(String),
+    /// The server rejected (or requires) a client certificate:
+    /// mTLS is on at the server and this peer presented no
+    /// certificate, or one the server's client CA does not accept
+    /// (wrong CA, expired, ...). No auth token was processed; on
+    /// ALPN `/2` connections none was even sent.
+    ClientCertificateRejected { server: String, reason: String },
 }
 
 impl TlsError {
@@ -522,6 +600,11 @@ impl fmt::Display for TlsError {
                 write!(f, "cannot connect to {}: {}", server, reason)
             }
             TlsError::Identity(msg) => write!(f, "server TLS identity: {}", msg),
+            TlsError::ClientCertificateRejected { server, reason } => write!(
+                f,
+                "client certificate rejected by {}: {}. The server                  requires mutual TLS (--tls-client-ca) and the                  connection was refused at the handshake, before                  authentication. Configure a client certificate                  issued by the server's client CA with                  --tls-client-cert / --tls-client-key (see the cert                  subcommand), and check it has not expired",
+                server, reason
+            ),
         }
     }
 }
@@ -1330,8 +1413,12 @@ fn mozilla_roots() -> RootCertStore {
 }
 
 fn load_ca_roots(path: &Path) -> Result<RootCertStore, TlsError> {
+    load_ca_roots_labeled(path, "CA certificate file")
+}
+
+fn load_ca_roots_labeled(path: &Path, what: &str) -> Result<RootCertStore, TlsError> {
     let invalid = |msg: String| {
-        TlsError::InvalidConfig(format!("CA certificate file {}: {}", path.display(), msg))
+        TlsError::InvalidConfig(format!("{} {}: {}", what, path.display(), msg))
     };
     let metadata =
         std::fs::metadata(path).map_err(|e| invalid(format!("cannot read file: {}", e)))?;
@@ -1360,9 +1447,101 @@ fn load_ca_roots(path: &Path) -> Result<RootCertStore, TlsError> {
     Ok(roots)
 }
 
+/// A loaded client certificate + key (mTLS), ready to present when
+/// the server requests one. The key bytes are never logged.
+struct LoadedClientCert {
+    chain: Vec<CertificateDer<'static>>,
+    key: PrivateKeyDer<'static>,
+    fingerprint: Fingerprint,
+}
+
+impl LoadedClientCert {
+    fn clone_for_attempt(&self) -> LoadedClientCert {
+        LoadedClientCert {
+            chain: self.chain.clone(),
+            key: self.key.clone_key(),
+            fingerprint: self.fingerprint,
+        }
+    }
+}
+
+/// Load the configured client certificate, if any. Both paths or
+/// neither; exactly one is a configuration error naming both
+/// flags. A permissive key file or an expired/not-yet-valid leaf
+/// warns (the same standard as the server identity key) — the
+/// server still enforces expiry and chain at the handshake.
+fn load_client_cert(options: &ClientTlsOptions) -> Result<Option<LoadedClientCert>, TlsError> {
+    let (cert_path, key_path) = match (&options.client_cert, &options.client_key) {
+        (None, None) => return Ok(None),
+        (Some(cert), Some(key)) => (cert, key),
+        _ => {
+            return Err(TlsError::InvalidConfig(
+                "client certificate and key must be configured together                  (--tls-client-cert and --tls-client-key), or neither"
+                    .to_string(),
+            ))
+        }
+    };
+    let invalid = |msg: String| TlsError::InvalidConfig(msg);
+    let read = |path: &Path, what: &str| -> Result<Vec<u8>, TlsError> {
+        let metadata = std::fs::metadata(path).map_err(|e| {
+            invalid(format!("cannot read {} {}: {}", what, path.display(), e))
+        })?;
+        if metadata.len() > MAX_PEM_FILE_BYTES {
+            return Err(invalid(format!(
+                "{} {} is {} bytes (max {})",
+                what,
+                path.display(),
+                metadata.len(),
+                MAX_PEM_FILE_BYTES
+            )));
+        }
+        std::fs::read(path)
+            .map_err(|e| invalid(format!("cannot read {} {}: {}", what, path.display(), e)))
+    };
+    let cert_pem = read(cert_path, "client certificate file")?;
+    let chain: Vec<CertificateDer<'static>> = CertificateDer::pem_slice_iter(&cert_pem)
+        .collect::<Result<_, _>>()
+        .map_err(|e| {
+            invalid(format!(
+                "cannot parse client certificate file {}: {}",
+                cert_path.display(),
+                e
+            ))
+        })?;
+    if chain.is_empty() {
+        return Err(invalid(format!(
+            "client certificate file {} holds no CERTIFICATE block;              expected a PEM chain with the leaf first, then intermediates",
+            cert_path.display()
+        )));
+    }
+    if let Err(e) = rustls::server::ParsedCertificate::try_from(&chain[0]) {
+        return Err(invalid(format!(
+            "client certificate file {} leaf cannot be parsed: {}",
+            cert_path.display(),
+            e
+        )));
+    }
+    let fingerprint = Fingerprint::of_der(chain[0].as_ref());
+    warn_certificate_problems("client TLS", cert_path, key_path, chain[0].as_ref());
+    let key_pem = read(key_path, "client key file")?;
+    let key: PrivateKeyDer<'static> = PrivateKeyDer::from_pem_slice(&key_pem).map_err(|e| {
+        invalid(format!(
+            "client key file {} holds no supported private key (expected              an unencrypted PKCS#8, EC or RSA PEM key): {}",
+            key_path.display(),
+            e
+        ))
+    })?;
+    Ok(Some(LoadedClientCert {
+        chain,
+        key,
+        fingerprint,
+    }))
+}
+
 fn build_client_config(
     mode: VerifyMode,
     roots: RootCertStore,
+    client_cert: Option<LoadedClientCert>,
 ) -> Result<(Arc<ClientConfig>, Arc<Capture>), TlsError> {
     let capture = Arc::new(Capture::default());
     // `builder()` resolves the process-default provider from crate
@@ -1377,11 +1556,21 @@ fn build_client_config(
         mode,
         capture: capture.clone(),
     });
-    let mut config = ClientConfig::builder()
+    let builder = ClientConfig::builder()
         .dangerous()
-        .with_custom_certificate_verifier(verifier)
-        .with_no_client_auth();
-    config.alpn_protocols = vec![ALPN_PROTOCOL.to_vec()];
+        .with_custom_certificate_verifier(verifier);
+    let mut config = match client_cert {
+        Some(identity) => builder
+            .with_client_auth_cert(identity.chain, identity.key)
+            .map_err(|e| {
+                TlsError::InvalidConfig(format!(
+                    "client certificate and key do not form a usable                      identity (mismatched or unsupported key?): {}",
+                    e
+                ))
+            })?,
+        None => builder.with_no_client_auth(),
+    };
+    config.alpn_protocols = alpn_protocols();
     // No resumption: the certificate is re-checked on every
     // reconnect, so a rotated/revoked identity cannot ride a ticket.
     config.resumption = rustls::client::Resumption::disabled();
@@ -1430,6 +1619,10 @@ struct Attempt {
     protocol_version: Option<String>,
     cipher_suite: Option<String>,
     alpn: Option<String>,
+    /// mTLS status from the server's pre-auth `ServerReady` frame
+    /// (ALPN `/2` only; `None` fields on older peers).
+    mtls_required: Option<bool>,
+    client_cert_confirmed: bool,
 }
 
 async fn attempt_connect(
@@ -1438,15 +1631,27 @@ async fn attempt_connect(
     mode: VerifyMode,
     roots: RootCertStore,
     stats: &Option<Arc<TrafficCounters>>,
+    client_cert: &Option<LoadedClientCert>,
 ) -> Result<Attempt, TlsError> {
-    let (config, capture) = build_client_config(mode.clone(), roots)?;
+    let (config, capture) = build_client_config(
+        mode.clone(),
+        roots,
+        client_cert.as_ref().map(|c| c.clone_for_attempt()),
+    )?;
     let (tcp, peer) = tcp_connect(server).await?;
     let counting = CountingStream::new(tcp, stats.clone());
     let connector = TlsConnector::from(config);
     let handshake = connector.connect(server_name.clone(), counting);
-    let stream = match timeout(TLS_HANDSHAKE_TIMEOUT, handshake).await {
+    let mut stream = match timeout(TLS_HANDSHAKE_TIMEOUT, handshake).await {
         Ok(Ok(stream)) => stream,
-        Ok(Err(e)) => return Err(map_handshake_error(server, &capture, &e)),
+        Ok(Err(e)) => {
+            return Err(map_handshake_error(
+                server,
+                &capture,
+                &e,
+                client_cert.is_some(),
+            ))
+        }
         Err(_) => {
             return Err(TlsError::Handshake {
                 server: server.to_string(),
@@ -1477,6 +1682,19 @@ async fn attempt_connect(
     let alpn = conn
         .alpn_protocol()
         .map(|p| String::from_utf8_lossy(p).into_owned());
+    // ALPN /2: wait for the server's pre-auth ServerReady frame.
+    // The server sends it only after its side of the handshake —
+    // including client-certificate verification — has completed,
+    // so a rejected client certificate surfaces here as an alert /
+    // close, before any auth token is sent. Older peers (ALPN /1
+    // or none) send no such frame and proceed exactly as before.
+    let (mtls_required, client_cert_confirmed) =
+        if alpn.as_deref() == Some("yuanqi-shenkong/2") {
+            let ready = wait_server_ready(server, &mut stream, client_cert).await?;
+            (Some(ready.0), ready.1)
+        } else {
+            (None, false)
+        };
     Ok(Attempt {
         stream,
         peer,
@@ -1485,10 +1703,157 @@ async fn attempt_connect(
         protocol_version,
         cipher_suite,
         alpn,
+        mtls_required,
+        client_cert_confirmed,
     })
 }
 
-fn map_handshake_error(server: &str, capture: &Capture, error: &io::Error) -> TlsError {
+/// Read and validate the pre-auth `ServerReady` frame on an ALPN
+/// `/2` connection. Returns `(mtls_required, client_cert_confirmed)`.
+/// Any failure — alert, close, timeout, wrong frame, or a report
+/// that contradicts the configured client certificate — refuses
+/// the connection before authentication.
+async fn wait_server_ready(
+    server: &str,
+    stream: &mut ClientTlsStream,
+    client_cert: &Option<LoadedClientCert>,
+) -> Result<(bool, bool), TlsError> {
+    let frame = match timeout(
+        TLS_HANDSHAKE_TIMEOUT,
+        crate::protocol::read_frame_limited(stream, 1024),
+    )
+    .await
+    {
+        Ok(Ok(Some(frame))) => frame,
+        Ok(Ok(None)) => {
+            return Err(client_cert_rejected(
+                server,
+                client_cert.is_some(),
+                "the server closed the connection during the TLS handshake",
+            ))
+        }
+        Ok(Err(e)) => {
+            return Err(map_handshake_error(
+                server,
+                &Capture::default(),
+                &e,
+                client_cert.is_some(),
+            ))
+        }
+        Err(_) => {
+            return Err(TlsError::Handshake {
+                server: server.to_string(),
+                reason: format!(
+                    "timed out after {}s waiting for the server to \
+                     confirm the TLS handshake",
+                    TLS_HANDSHAKE_TIMEOUT.as_secs()
+                ),
+            })
+        }
+    };
+    let (mtls_required, reported) = match frame {
+        crate::protocol::Frame::ServerReady {
+            mtls_required,
+            client_cert_sha256,
+        } => (mtls_required, client_cert_sha256),
+        other => {
+            return Err(TlsError::Handshake {
+                server: server.to_string(),
+                reason: format!(
+                    "server sent an unexpected frame before authentication: {:?}",
+                    other
+                ),
+            })
+        }
+    };
+    let reported_fingerprint = reported.map(Fingerprint::from_bytes);
+    match (client_cert, reported_fingerprint) {
+        (Some(local), Some(seen)) if seen == local.fingerprint => {
+            Ok((mtls_required, true))
+        }
+        (Some(local), Some(seen)) => Err(TlsError::ClientCertificateRejected {
+            server: server.to_string(),
+            reason: format!(
+                "the server verified a different client certificate \
+                 ({}) than the configured one ({})",
+                seen, local.fingerprint
+            ),
+        }),
+        (Some(_), None) if mtls_required => Err(client_cert_rejected(
+            server,
+            true,
+            "the server requires a client certificate but did not \
+             accept the configured one",
+        )),
+        // Certificate configured but the server did not request one
+        // (mTLS off there): proceed; status shows it as configured
+        // but not confirmed.
+        (Some(_), None) => Ok((mtls_required, false)),
+        (None, Some(seen)) => Err(TlsError::ClientCertificateRejected {
+            server: server.to_string(),
+            reason: format!(
+                "the server reports a verified client certificate \
+                 ({}) but none is configured here",
+                seen
+            ),
+        }),
+        (None, None) if mtls_required => Err(client_cert_rejected(
+            server,
+            false,
+            "the server requires a client certificate and none is \
+             configured here",
+        )),
+        (None, None) => Ok((mtls_required, false)),
+    }
+}
+
+/// Build the fatal client-certificate error with the hint that
+/// fits whether a certificate is configured at all.
+fn client_cert_rejected(server: &str, cert_configured: bool, what: &str) -> TlsError {
+    let reason = if cert_configured {
+        format!(
+            "{}; the configured client certificate may be expired, \
+             issued by a different CA than the server's \
+             --tls-client-ca, or missing the clientAuth usage",
+            what
+        )
+    } else {
+        format!(
+            "{}; this usually means the server requires mutual TLS \
+             (--tls-client-ca) and no client certificate is \
+             configured here",
+            what
+        )
+    };
+    TlsError::ClientCertificateRejected {
+        server: server.to_string(),
+        reason,
+    }
+}
+
+/// True when a rustls/io error text carries a certificate-related
+/// TLS alert from the server (the mTLS rejection signal).
+fn is_client_cert_alert(text: &str) -> bool {
+    [
+        "CertificateRequired",
+        "UnknownCA",
+        "BadCertificate",
+        "CertificateExpired",
+        "CertificateRevoked",
+        "CertificateUnknown",
+        "UnsupportedCertificate",
+        "AccessDenied",
+    ]
+    .iter()
+    .any(|alert| text.contains(alert))
+}
+
+fn map_handshake_error(
+    server: &str,
+    capture: &Capture,
+    error: &io::Error,
+    cert_configured: bool,
+) -> TlsError {
     if let Some((expected, actual)) = Capture::get(&capture.pin_mismatch) {
         return TlsError::FingerprintMismatch {
             server: server.to_string(),
@@ -1512,9 +1877,25 @@ fn map_handshake_error(server: &str, capture: &Capture, error: &io::Error) -> Tl
             reason,
         };
     }
+    let reason = sanitize_for_log(&error.to_string());
+    // rustls reports a failed client-certificate verification to
+    // the client as a decrypt_error alert (it deliberately does
+    // not say which check failed). With a client certificate
+    // configured, that alert at handshake time is the mTLS
+    // rejection signal; without one it stays a generic handshake
+    // failure (plaintext server, reset, ...).
+    if is_client_cert_alert(&reason)
+        || (cert_configured && reason.contains("DecryptError"))
+    {
+        return client_cert_rejected(
+            server,
+            cert_configured,
+            &format!("the server rejected the client certificate ({})", reason),
+        );
+    }
     TlsError::Handshake {
         server: server.to_string(),
-        reason: sanitize_for_log(&error.to_string()),
+        reason,
     }
 }
 
@@ -1589,7 +1970,19 @@ pub async fn connect_tls(
         )
     };
 
-    let attempt = attempt_connect(server, &server_name, mode, roots, &stats).await?;
+    // Client certificate (mTLS), loaded once and presented on
+    // every attempt (provisional first-use included: an mTLS
+    // server rejects the provisional handshake too without it).
+    let client_cert = load_client_cert(options)?;
+    let attempt = attempt_connect(
+        server,
+        &server_name,
+        mode,
+        roots,
+        &stats,
+        &client_cert,
+    )
+    .await?;
     let Some(ca_error) = attempt.provisional_ca_error.clone() else {
         let info = TlsConnectionInfo {
             fingerprint: attempt.fingerprint,
@@ -1598,6 +1991,10 @@ pub async fn connect_tls(
             cipher_suite: attempt.cipher_suite,
             alpn: attempt.alpn,
             server_name: name_text,
+            client_cert_configured: client_cert.is_some(),
+            client_cert_fingerprint: client_cert.as_ref().map(|c| c.fingerprint),
+            mtls_required: attempt.mtls_required,
+            client_cert_confirmed: attempt.client_cert_confirmed,
         };
         return Ok((attempt.stream, attempt.peer, info));
     };
@@ -1679,6 +2076,7 @@ pub async fn connect_tls(
         },
         mozilla_roots(),
         &stats,
+        &client_cert,
     )
     .await?;
     let info = TlsConnectionInfo {
@@ -1688,36 +2086,122 @@ pub async fn connect_tls(
         cipher_suite: attempt.cipher_suite,
         alpn: attempt.alpn,
         server_name: name_text,
+        client_cert_configured: client_cert.is_some(),
+        client_cert_fingerprint: client_cert.as_ref().map(|c| c.fingerprint),
+        mtls_required: attempt.mtls_required,
+        client_cert_confirmed: attempt.client_cert_confirmed,
     };
     Ok((attempt.stream, attempt.peer, info))
+}
+
+/// One accepted TLS control connection plus what the handshake
+/// established. Safe to log: fingerprints are public.
+#[derive(Debug)]
+pub struct AcceptedTls {
+    pub stream: ServerTlsStream,
+    /// Negotiated ALPN, e.g. `yuanqi-shenkong/2`; `None` for a
+    /// client that offered none (older Android).
+    pub alpn: Option<String>,
+    /// e.g. `TLS 1.3`; `None` only if rustls did not report one.
+    pub protocol_version: Option<String>,
+    /// Fingerprint of the client leaf certificate the handshake
+    /// verified, when the client presented one (mTLS).
+    pub client_cert_fingerprint: Option<Fingerprint>,
 }
 
 /// Accept one TLS connection on the server side, with the handshake
 /// timeout. Plaintext peers fail here; the caller logs the failure
 /// and counts it toward the auth-failure limiter. Absent ALPN is
 /// accepted (older Android); a mismatched offered ALPN is rejected
-/// by rustls.
+/// by rustls. When the client certificate is required
+/// (`mtls_required`, i.e. the acceptor was built with a client CA)
+/// a missing/invalid/expired client certificate fails this
+/// handshake, before any auth frame is read.
+///
+/// On ALPN `/2` connections the pre-auth `ServerReady` frame is
+/// written here, immediately after the handshake, reporting
+/// `mtls_required` and the verified client-certificate fingerprint
+/// (if any). The client waits for it before sending its auth
+/// token, which is what keeps the token out of a connection the
+/// server rejects for a bad client certificate under TLS 1.3.
+/// Older peers (ALPN `/1` or none) are sent nothing extra and
+/// behave exactly as before.
 pub async fn accept_tls(
     acceptor: &TlsAcceptor,
     stream: TcpStream,
     peer: SocketAddr,
     stats: Option<Arc<TrafficCounters>>,
-) -> Result<ServerTlsStream, TlsError> {
+    mtls_required: bool,
+) -> Result<AcceptedTls, TlsError> {
     let counting = CountingStream::new(stream, stats);
-    match timeout(TLS_HANDSHAKE_TIMEOUT, acceptor.accept(counting)).await {
-        Ok(Ok(stream)) => Ok(stream),
-        Ok(Err(e)) => Err(TlsError::Handshake {
-            server: peer.to_string(),
-            reason: sanitize_for_log(&e.to_string()),
-        }),
-        Err(_) => Err(TlsError::Handshake {
-            server: peer.to_string(),
-            reason: format!(
-                "handshake timed out after {}s",
-                TLS_HANDSHAKE_TIMEOUT.as_secs()
-            ),
-        }),
+    let mut stream = match timeout(TLS_HANDSHAKE_TIMEOUT, acceptor.accept(counting)).await {
+        Ok(Ok(stream)) => stream,
+        Ok(Err(e)) => {
+            return Err(TlsError::Handshake {
+                server: peer.to_string(),
+                reason: sanitize_for_log(&e.to_string()),
+            })
+        }
+        Err(_) => {
+            return Err(TlsError::Handshake {
+                server: peer.to_string(),
+                reason: format!(
+                    "handshake timed out after {}s",
+                    TLS_HANDSHAKE_TIMEOUT.as_secs()
+                ),
+            })
+        }
+    };
+    let (alpn, protocol_version, client_cert_fingerprint) = {
+        let (_, conn) = stream.get_ref();
+        let alpn = conn
+            .alpn_protocol()
+            .map(|p| String::from_utf8_lossy(p).into_owned());
+        let protocol_version = conn.protocol_version().map(|v| match v {
+            rustls::ProtocolVersion::TLSv1_3 => "TLS 1.3".to_string(),
+            rustls::ProtocolVersion::TLSv1_2 => "TLS 1.2".to_string(),
+            other => format!("{:?}", other),
+        });
+        let client_cert_fingerprint = conn
+            .peer_certificates()
+            .and_then(|certs| certs.first())
+            .map(|leaf| Fingerprint::of_der(leaf.as_ref()));
+        (alpn, protocol_version, client_cert_fingerprint)
+    };
+    if alpn.as_deref() == Some("yuanqi-shenkong/2") {
+        let ready = crate::protocol::Frame::ServerReady {
+            mtls_required,
+            client_cert_sha256: client_cert_fingerprint.map(|fp| *fp.as_bytes()),
+        };
+        let write = async {
+            crate::protocol::write_frame(&mut stream, &ready).await?;
+            tokio::io::AsyncWriteExt::flush(&mut stream).await
+        };
+        match timeout(TLS_HANDSHAKE_TIMEOUT, write).await {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => {
+                return Err(TlsError::Handshake {
+                    server: peer.to_string(),
+                    reason: format!(
+                        "cannot confirm TLS handshake to peer: {}",
+                        sanitize_for_log(&e.to_string())
+                    ),
+                })
+            }
+            Err(_) => {
+                return Err(TlsError::Handshake {
+                    server: peer.to_string(),
+                    reason: "timed out confirming TLS handshake to peer".to_string(),
+                })
+            }
+        }
     }
+    Ok(AcceptedTls {
+        stream,
+        alpn,
+        protocol_version,
+        client_cert_fingerprint,
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -1733,6 +2217,12 @@ pub struct ServerIdentity {
     pub key_path: PathBuf,
     /// True when this call generated a new self-signed identity.
     pub generated: bool,
+    /// True when mTLS is required (`--tls-client-ca` configured):
+    /// clients/operators must present a certificate chaining to
+    /// that CA or the handshake fails before authentication.
+    pub client_auth_required: bool,
+    /// The configured client CA bundle path, when mTLS is on.
+    pub client_ca_path: Option<PathBuf>,
 }
 
 impl fmt::Debug for ServerIdentity {
@@ -1742,6 +2232,8 @@ impl fmt::Debug for ServerIdentity {
             .field("cert_path", &self.cert_path)
             .field("key_path", &self.key_path)
             .field("generated", &self.generated)
+            .field("client_auth_required", &self.client_auth_required)
+            .field("client_ca_path", &self.client_ca_path)
             .finish()
     }
 }
@@ -1770,21 +2262,32 @@ fn read_pem_file(path: &Path, what: &str) -> Result<Vec<u8>, TlsError> {
 /// but clients enforce anyway: expired / not-yet-valid leaf, and a
 /// key file readable beyond its owner.
 fn warn_identity_problems(cert_path: &Path, key_path: &Path, leaf_der: &[u8]) {
+    warn_certificate_problems("server TLS", cert_path, key_path, leaf_der);
+}
+
+/// Warn (never fail) on certificate problems the operator should
+/// fix but the peer enforces anyway: expired / not-yet-valid leaf,
+/// and a key file readable beyond its owner. `label` is "server
+/// TLS" or "client TLS". The same standard applies to the server
+/// identity key and the mTLS client key.
+fn warn_certificate_problems(label: &str, cert_path: &Path, key_path: &Path, leaf_der: &[u8]) {
     #[cfg(not(unix))]
     let _ = key_path; // key-permission warning is Unix-only
     if let Some((not_before, not_after)) = cert_validity(leaf_der) {
         let now = now_unix();
         if now > not_after {
             tracing::warn!(
-                "server TLS certificate {} expired on {}; clients will \
+                "{} certificate {} expired on {}; the peer will \
                  refuse it until it is renewed or regenerated",
+                label,
                 cert_path.display(),
                 format_unix_date(not_after)
             );
         } else if now < not_before {
             tracing::warn!(
-                "server TLS certificate {} is not valid before {}; \
-                 clients will refuse it until then (check the clock)",
+                "{} certificate {} is not valid before {}; \
+                 the peer will refuse it until then (check the clock)",
+                label,
                 cert_path.display(),
                 format_unix_date(not_before)
             );
@@ -1797,8 +2300,9 @@ fn warn_identity_problems(cert_path: &Path, key_path: &Path, leaf_der: &[u8]) {
             let mode = md.permissions().mode() & 0o777;
             if mode & 0o077 != 0 {
                 tracing::warn!(
-                    "server TLS key {} is accessible beyond its owner \
+                    "{} key {} is accessible beyond its owner \
                      (mode {:o}); restrict it with: chmod 600 {}",
+                    label,
                     key_path.display(),
                     mode,
                     key_path.display()
@@ -1812,6 +2316,7 @@ fn build_acceptor(
     cert_path: &Path,
     key_path: &Path,
     generated: bool,
+    client_ca: Option<&Path>,
 ) -> Result<ServerIdentity, TlsError> {
     let cert_pem = read_pem_file(cert_path, "certificate file")?;
     let chain: Vec<CertificateDer<'static>> = CertificateDer::pem_slice_iter(&cert_pem)
@@ -1846,25 +2351,48 @@ fn build_acceptor(
             ))
         })?;
 
-    let mut config = ServerConfig::builder()
-        .with_no_client_auth()
-        .with_single_cert(chain, key)
-        .map_err(|e| {
-            identity_err(format!(
-                "certificate {} and key {} do not form a usable \
-                 identity (mismatched or unsupported key?): {}",
-                cert_path.display(),
-                key_path.display(),
-                e
-            ))
-        })?;
-    config.alpn_protocols = vec![ALPN_PROTOCOL.to_vec()];
+    // mTLS: with a client CA configured, require a client
+    // certificate chaining to it (chain, expiry and clientAuth
+    // usage verified by webpki during the handshake). Without
+    // one, no client certificate is requested — the original
+    // behaviour, unchanged.
+    let builder = ServerConfig::builder();
+    let builder = match client_ca {
+        Some(ca_path) => {
+            let roots = load_ca_roots_labeled(ca_path, "client CA certificate file")?;
+            let verifier =
+                rustls::server::WebPkiClientVerifier::builder(Arc::new(roots))
+                    .build()
+                    .map_err(|e| {
+                        TlsError::InvalidConfig(format!(
+                            "client CA certificate file {}: cannot build \
+                             client certificate verifier: {}",
+                            ca_path.display(),
+                            e
+                        ))
+                    })?;
+            builder.with_client_cert_verifier(verifier)
+        }
+        None => builder.with_no_client_auth(),
+    };
+    let mut config = builder.with_single_cert(chain, key).map_err(|e| {
+        identity_err(format!(
+            "certificate {} and key {} do not form a usable \
+             identity (mismatched or unsupported key?): {}",
+            cert_path.display(),
+            key_path.display(),
+            e
+        ))
+    })?;
+    config.alpn_protocols = alpn_protocols();
     Ok(ServerIdentity {
         acceptor: TlsAcceptor::from(Arc::new(config)),
         fingerprint,
         cert_path: cert_path.to_path_buf(),
         key_path: key_path.to_path_buf(),
         generated,
+        client_auth_required: client_ca.is_some(),
+        client_ca_path: client_ca.map(|p| p.to_path_buf()),
     })
 }
 
@@ -1887,11 +2415,58 @@ fn validate_san_name(name: &str) -> Result<String, TlsError> {
     Ok(name.to_string())
 }
 
+/// Write a brand-new PEM file: `create_new` (never overwrite an
+/// existing identity/certificate), exactly `mode` on Unix
+/// regardless of umask (keys 0600, certificates 0644), fsynced.
+fn write_new_pem(path: &Path, contents: &str, mode: u32, what: &str) -> Result<(), TlsError> {
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(mode);
+    }
+    #[cfg(not(unix))]
+    let _ = mode;
+    let mut file = options.open(path).map_err(|e| {
+        if e.kind() == io::ErrorKind::AlreadyExists {
+            identity_err(format!(
+                "{} already exists; refusing to overwrite it. Move it \
+                 aside deliberately or choose another output directory",
+                path.display()
+            ))
+        } else {
+            identity_err(format!(
+                "cannot create {} {}: {}",
+                what,
+                path.display(),
+                e
+            ))
+        }
+    })?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        file.set_permissions(std::fs::Permissions::from_mode(mode))
+            .map_err(|e| {
+                identity_err(format!(
+                    "cannot set permissions on {}: {}",
+                    path.display(),
+                    e
+                ))
+            })?;
+    }
+    file.write_all(contents.as_bytes())
+        .and_then(|()| file.sync_all())
+        .map_err(|e| identity_err(format!("cannot write {}: {}", path.display(), e)))
+}
+
 fn generate_identity(
     cert_path: &Path,
     key_path: &Path,
     listen: SocketAddr,
     names: &[String],
+    client_ca: Option<&Path>,
 ) -> Result<ServerIdentity, TlsError> {
     // SANs: localhost + loopback IPs always, the specific listen IP
     // when there is one, then configured names. De-duplicated,
@@ -1940,52 +2515,13 @@ fn generate_identity(
     // Key first, create_new, 0600: never overwrite an existing
     // identity, and never leave a cert whose key we failed to write
     // (the reverse order could strand a mismatched pair).
-    let write_new = |path: &Path, contents: &str, mode: u32| -> Result<(), TlsError> {
-        let mut options = std::fs::OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(mode);
-        }
-        #[cfg(not(unix))]
-        let _ = mode;
-        let mut file = options.open(path).map_err(|e| {
-            if e.kind() == io::ErrorKind::AlreadyExists {
-                identity_err(format!(
-                    "{} appeared while generating the server identity; \
-                     restart to load the existing identity instead of \
-                     overwriting it",
-                    path.display()
-                ))
-            } else {
-                identity_err(format!("cannot create {}: {}", path.display(), e))
-            }
-        })?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            // Exactly `mode` regardless of umask (key 0600, cert 0644).
-            file.set_permissions(std::fs::Permissions::from_mode(mode))
-                .map_err(|e| {
-                    identity_err(format!(
-                        "cannot set permissions on {}: {}",
-                        path.display(),
-                        e
-                    ))
-                })?;
-        }
-        file.write_all(contents.as_bytes())
-            .and_then(|()| file.sync_all())
-            .map_err(|e| identity_err(format!("cannot write {}: {}", path.display(), e)))
-    };
-    write_new(key_path, &key_pair.serialize_pem(), 0o600)?;
-    if let Err(e) = write_new(cert_path, &cert.pem(), 0o644) {
+    write_new_pem(key_path, &key_pair.serialize_pem(), 0o600, "server identity")?;
+    if let Err(e) = write_new_pem(cert_path, &cert.pem(), 0o644, "server identity") {
         // Do not strand a lone key we just created.
         let _ = std::fs::remove_file(key_path);
         return Err(e);
     }
-    build_acceptor(cert_path, key_path, true)
+    build_acceptor(cert_path, key_path, true, client_ca)
 }
 
 /// Load or generate the server identity described by `options`.
@@ -2011,7 +2547,7 @@ pub fn load_server_identity(
                      and are ignored"
                 );
             }
-            build_acceptor(cert, key, false)
+            build_acceptor(cert, key, false, options.client_ca.as_deref())
         }
         (Some(_), None) | (None, Some(_)) => Err(TlsError::InvalidConfig(
             "TLS certificate and key must be configured together \
@@ -2041,8 +2577,16 @@ pub fn load_server_identity(
             let cert_path = dir.join(SERVER_CERT_FILE);
             let key_path = dir.join(SERVER_KEY_FILE);
             match (cert_path.exists(), key_path.exists()) {
-                (true, true) => build_acceptor(&cert_path, &key_path, false),
-                (false, false) => generate_identity(&cert_path, &key_path, listen, &options.names),
+                (true, true) => {
+                    build_acceptor(&cert_path, &key_path, false, options.client_ca.as_deref())
+                }
+                (false, false) => generate_identity(
+                    &cert_path,
+                    &key_path,
+                    listen,
+                    &options.names,
+                    options.client_ca.as_deref(),
+                ),
                 (true, false) => Err(identity_err(format!(
                     "{} exists but {} is missing; refusing to silently \
                      change the server identity. Restore the key, or \
@@ -2064,6 +2608,256 @@ pub fn load_server_identity(
             }
         }
     }
+}
+
+
+// ---------------------------------------------------------------------------
+// Client CA / client certificate generation (the `cert` subcommand)
+// ---------------------------------------------------------------------------
+
+/// File names written by [`generate_client_ca`].
+pub const CLIENT_CA_CERT_FILE: &str = "ca.pem";
+/// File names written by [`generate_client_ca`].
+pub const CLIENT_CA_KEY_FILE: &str = "ca-key.pem";
+/// File names written by [`issue_client_certificate`].
+pub const CLIENT_CERT_FILE: &str = "client-cert.pem";
+/// File names written by [`issue_client_certificate`].
+pub const CLIENT_KEY_FILE: &str = "client-key.pem";
+
+/// A freshly generated client CA (paths + public fingerprint).
+#[derive(Debug, Clone)]
+pub struct GeneratedClientCa {
+    pub cert_path: PathBuf,
+    pub key_path: PathBuf,
+    pub fingerprint: Fingerprint,
+}
+
+/// A freshly issued client certificate (paths + public fingerprint).
+#[derive(Debug, Clone)]
+pub struct IssuedClientCertificate {
+    pub cert_path: PathBuf,
+    pub key_path: PathBuf,
+    pub fingerprint: Fingerprint,
+}
+
+fn validate_cert_name(name: &str, what: &str) -> Result<String, TlsError> {
+    let name = name.trim();
+    if name.is_empty()
+        || name.chars().count() > 64
+        || name.chars().any(|c| c.is_control())
+    {
+        return Err(TlsError::InvalidConfig(format!(
+            "bad {} name {:?}: expected 1-64 characters without control characters",
+            what,
+            sanitize_for_log(name)
+        )));
+    }
+    Ok(name.to_string())
+}
+
+fn validate_cert_days(days: u32) -> Result<u32, TlsError> {
+    if days == 0 || days > 36500 {
+        return Err(TlsError::InvalidConfig(
+            "certificate validity must be 1-36500 days".to_string(),
+        ));
+    }
+    Ok(days)
+}
+
+/// Set validity on `params`: about a day of clock-skew grace,
+/// then `days` of life, as whole UTC days around today.
+fn set_validity(params: &mut rcgen::CertificateParams, days: u32) {
+    let today_days = now_unix().div_euclid(86400);
+    let (by, bm, bd) = civil_from_days(today_days - 1);
+    let (ay, am, ad) = civil_from_days(today_days + days as i64);
+    params.not_before = rcgen::date_time_ymd(by as i32, bm as u8, bd as u8);
+    params.not_after = rcgen::date_time_ymd(ay as i32, am as u8, ad as u8);
+}
+
+fn ensure_output_dir(dir: &Path) -> Result<(), TlsError> {
+    if !dir.exists() {
+        std::fs::create_dir_all(dir).map_err(|e| {
+            identity_err(format!(
+                "cannot create output directory {}: {}",
+                dir.display(),
+                e
+            ))
+        })?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            // A directory we create may hold private keys: 0700.
+            let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+        }
+    }
+    Ok(())
+}
+
+/// Generate a self-signed client CA for mTLS: `ca.pem` (0644) and
+/// `ca-key.pem` (0600) in `out_dir`, ECDSA P-256, CA basic
+/// constraints with certificate/CRL signing usage. Refuses to
+/// overwrite existing files. The server only ever needs `ca.pem`
+/// (`--tls-client-ca`); keep `ca-key.pem` private and preferably
+/// off the server — whoever holds it can issue client
+/// certificates the server will accept.
+pub fn generate_client_ca(
+    out_dir: &Path,
+    name: &str,
+    days: u32,
+) -> Result<GeneratedClientCa, TlsError> {
+    let name = validate_cert_name(name, "client CA")?;
+    let days = validate_cert_days(days)?;
+    ensure_output_dir(out_dir)?;
+    let cert_path = out_dir.join(CLIENT_CA_CERT_FILE);
+    let key_path = out_dir.join(CLIENT_CA_KEY_FILE);
+    let key_pair = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256)
+        .map_err(|e| identity_err(format!("cannot generate ECDSA P-256 key: {}", e)))?;
+    let mut params = rcgen::CertificateParams::new(Vec::<String>::new())
+        .map_err(|e| identity_err(format!("cannot build certificate parameters: {}", e)))?;
+    params
+        .distinguished_name
+        .push(rcgen::DnType::CommonName, name);
+    params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+    params.key_usages = vec![
+        rcgen::KeyUsagePurpose::KeyCertSign,
+        rcgen::KeyUsagePurpose::CrlSign,
+    ];
+    set_validity(&mut params, days);
+    let cert = params
+        .self_signed(&key_pair)
+        .map_err(|e| identity_err(format!("cannot self-sign client CA: {}", e)))?;
+    // Key first, create_new: never overwrite, never strand a cert
+    // whose key failed to write.
+    write_new_pem(&key_path, &key_pair.serialize_pem(), 0o600, "client CA key")?;
+    if let Err(e) = write_new_pem(&cert_path, &cert.pem(), 0o644, "client CA certificate") {
+        let _ = std::fs::remove_file(&key_path);
+        return Err(e);
+    }
+    Ok(GeneratedClientCa {
+        fingerprint: Fingerprint::of_der(cert.der().as_ref()),
+        cert_path,
+        key_path,
+    })
+}
+
+/// Issue one client certificate from an existing client CA:
+/// `client-cert.pem` (0644, leaf + CA chain) and
+/// `client-key.pem` (0600) in `out_dir`, ECDSA P-256, clientAuth
+/// usage, common name `name` (also a DNS SAN, so the name is
+/// visible in the certificate). Refuses to overwrite existing
+/// files. Issue a separate certificate per client/operator so one
+/// can be retired without touching the others. There is no
+/// revocation list: retiring a certificate means rotating the CA
+/// (or waiting for expiry), so keep validity periods deliberate.
+pub fn issue_client_certificate(
+    ca_cert_path: &Path,
+    ca_key_path: &Path,
+    out_dir: &Path,
+    name: &str,
+    days: u32,
+) -> Result<IssuedClientCertificate, TlsError> {
+    let name = validate_cert_name(name, "client certificate")?;
+    let days = validate_cert_days(days)?;
+    ensure_output_dir(out_dir)?;
+    let cert_path = out_dir.join(CLIENT_CERT_FILE);
+    let key_path = out_dir.join(CLIENT_KEY_FILE);
+
+    let ca_cert_pem = read_pem_file(ca_cert_path, "client CA certificate file")?;
+    let ca_cert_text = String::from_utf8(ca_cert_pem).map_err(|_| {
+        TlsError::InvalidConfig(format!(
+            "client CA certificate file {} is not PEM text",
+            ca_cert_path.display()
+        ))
+    })?;
+    // The CA file must hold exactly the CA certificate we sign
+    // with; it is also appended to the issued chain.
+    let ca_chain: Vec<CertificateDer<'static>> =
+        CertificateDer::pem_slice_iter(ca_cert_text.as_bytes())
+            .collect::<Result<_, _>>()
+            .map_err(|e| {
+                TlsError::InvalidConfig(format!(
+                    "cannot parse client CA certificate file {}: {}",
+                    ca_cert_path.display(),
+                    e
+                ))
+            })?;
+    if ca_chain.is_empty() {
+        return Err(TlsError::InvalidConfig(format!(
+            "client CA certificate file {} holds no CERTIFICATE block",
+            ca_cert_path.display()
+        )));
+    }
+    warn_certificate_problems(
+        "client CA",
+        ca_cert_path,
+        ca_key_path,
+        ca_chain[0].as_ref(),
+    );
+    let ca_key_pem = read_pem_file(ca_key_path, "client CA key file")?;
+    let ca_key_text = String::from_utf8(ca_key_pem).map_err(|_| {
+        TlsError::InvalidConfig(format!(
+            "client CA key file {} is not PEM text",
+            ca_key_path.display()
+        ))
+    })?;
+    // The key bytes are never logged or included in errors.
+    let ca_key = rcgen::KeyPair::from_pem(&ca_key_text).map_err(|e| {
+        TlsError::InvalidConfig(format!(
+            "client CA key file {} holds no supported private key \
+             (expected an unencrypted PKCS#8 PEM key): {}",
+            ca_key_path.display(),
+            e
+        ))
+    })?;
+    let issuer = rcgen::Issuer::from_ca_cert_pem(&ca_cert_text, &ca_key).map_err(|e| {
+        TlsError::InvalidConfig(format!(
+            "cannot use client CA certificate {} as an issuer: {}",
+            ca_cert_path.display(),
+            e
+        ))
+    })?;
+
+    let key_pair = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256)
+        .map_err(|e| identity_err(format!("cannot generate ECDSA P-256 key: {}", e)))?;
+    // SAN: the name when it is a valid DNS name / IP, so the
+    // certificate carries a human-checkable identity. Names that
+    // are not valid SANs live in the common name only.
+    let sans = if validate_san_name(&name).is_ok() {
+        vec![name.clone()]
+    } else {
+        Vec::new()
+    };
+    let mut params = rcgen::CertificateParams::new(sans)
+        .map_err(|e| identity_err(format!("cannot build certificate parameters: {}", e)))?;
+    params
+        .distinguished_name
+        .push(rcgen::DnType::CommonName, name);
+    params.is_ca = rcgen::IsCa::ExplicitNoCa;
+    params.key_usages = vec![rcgen::KeyUsagePurpose::DigitalSignature];
+    params.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ClientAuth];
+    set_validity(&mut params, days);
+    let cert = params.signed_by(&key_pair, &issuer).map_err(|e| {
+        identity_err(format!(
+            "cannot sign client certificate with CA {} (does the CA \
+             key match the CA certificate?): {}",
+            ca_cert_path.display(),
+            e
+        ))
+    })?;
+    // Leaf first, then the CA, so the chain is complete wherever
+    // the certificate is presented.
+    let chain_pem = format!("{}{}", cert.pem(), ca_cert_text.trim_end());
+    let chain_pem = format!("{}\n", chain_pem.trim_end());
+    write_new_pem(&key_path, &key_pair.serialize_pem(), 0o600, "client key")?;
+    if let Err(e) = write_new_pem(&cert_path, &chain_pem, 0o644, "client certificate") {
+        let _ = std::fs::remove_file(&key_path);
+        return Err(e);
+    }
+    Ok(IssuedClientCertificate {
+        fingerprint: Fingerprint::of_der(cert.der().as_ref()),
+        cert_path,
+        key_path,
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -2114,6 +2908,10 @@ mod tests {
 
     /// Echo server over TLS; handshake failures are dropped.
     async fn spawn_echo_server(acceptor: TlsAcceptor) -> SocketAddr {
+        spawn_echo_server_mtls(acceptor, false).await
+    }
+
+    async fn spawn_echo_server_mtls(acceptor: TlsAcceptor, mtls_required: bool) -> SocketAddr {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move {
@@ -2123,7 +2921,10 @@ mod tests {
                 };
                 let acceptor = acceptor.clone();
                 tokio::spawn(async move {
-                    if let Ok(mut tls) = accept_tls(&acceptor, stream, peer, None).await {
+                    if let Ok(accepted) =
+                        accept_tls(&acceptor, stream, peer, None, mtls_required).await
+                    {
+                        let mut tls = accepted.stream;
                         let mut buf = [0u8; 1024];
                         loop {
                             match tls.read(&mut buf).await {
@@ -2366,7 +3167,10 @@ mod tests {
         assert_eq!(info.fingerprint, fingerprint);
         assert_eq!(info.trust_method, TrustMethod::Pinned);
         assert_eq!(info.protocol_version.as_deref(), Some("TLS 1.3"));
-        assert_eq!(info.alpn.as_deref(), Some("yuanqi-shenkong/1"));
+        assert_eq!(info.alpn.as_deref(), Some("yuanqi-shenkong/2"));
+        assert_eq!(info.mtls_required, Some(false));
+        assert!(!info.client_cert_configured);
+        assert!(!info.client_cert_confirmed);
         assert!(info.cipher_suite.is_some());
         stream.write_all(b"ping").await.unwrap();
         let mut buf = [0u8; 4];
@@ -2391,8 +3195,9 @@ mod tests {
         // none (in particular, no auth token).
         let server = tokio::spawn(async move {
             let (stream, peer) = listener.accept().await.unwrap();
-            match accept_tls(&acceptor, stream, peer, None).await {
-                Ok(mut tls) => {
+            match accept_tls(&acceptor, stream, peer, None, false).await {
+                Ok(accepted) => {
+                    let mut tls = accepted.stream;
                     let mut buf = [0u8; 64];
                     match timeout(Duration::from_secs(5), tls.read(&mut buf)).await {
                         Ok(Ok(n)) => n,
@@ -2526,7 +3331,7 @@ mod tests {
         let acceptor = identity.acceptor.clone();
         let server = tokio::spawn(async move {
             let (stream, peer) = listener.accept().await.unwrap();
-            accept_tls(&acceptor, stream, peer, None).await
+            accept_tls(&acceptor, stream, peer, None, false).await
         });
         let mut plain = TcpStream::connect(addr).await.unwrap();
         // A plaintext frame: length prefix + type byte + token-ish
@@ -2751,6 +3556,7 @@ mod tests {
                 expected: identity.fingerprint,
             },
             mozilla_roots(),
+            None,
         )
         .unwrap();
         let mut config = (*config).clone();
@@ -2792,7 +3598,10 @@ mod tests {
                     let acceptor = acceptor.clone();
                     let first_closed = first_closed.clone();
                     tokio::spawn(async move {
-                        if let Ok(mut tls) = accept_tls(&acceptor, stream, peer, None).await {
+                        if let Ok(accepted) =
+                            accept_tls(&acceptor, stream, peer, None, false).await
+                        {
+                            let mut tls = accepted.stream;
                             let mut buf = [0u8; 64];
                             loop {
                                 match tls.read(&mut buf).await {
@@ -2844,6 +3653,490 @@ mod tests {
         let mut buf = [0u8; 2];
         stream.read_exact(&mut buf).await.unwrap();
         assert_eq!(&buf, b"ok");
+    }
+
+
+    /// mTLS fixture: generated client CA + one issued client
+    /// certificate + a server identity requiring that CA.
+    /// Returns (identity, ca, issued).
+    fn mtls_fixture(
+        dir: &Path,
+    ) -> (ServerIdentity, GeneratedClientCa, IssuedClientCertificate) {
+        let ca = generate_client_ca(&dir.join("ca"), "test client CA", 365).unwrap();
+        let issued = issue_client_certificate(
+            &ca.cert_path,
+            &ca.key_path,
+            &dir.join("client"),
+            "office-pc",
+            365,
+        )
+        .unwrap();
+        let identity = load_server_identity(
+            &ServerTlsOptions {
+                cert_dir: Some(dir.join("server")),
+                client_ca: Some(ca.cert_path.clone()),
+                ..Default::default()
+            },
+            "127.0.0.1:7000".parse().unwrap(),
+        )
+        .unwrap();
+        assert!(identity.client_auth_required);
+        (identity, ca, issued)
+    }
+
+    fn mtls_client_options(dir: &Path, issued: &IssuedClientCertificate) -> ClientTlsOptions {
+        let mut options = client_options(dir);
+        options.client_cert = Some(issued.cert_path.clone());
+        options.client_key = Some(issued.key_path.clone());
+        options
+    }
+
+    #[tokio::test]
+    async fn mtls_correct_client_certificate_connects_and_is_confirmed() {
+        let dir = TempDir::new("mtls-ok");
+        let (identity, _ca, issued) = mtls_fixture(dir.path());
+        let fingerprint = identity.fingerprint;
+        let addr = spawn_echo_server_mtls(identity.acceptor, true).await;
+        let mut options = mtls_client_options(dir.path(), &issued);
+        options.fingerprint = Some(fingerprint);
+        let (mut stream, _, info) = connect_tls(&addr.to_string(), &options, None)
+            .await
+            .unwrap();
+        assert_eq!(info.mtls_required, Some(true));
+        assert!(info.client_cert_configured);
+        assert!(info.client_cert_confirmed);
+        assert_eq!(info.client_cert_fingerprint, Some(issued.fingerprint));
+        assert!(info.to_string().contains("mTLS"));
+        stream.write_all(b"ping").await.unwrap();
+        let mut buf = [0u8; 4];
+        stream.read_exact(&mut buf).await.unwrap();
+        assert_eq!(&buf, b"ping");
+    }
+
+    #[tokio::test]
+    async fn mtls_no_client_certificate_rejected_before_auth() {
+        let dir = TempDir::new("mtls-none");
+        let (identity, _ca, _issued) = mtls_fixture(dir.path());
+        let fingerprint = identity.fingerprint;
+        let addr = spawn_echo_server_mtls(identity.acceptor, true).await;
+        let mut options = client_options(dir.path());
+        options.fingerprint = Some(fingerprint);
+        let err = connect_tls(&addr.to_string(), &options, None)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, TlsError::ClientCertificateRejected { .. }),
+            "{}",
+            err
+        );
+        assert!(err.is_fatal());
+        assert!(err.to_string().contains("--tls-client-cert"), "{}", err);
+    }
+
+    #[test]
+    fn decrypt_error_alert_maps_to_client_cert_rejection_only_with_cert() {
+        let error = io::Error::new(
+            io::ErrorKind::InvalidData,
+            "received fatal alert: DecryptError",
+        );
+        let with_cert =
+            map_handshake_error("example:7000", &Capture::default(), &error, true);
+        assert!(
+            matches!(with_cert, TlsError::ClientCertificateRejected { .. }),
+            "{}",
+            with_cert
+        );
+        assert!(with_cert.is_fatal());
+        let without_cert =
+            map_handshake_error("example:7000", &Capture::default(), &error, false);
+        assert!(
+            matches!(without_cert, TlsError::Handshake { .. }),
+            "{}",
+            without_cert
+        );
+    }
+
+    #[tokio::test]
+    async fn mtls_wrong_ca_client_certificate_rejected() {
+        let dir = TempDir::new("mtls-wrong-ca");
+        let (identity, _ca, _issued) = mtls_fixture(dir.path());
+        let fingerprint = identity.fingerprint;
+        let addr = spawn_echo_server_mtls(identity.acceptor, true).await;
+        // A perfectly valid client certificate — from another CA.
+        let other_ca =
+            generate_client_ca(&dir.path().join("other-ca"), "other CA", 365).unwrap();
+        let other = issue_client_certificate(
+            &other_ca.cert_path,
+            &other_ca.key_path,
+            &dir.path().join("other-client"),
+            "office-pc",
+            365,
+        )
+        .unwrap();
+        let mut options = mtls_client_options(dir.path(), &other);
+        options.fingerprint = Some(fingerprint);
+        let err = connect_tls(&addr.to_string(), &options, None)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, TlsError::ClientCertificateRejected { .. }),
+            "{}",
+            err
+        );
+        assert!(err.is_fatal());
+    }
+
+    /// Hand-crafted CA + client leaf with caller-chosen validity,
+    /// for the expired-certificate case the generator cannot make.
+    fn client_leaf_fixture(
+        dir: &Path,
+        not_before: (i32, u8, u8),
+        not_after: (i32, u8, u8),
+    ) -> (PathBuf, PathBuf, PathBuf) {
+        let ca_key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+        let mut ca_params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+        ca_params
+            .distinguished_name
+            .push(rcgen::DnType::CommonName, "leaf fixture CA");
+        ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        ca_params.key_usages = vec![
+            rcgen::KeyUsagePurpose::KeyCertSign,
+            rcgen::KeyUsagePurpose::CrlSign,
+        ];
+        let ca_cert = ca_params.self_signed(&ca_key).unwrap();
+        let leaf_key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+        let mut leaf_params =
+            rcgen::CertificateParams::new(vec!["office-pc".to_string()]).unwrap();
+        leaf_params
+            .distinguished_name
+            .push(rcgen::DnType::CommonName, "office-pc");
+        leaf_params.is_ca = rcgen::IsCa::ExplicitNoCa;
+        leaf_params.key_usages = vec![rcgen::KeyUsagePurpose::DigitalSignature];
+        leaf_params.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ClientAuth];
+        leaf_params.not_before =
+            rcgen::date_time_ymd(not_before.0, not_before.1, not_before.2);
+        leaf_params.not_after = rcgen::date_time_ymd(not_after.0, not_after.1, not_after.2);
+        let issuer = rcgen::Issuer::from_params(&ca_params, &ca_key);
+        let leaf_cert = leaf_params.signed_by(&leaf_key, &issuer).unwrap();
+        let ca_path = dir.join("leaf-ca.pem");
+        std::fs::write(&ca_path, ca_cert.pem()).unwrap();
+        let cert_path = dir.join("leaf-client-cert.pem");
+        std::fs::write(&cert_path, format!("{}{}", leaf_cert.pem(), ca_cert.pem())).unwrap();
+        let key_path = dir.join("leaf-client-key.pem");
+        std::fs::write(&key_path, leaf_key.serialize_pem()).unwrap();
+        (ca_path, cert_path, key_path)
+    }
+
+    #[tokio::test]
+    async fn mtls_expired_client_certificate_rejected() {
+        let dir = TempDir::new("mtls-expired");
+        let (ca_path, cert_path, key_path) =
+            client_leaf_fixture(dir.path(), (2020, 1, 1), (2021, 1, 1));
+        let identity = load_server_identity(
+            &ServerTlsOptions {
+                cert_dir: Some(dir.path().join("server")),
+                client_ca: Some(ca_path),
+                ..Default::default()
+            },
+            "127.0.0.1:7000".parse().unwrap(),
+        )
+        .unwrap();
+        let fingerprint = identity.fingerprint;
+        let addr = spawn_echo_server_mtls(identity.acceptor, true).await;
+        let mut options = client_options(dir.path());
+        options.fingerprint = Some(fingerprint);
+        options.client_cert = Some(cert_path);
+        options.client_key = Some(key_path);
+        let err = connect_tls(&addr.to_string(), &options, None)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, TlsError::ClientCertificateRejected { .. }),
+            "{}",
+            err
+        );
+        assert!(err.is_fatal());
+    }
+
+    #[tokio::test]
+    async fn mtls_off_by_default_and_configured_cert_is_not_required() {
+        // Default server (no client CA): a client without a
+        // certificate connects exactly as before, and a client
+        // with one configured also connects (the server simply
+        // does not request it; status says configured, not
+        // confirmed).
+        let dir = TempDir::new("mtls-off");
+        let identity = test_identity(dir.path());
+        assert!(!identity.client_auth_required);
+        let fingerprint = identity.fingerprint;
+        let addr = spawn_echo_server(identity.acceptor).await;
+
+        let mut options = client_options(dir.path());
+        options.fingerprint = Some(fingerprint);
+        let (_stream, _, info) = connect_tls(&addr.to_string(), &options, None)
+            .await
+            .unwrap();
+        assert_eq!(info.mtls_required, Some(false));
+        assert!(!info.client_cert_configured);
+        assert!(!info.client_cert_confirmed);
+
+        let ca = generate_client_ca(&dir.path().join("ca"), "unused CA", 365).unwrap();
+        let issued = issue_client_certificate(
+            &ca.cert_path,
+            &ca.key_path,
+            &dir.path().join("client"),
+            "office-pc",
+            365,
+        )
+        .unwrap();
+        let mut options = mtls_client_options(dir.path(), &issued);
+        options.fingerprint = Some(fingerprint);
+        let (mut stream, _, info) = connect_tls(&addr.to_string(), &options, None)
+            .await
+            .unwrap();
+        assert_eq!(info.mtls_required, Some(false));
+        assert!(info.client_cert_configured);
+        assert!(!info.client_cert_confirmed);
+        stream.write_all(b"hi").await.unwrap();
+        let mut buf = [0u8; 2];
+        stream.read_exact(&mut buf).await.unwrap();
+        assert_eq!(&buf, b"hi");
+    }
+
+    #[tokio::test]
+    async fn mtls_first_use_prompt_still_works_with_client_certificate() {
+        // TOFU + mTLS: the provisional handshake presents the
+        // client certificate, the user confirms the server
+        // fingerprint, and the pinned reconnect is mTLS-confirmed.
+        let dir = TempDir::new("mtls-tofu");
+        let (identity, _ca, issued) = mtls_fixture(dir.path());
+        let addr = spawn_echo_server_mtls(identity.acceptor, true).await;
+        let mut options = mtls_client_options(dir.path(), &issued);
+        options.prompt = Some(trust_prompt(|_req| async { TrustDecision::Trust }));
+        let (_stream, _, info) = connect_tls(&addr.to_string(), &options, None)
+            .await
+            .unwrap();
+        assert_eq!(info.trust_method, TrustMethod::ConfirmedFirstUse);
+        assert_eq!(info.mtls_required, Some(true));
+        assert!(info.client_cert_confirmed);
+
+        // Without a client certificate the mTLS rejection surfaces
+        // before any first-use prompt is offered.
+        let dir = TempDir::new("mtls-tofu-none");
+        let (identity, _ca, _issued) = mtls_fixture(dir.path());
+        let addr = spawn_echo_server_mtls(identity.acceptor, true).await;
+        let prompts = Arc::new(AtomicUsize::new(0));
+        let mut options = client_options(dir.path());
+        {
+            let prompts = prompts.clone();
+            options.prompt = Some(trust_prompt(move |_req| {
+                prompts.fetch_add(1, Ordering::SeqCst);
+                async { TrustDecision::Trust }
+            }));
+        }
+        let err = connect_tls(&addr.to_string(), &options, None)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, TlsError::ClientCertificateRejected { .. }),
+            "{}",
+            err
+        );
+        assert_eq!(prompts.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn mtls_legacy_alpn1_peer_still_rejected_without_certificate() {
+        // An older peer negotiating ALPN /1 gets no ServerReady
+        // frame, but an mTLS server still rejects it at the
+        // handshake when it presents no client certificate: the
+        // connection is unusable and no application bytes echo.
+        let dir = TempDir::new("mtls-legacy");
+        let (identity, _ca, issued) = mtls_fixture(dir.path());
+        let fingerprint = identity.fingerprint;
+        let addr = spawn_echo_server_mtls(identity.acceptor, true).await;
+
+        let raw_connect = |client_cert: Option<LoadedClientCert>| async move {
+            let (config, _capture) = build_client_config(
+                VerifyMode::Pinned {
+                    expected: fingerprint,
+                },
+                mozilla_roots(),
+                client_cert,
+            )
+            .unwrap();
+            let mut config = (*config).clone();
+            config.alpn_protocols = vec![ALPN_PROTOCOL.to_vec()];
+            let tcp = TcpStream::connect(addr).await.unwrap();
+            TlsConnector::from(Arc::new(config))
+                .connect(
+                    ServerName::try_from("127.0.0.1").unwrap(),
+                    CountingStream::new(tcp, None),
+                )
+                .await
+        };
+
+        // With a valid certificate the legacy peer works and no
+        // ready frame is consumed (echo answers immediately).
+        let loaded = load_client_cert(&mtls_client_options(dir.path(), &issued))
+            .unwrap();
+        let mut stream = raw_connect(loaded).await.unwrap();
+        assert_eq!(
+            stream.get_ref().1.alpn_protocol(),
+            Some(ALPN_PROTOCOL)
+        );
+        stream.write_all(b"ping").await.unwrap();
+        let mut buf = [0u8; 4];
+        stream.read_exact(&mut buf).await.unwrap();
+        assert_eq!(&buf, b"ping");
+        drop(stream);
+
+        // Without one: handshake may complete locally under
+        // TLS 1.3, but the server's alert/close makes the
+        // connection unusable and nothing echoes back.
+        match raw_connect(None).await {
+            Err(_) => {}
+            Ok(mut stream) => {
+                let _ = stream.write_all(b"ping").await;
+                let mut buf = [0u8; 4];
+                let read = timeout(Duration::from_secs(5), stream.read_exact(&mut buf)).await;
+                assert!(
+                    !matches!(read, Ok(Ok(_))),
+                    "legacy peer without a client certificate echoed data"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn cert_generation_files_permissions_and_no_overwrite() {
+        let dir = TempDir::new("cert-gen");
+        let ca = generate_client_ca(&dir.path().join("ca"), "my CA", 365).unwrap();
+        assert!(ca.cert_path.is_file());
+        assert!(ca.key_path.is_file());
+        let issued = issue_client_certificate(
+            &ca.cert_path,
+            &ca.key_path,
+            &dir.path().join("client"),
+            "office-pc",
+            365,
+        )
+        .unwrap();
+        assert!(issued.cert_path.is_file());
+        assert!(issued.key_path.is_file());
+        // Issued chain: leaf + CA, leaf fingerprint as reported.
+        let pem = std::fs::read(&issued.cert_path).unwrap();
+        let chain: Vec<CertificateDer<'static>> = CertificateDer::pem_slice_iter(&pem)
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(chain.len(), 2);
+        assert_eq!(
+            Fingerprint::of_der(chain[0].as_ref()),
+            issued.fingerprint
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            for key in [&ca.key_path, &issued.key_path] {
+                assert_eq!(
+                    std::fs::metadata(key).unwrap().permissions().mode() & 0o777,
+                    0o600,
+                    "{}",
+                    key.display()
+                );
+            }
+            for cert in [&ca.cert_path, &issued.cert_path] {
+                assert_eq!(
+                    std::fs::metadata(cert).unwrap().permissions().mode() & 0o777,
+                    0o644,
+                    "{}",
+                    cert.display()
+                );
+            }
+        }
+        // Refuses to overwrite either pair.
+        assert!(generate_client_ca(&dir.path().join("ca"), "my CA", 365).is_err());
+        assert!(issue_client_certificate(
+            &ca.cert_path,
+            &ca.key_path,
+            &dir.path().join("client"),
+            "office-pc",
+            365,
+        )
+        .is_err());
+        // Bad inputs are configuration errors, not panics.
+        assert!(generate_client_ca(&dir.path().join("x"), "", 365).is_err());
+        assert!(generate_client_ca(&dir.path().join("x"), "ok", 0).is_err());
+        assert!(issue_client_certificate(
+            &ca.cert_path,
+            &ca.key_path,
+            &dir.path().join("y"),
+            "bad\nname",
+            365,
+        )
+        .is_err());
+        // A CA key that does not match the CA certificate cannot
+        // issue a usable certificate: signing succeeds locally in
+        // rcgen only if the key matches the issuer name, so use a
+        // second CA's key and expect the issued chain to be
+        // rejected by a server trusting the first CA — covered by
+        // the wrong-CA handshake test. Here a missing CA file is
+        // a clean error.
+        assert!(issue_client_certificate(
+            &dir.path().join("nope-ca.pem"),
+            &ca.key_path,
+            &dir.path().join("z"),
+            "office-pc",
+            365,
+        )
+        .is_err());
+    }
+
+    #[tokio::test]
+    async fn client_cert_config_errors_are_fatal_and_pre_network() {
+        let dir = TempDir::new("mtls-config");
+        // Only one of cert/key.
+        let mut options = client_options(dir.path());
+        options.client_cert = Some(dir.path().join("client-cert.pem"));
+        let err = connect_tls("127.0.0.1:1", &options, None)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, TlsError::InvalidConfig(_)), "{}", err);
+        assert!(err.to_string().contains("--tls-client-key"), "{}", err);
+        // Missing files.
+        let mut options = client_options(dir.path());
+        options.client_cert = Some(dir.path().join("nope-cert.pem"));
+        options.client_key = Some(dir.path().join("nope-key.pem"));
+        let err = connect_tls("127.0.0.1:1", &options, None)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, TlsError::InvalidConfig(_)), "{}", err);
+        // Mismatched cert/key pair.
+        let ca = generate_client_ca(&dir.path().join("ca"), "cfg CA", 365).unwrap();
+        let a = issue_client_certificate(
+            &ca.cert_path,
+            &ca.key_path,
+            &dir.path().join("a"),
+            "a-pc",
+            365,
+        )
+        .unwrap();
+        let b = issue_client_certificate(
+            &ca.cert_path,
+            &ca.key_path,
+            &dir.path().join("b"),
+            "b-pc",
+            365,
+        )
+        .unwrap();
+        let mut options = client_options(dir.path());
+        options.client_cert = Some(a.cert_path.clone());
+        options.client_key = Some(b.key_path.clone());
+        let err = connect_tls("127.0.0.1:1", &options, None)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, TlsError::InvalidConfig(_)), "{}", err);
+        assert!(err.is_fatal());
     }
 
     #[test]
