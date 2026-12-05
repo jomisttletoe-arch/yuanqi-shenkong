@@ -2716,6 +2716,15 @@ fn clamp_shell_timeout(timeout_secs: u32) -> Duration {
 /// Build the platform shell command for a ShellRun request.
 /// `shell` is "auto", "sh", "cmd" or "powershell". On Unix the child
 /// starts in its own process group so the whole tree can be killed.
+///
+/// On Windows the command text must reach the shell byte for byte.
+/// Passing it as a normal Command argument lets Rust quote it with
+/// C-runtime rules (`\"echo\" \"xxx\"`) that neither cmd.exe nor
+/// powershell.exe undoes, which mangled every multi-argument
+/// command. So cmd gets the command verbatim behind `/S /C "..."`
+/// (raw_arg, no re-quoting; /S strips exactly the outer pair) and
+/// PowerShell gets `-EncodedCommand` (base64 UTF-16LE), which has
+/// no quoting layer at all.
 fn build_shell_command(shell: &str, command: &str) -> Result<Command> {
     let shell = if shell == "auto" {
         if cfg!(windows) {
@@ -2736,22 +2745,8 @@ fn build_shell_command(shell: &str, command: &str) -> Result<Command> {
             c.arg("-c").arg(command);
             c
         }
-        "cmd" => {
-            if !cfg!(windows) {
-                anyhow::bail!("shell \"cmd\" is only available on Windows");
-            }
-            let mut c = std::process::Command::new("cmd.exe");
-            c.arg("/C").arg(command);
-            c
-        }
-        "powershell" => {
-            if !cfg!(windows) {
-                anyhow::bail!("shell \"powershell\" is only available on Windows");
-            }
-            let mut c = std::process::Command::new("powershell.exe");
-            c.arg("-NoProfile").arg("-Command").arg(command);
-            c
-        }
+        "cmd" => cmd_process(command)?,
+        "powershell" => powershell_process(command)?,
         other => anyhow::bail!("unknown shell {:?}", sanitize_for_log(other)),
     };
     #[cfg(unix)]
@@ -2761,6 +2756,95 @@ fn build_shell_command(shell: &str, command: &str) -> Result<Command> {
         std_cmd.process_group(0);
     }
     Ok(Command::from(std_cmd))
+}
+
+#[cfg(windows)]
+fn cmd_process(command: &str) -> Result<std::process::Command> {
+    use std::os::windows::process::CommandExt;
+    let mut c = std::process::Command::new("cmd.exe");
+    c.raw_arg(cmd_raw_arg(command)?);
+    Ok(c)
+}
+
+#[cfg(not(windows))]
+fn cmd_process(_command: &str) -> Result<std::process::Command> {
+    anyhow::bail!("shell \"cmd\" is only available on Windows")
+}
+
+#[cfg(windows)]
+fn powershell_process(command: &str) -> Result<std::process::Command> {
+    let mut c = std::process::Command::new("powershell.exe");
+    c.arg("-NoProfile")
+        .arg("-EncodedCommand")
+        .arg(powershell_encoded_command(command)?);
+    Ok(c)
+}
+
+#[cfg(not(windows))]
+fn powershell_process(_command: &str) -> Result<std::process::Command> {
+    anyhow::bail!("shell \"powershell\" is only available on Windows")
+}
+
+/// The verbatim tail of the cmd.exe command line: `/S /C "<command>"`.
+/// With /S, cmd strips the first and last quote and runs what is
+/// between untouched, so quoted paths and arguments inside survive.
+#[cfg(any(windows, test))]
+fn cmd_raw_arg(command: &str) -> Result<String> {
+    let raw = format!("/S /C \"{}\"", command);
+    // CreateProcess caps the whole command line at 32767 chars.
+    if raw.len() > 32_000 {
+        anyhow::bail!("command too long for cmd ({} chars)", command.len());
+    }
+    Ok(raw)
+}
+
+/// PowerShell `-EncodedCommand` value: base64 of the command in
+/// UTF-16LE, exactly as powershell.exe expects.
+#[cfg(any(windows, test))]
+fn powershell_encoded_command(command: &str) -> Result<String> {
+    let utf16: Vec<u8> = command
+        .encode_utf16()
+        .flat_map(|u| u.to_le_bytes())
+        .collect();
+    let encoded = base64_encode(&utf16);
+    // CreateProcess caps the whole command line at 32767 chars and
+    // the encoding inflates the command roughly 8/3x, so a very
+    // long script is refused here with a clear reason instead of a
+    // spawn failure. Put long scripts in a file and run the file.
+    if encoded.len() > 32_000 {
+        anyhow::bail!(
+            "command too long for powershell ({} chars); run a script file instead",
+            command.len()
+        );
+    }
+    Ok(encoded)
+}
+
+#[cfg(any(windows, test))]
+fn base64_encode(data: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
+    for chunk in data.chunks(3) {
+        let b = [
+            chunk[0],
+            *chunk.get(1).unwrap_or(&0),
+            *chunk.get(2).unwrap_or(&0),
+        ];
+        let n = ((b[0] as u32) << 16) | ((b[1] as u32) << 8) | b[2] as u32;
+        out.push(TABLE[(n >> 18) as usize & 63] as char);
+        out.push(TABLE[(n >> 12) as usize & 63] as char);
+        out.push(if chunk.len() > 1 {
+            TABLE[(n >> 6) as usize & 63] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            TABLE[n as usize & 63] as char
+        } else {
+            '='
+        });
+    }
+    out
 }
 
 /// Kill the child's whole process tree, then reap the child.
@@ -3440,6 +3524,74 @@ mod tests {
         assert_eq!(clamp_shell_timeout(30), Duration::from_secs(30));
         assert_eq!(clamp_shell_timeout(3600), Duration::from_secs(3600));
         assert_eq!(clamp_shell_timeout(u32::MAX), Duration::from_secs(3600));
+    }
+
+    #[test]
+    fn cmd_command_line_is_verbatim() {
+        // /S /C with exactly one outer quote pair: cmd strips that
+        // pair and runs the inside untouched, builtins included.
+        assert_eq!(cmd_raw_arg("echo xxx").unwrap(), "/S /C \"echo xxx\"");
+        assert_eq!(
+            cmd_raw_arg("echo say \"hi\"").unwrap(),
+            "/S /C \"echo say \"hi\"\""
+        );
+        assert_eq!(
+            cmd_raw_arg("\"C:\\Program Files\\app.exe\" \"a b\"").unwrap(),
+            "/S /C \"\"C:\\Program Files\\app.exe\" \"a b\"\""
+        );
+        assert!(cmd_raw_arg(&"x".repeat(32_001)).is_err());
+    }
+
+    #[test]
+    fn powershell_command_is_encoded_utf16le() {
+        // Known vectors (base64 of UTF-16LE), the format
+        // powershell.exe -EncodedCommand expects.
+        assert_eq!(
+            powershell_encoded_command("Write-Output 'xxx'").unwrap(),
+            "VwByAGkAdABlAC0ATwB1AHQAcAB1AHQAIAAnAHgAeAB4ACcA"
+        );
+        assert_eq!(
+            powershell_encoded_command("echo hi").unwrap(),
+            "ZQBjAGgAbwAgAGgAaQA="
+        );
+        // Quotes and non-ASCII survive the round trip.
+        let cmd = "Write-Output 'say \"hi\" \u{4f60}\u{597d}'";
+        let encoded = powershell_encoded_command(cmd).unwrap();
+        let bytes = base64_decode_for_test(&encoded);
+        let units: Vec<u16> = bytes
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| u16::from_le_bytes(*c))
+            .collect();
+        assert_eq!(String::from_utf16(&units).unwrap(), cmd);
+        assert!(powershell_encoded_command(&"x".repeat(20_000)).is_err());
+    }
+
+    fn base64_decode_for_test(s: &str) -> Vec<u8> {
+        fn val(c: u8) -> u32 {
+            match c {
+                b'A'..=b'Z' => (c - b'A') as u32,
+                b'a'..=b'z' => (c - b'a' + 26) as u32,
+                b'0'..=b'9' => (c - b'0' + 52) as u32,
+                b'+' => 62,
+                b'/' => 63,
+                _ => 0,
+            }
+        }
+        let mut out = Vec::new();
+        for chunk in s.as_bytes().chunks(4) {
+            let n = chunk.iter().fold(0u32, |acc, &c| (acc << 6) | val(c));
+            let pad = chunk.iter().filter(|&&c| c == b'=').count();
+            out.push((n >> 16) as u8);
+            if pad < 2 {
+                out.push((n >> 8) as u8);
+            }
+            if pad < 1 {
+                out.push(n as u8);
+            }
+        }
+        out
     }
 
     #[test]

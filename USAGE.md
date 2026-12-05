@@ -646,6 +646,10 @@ Options:
 - Output cap: 10 MiB of combined stdout+stderr; past it, the command and its process tree are killed, again exiting with code 1 and a reason.
 - Concurrency cap: at most 8 shell runs per client at once; further requests are refused.
 
+参数与引号：`--` 后面写多个词时，第一个是命令、其余是字面参数，操作端会按目标 shell（sh/cmd/PowerShell）自动给参数加引号，参数里的空格和引号原样保留，比如 Windows 客户端上 `-- echo hello world`、`--shell powershell -- Write-Output "hello world"` 都能正确执行。管道、重定向、`&&` 这类 shell 语法不要拆成多个词，要把整条命令写成一个引号字符串：`-- 'Get-Process | Select-Object -First 5'`。操作端和客户端系统不同、参数又带空格或引号时，请显式写 `--shell` 指定客户端的 shell。cmd 有个天生限制：`%VAR%` 在引号里照样会被展开，没法靠引号阻止。
+
+Arguments and quoting: with several words after `--`, the first is the command and the rest are literal arguments; the operator quotes them for the target shell (sh/cmd/PowerShell), so spaces and quotes inside an argument survive — on a Windows client both `-- echo hello world` and `--shell powershell -- Write-Output "hello world"` run as written. Shell syntax (pipes, redirection, `&&`) must not be split into separate words; put the whole command in one quoted string: `-- 'Get-Process | Select-Object -First 5'`. When the operator and the client run different operating systems and an argument contains spaces or quotes, pass `--shell` explicitly. One cmd limitation is inherent: `%VAR%` expands even inside quotes and no quoting prevents that.
+
 ### 列目录 · Listing a Directory
 
 ```sh

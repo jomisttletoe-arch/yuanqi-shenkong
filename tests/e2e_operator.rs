@@ -81,6 +81,44 @@ async fn shell_command_output_and_exit_code() {
     session.disconnect();
 }
 
+/// Multi-argument commands (the Windows quoting bug): the operator
+/// quotes argv per shell and the client must run it as given —
+/// builtin/c cmdlet name bare, arguments with spaces and quotes
+/// intact. Runs sh on Unix and both cmd and PowerShell on Windows.
+#[tokio::test]
+async fn shell_multi_arg_quoting() {
+    let server = TestServer::start("op-shell-argv").await;
+    let mut spec = ClientSpec::new(server.dir.path());
+    spec.enable_shell = true;
+    let (_client, _events) = spawn_client(&server, spec).await;
+    let (session, mut rx) = spawn_operator(&server).await;
+    let id = wait_client_id(&session, &mut rx, "e2e-client").await;
+
+    let argv: Vec<String> = ["echo", "hello world", "say \"hi\""]
+        .iter()
+        .map(|a| a.to_string())
+        .collect();
+    #[cfg(unix)]
+    let cases = ["sh"];
+    #[cfg(windows)]
+    let cases = ["cmd", "powershell"];
+    for shell in cases {
+        // PowerShell's echo alias prints one argument per line, so
+        // check the pieces instead of one joined line there.
+        let command = yuanqi_shenkong::operator::quote_argv(shell, &argv);
+        session.run_shell(id, shell, &command, 30).unwrap();
+        let (stdout, stderr, code) = collect_shell(&mut rx).await;
+        assert_eq!(code, 0, "{shell} argv run failed: {stdout:?} {stderr:?}");
+        assert!(stdout.contains("hello world"), "{shell} stdout: {stdout:?}");
+        assert!(stdout.contains("say \"hi\""), "{shell} stdout: {stdout:?}");
+        assert!(
+            !stdout.contains("'hello"),
+            "{shell} leaked quoting into output: {stdout:?}"
+        );
+    }
+    session.disconnect();
+}
+
 #[tokio::test]
 async fn shell_refused_when_not_enabled() {
     let server = TestServer::start("op-shell-off").await;

@@ -308,7 +308,12 @@ yuanqi-shenkong clients --server YOUR-SERVER:7000 --operator-token YOUR-OPERATOR
 yuanqi-shenkong shell --server YOUR-SERVER:7000 --operator-token YOUR-OPERATOR-TOKEN \
   --client my-laptop -- echo hello from the LAN
 yuanqi-shenkong shell --server YOUR-SERVER:7000 --operator-token YOUR-OPERATOR-TOKEN \
-  --client my-laptop --shell powershell -- Get-Process | Select-Object -First 5
+  --client my-laptop --shell powershell -- 'Get-Process | Select-Object -First 5'
+# Words after -- are one command plus literal arguments, quoted per
+# shell (spaces/quotes inside an argument survive). Shell syntax
+# (pipes, redirection) goes in a single quoted string, as above.
+# -- 后面多个词是"命令+字面参数"，按目标 shell 自动加引号，参数里的
+# 空格和引号不会被拼坏；管道、重定向等 shell 语法要写成一个引号字符串。
 # --shell: auto (default; sh on Unix, cmd on Windows), sh, cmd, powershell
 # --timeout N: kill the command after N seconds (default 60, capped at 3600)
 # --timeout N：N 秒后杀掉命令（默认 60，最长 3600）

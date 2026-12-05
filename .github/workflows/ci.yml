@@ -34,12 +34,16 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: Install GUI system libraries
-        # eframe/egui (X11 + Wayland) and rfd file dialogs.
+        # eframe/egui (X11 + Wayland), rfd file dialogs, and the
+        # desktop capture/input FFI in src/desktop.rs, which links
+        # libX11 and libXtst directly (missing -dev packages fail
+        # the link with "unable to find library -lXtst").
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev \
-            libxkbcommon-dev libwayland-dev libgtk-3-dev
+            libxkbcommon-dev libwayland-dev libgtk-3-dev \
+            libx11-dev libxtst-dev
 
       - name: Install Rust (stable, with rustfmt + clippy)
         uses: dtolnay/rust-toolchain@stable

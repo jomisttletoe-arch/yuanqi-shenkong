@@ -22,9 +22,12 @@
 //! the receiver from its own thread and forwards events to the UI.
 //!
 //! Backpressure (audit C1): the command, incoming-frame and event
-//! channels are all bounded. Desktop frames are coalesced
-//! latest-only in the reader task, so a slow GUI never accumulates
-//! stale screen data; upload producers await sink capacity;
+//! channels are all bounded. Full desktop frames (PNG/JPEG) are
+//! coalesced latest-only in the reader task, so a slow GUI never
+//! accumulates stale screen data; diff frames form a chain (each
+//! delta needs its base), so they queue in order up to a small cap
+//! instead of being coalesced away. Upload producers await sink
+//! capacity;
 //! downloads abort past their announced size and land via a temp
 //! file + rename (audit H10). Every pending request has a deadline
 //! and expires with a failure event instead of hanging forever.
@@ -39,7 +42,7 @@ use crate::stats::{TrafficCounters, TrafficSnapshot};
 use crate::tls::{connect_tls, ClientTlsOptions, TlsConnectionInfo};
 use anyhow::Result;
 use sha2::{Digest, Sha256};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -51,6 +54,13 @@ use tokio::time::timeout;
 /// Event channel bound (GUI drains it; desktop frames coalesce
 /// before ever reaching it).
 const EVENT_CHANNEL_CAP: usize = 256;
+/// Desktop frame queue caps (reader slot and dispatcher pending):
+/// enough diff chain to ride out a scheduling hiccup, bounded so a
+/// stalled GUI cannot accumulate screen data without limit.
+const DESKTOP_QUEUE_CAP_FRAMES: usize = 16;
+const DESKTOP_QUEUE_CAP_BYTES: usize = 32 * 1024 * 1024;
+/// DesktopFrame format byte for the lossless diff payload.
+const DESKTOP_FORMAT_DIFF: u8 = 2;
 const CMD_CHANNEL_CAP: usize = 256;
 const INCOMING_CHANNEL_CAP: usize = 64;
 /// Total deadline for one file transfer (audit H10).
@@ -519,10 +529,10 @@ pub async fn connect_with_stats(
     let (cmd_tx, cmd_rx) = mpsc::channel::<SessionCmd>(CMD_CHANNEL_CAP);
     let (event_tx, event_rx) = mpsc::channel::<SessionEvent>(EVENT_CHANNEL_CAP);
     let (incoming_tx, incoming_rx) = mpsc::channel::<Incoming>(INCOMING_CHANNEL_CAP);
-    // Latest-only desktop frame slot: the reader overwrites any
-    // unsent frame, so the dispatcher (and GUI) only ever sees the
-    // newest screen state (audit C1).
-    let desktop_slot: Arc<Mutex<Option<Frame>>> = Arc::new(Mutex::new(None));
+    // Desktop frame queue: full frames coalesce latest-only, diff
+    // frames keep chain order (see queue_desktop_frame).
+    let desktop_slot: Arc<Mutex<VecDeque<Frame>>> =
+        Arc::new(Mutex::new(VecDeque::new()));
     let desktop_notify = Arc::new(Notify::new());
     {
         let slot = desktop_slot.clone();
@@ -531,7 +541,7 @@ pub async fn connect_with_stats(
             loop {
                 match read_frame(&mut reader).await {
                     Ok(Some(frame @ Frame::DesktopFrame { .. })) => {
-                        *slot.lock().unwrap() = Some(frame);
+                        queue_desktop_frame(&mut slot.lock().unwrap(), frame);
                         notify.notify_one();
                     }
                     Ok(Some(frame)) => {
@@ -583,6 +593,63 @@ fn try_event(tx: &mpsc::Sender<SessionEvent>, ev: SessionEvent) {
     let _ = tx.try_send(ev);
 }
 
+/// Queue one desktop frame for the dispatcher. Full frames
+/// coalesce latest-only per session; diff frames keep their order
+/// (dropping one breaks the chain until the next keyframe), subject
+/// to the queue caps, oldest first.
+fn queue_desktop_frame(queue: &mut VecDeque<Frame>, frame: Frame) {
+    let Frame::DesktopFrame {
+        session_id,
+        format,
+        ..
+    } = frame
+    else {
+        return;
+    };
+    if format != DESKTOP_FORMAT_DIFF {
+        queue.retain(|f| {
+            !matches!(f, Frame::DesktopFrame { session_id: id, format: fmt, .. }
+                if *id == session_id && *fmt != DESKTOP_FORMAT_DIFF)
+        });
+    }
+    queue.push_back(frame);
+    while queue.len() > DESKTOP_QUEUE_CAP_FRAMES
+        || queue
+            .iter()
+            .map(|f| match f {
+                Frame::DesktopFrame { data, .. } => data.len(),
+                _ => 0,
+            })
+            .sum::<usize>()
+            > DESKTOP_QUEUE_CAP_BYTES
+    {
+        queue.pop_front();
+    }
+}
+
+/// Same policy for frames already turned into events and waiting
+/// for room in the event channel.
+fn queue_desktop_event(queue: &mut VecDeque<SessionEvent>, ev: SessionEvent) {
+    let SessionEvent::DesktopFrame {
+        session_id,
+        format,
+        ..
+    } = ev
+    else {
+        return;
+    };
+    if format != DESKTOP_FORMAT_DIFF {
+        queue.retain(|e| {
+            !matches!(e, SessionEvent::DesktopFrame { session_id: id, format: fmt, .. }
+                if *id == session_id && *fmt != DESKTOP_FORMAT_DIFF)
+        });
+    }
+    queue.push_back(ev);
+    while queue.len() > DESKTOP_QUEUE_CAP_FRAMES {
+        queue.pop_front();
+    }
+}
+
 /// Send a control frame with a bounded wait. False = sink wedged or
 /// gone; the caller reports an Error event.
 async fn send_frame(sink: &FrameSink, frame: Frame) -> bool {
@@ -597,7 +664,7 @@ async fn send_frame(sink: &FrameSink, frame: Frame) -> bool {
 async fn dispatcher(
     mut cmd_rx: mpsc::Receiver<SessionCmd>,
     mut incoming_rx: mpsc::Receiver<Incoming>,
-    desktop_slot: Arc<Mutex<Option<Frame>>>,
+    desktop_slot: Arc<Mutex<VecDeque<Frame>>>,
     desktop_notify: Arc<Notify>,
     sink: FrameSink,
     event_tx: mpsc::Sender<SessionEvent>,
@@ -611,8 +678,8 @@ async fn dispatcher(
     let mut pending_downloads: HashMap<u32, PendingDownload> = HashMap::new();
     let mut uploads: HashMap<u32, UploadWait> = HashMap::new();
     let mut desktop_sessions: HashMap<u32, DesktopState> = HashMap::new();
-    // Latest desktop frame not yet accepted by the event channel.
-    let mut pending_desktop: Option<SessionEvent> = None;
+    // Desktop frames not yet accepted by the event channel.
+    let mut pending_desktop: VecDeque<SessionEvent> = VecDeque::new();
     let mut disconnected_sent = false;
     let mut tick = tokio::time::interval(Duration::from_millis(250));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -620,11 +687,14 @@ async fn dispatcher(
     send_event(&event_tx, SessionEvent::Connected { tls: tls_info }).await;
 
     'main: loop {
-        // Flush a coalesced desktop frame if the GUI has room.
-        if let Some(ev) = pending_desktop.take() {
+        // Flush queued desktop frames if the GUI has room.
+        while let Some(ev) = pending_desktop.pop_front() {
             match event_tx.try_send(ev) {
                 Ok(()) => {}
-                Err(mpsc::error::TrySendError::Full(ev)) => pending_desktop = Some(ev),
+                Err(mpsc::error::TrySendError::Full(ev)) => {
+                    pending_desktop.push_front(ev);
+                    break;
+                }
                 Err(mpsc::error::TrySendError::Closed(_)) => break 'main,
             }
         }
@@ -641,13 +711,18 @@ async fn dispatcher(
                 ).await;
             }
             _ = desktop_notify.notified() => {
-                let frame = desktop_slot.lock().unwrap().take();
-                if let Some(Frame::DesktopFrame { session_id, seq, width, height, format, data }) = frame {
-                    if desktop_sessions.contains_key(&session_id) {
-                        // Replace any unsent older frame: latest only.
-                        pending_desktop = Some(SessionEvent::DesktopFrame {
-                            session_id, seq, width, height, format, data,
-                        });
+                let frames: Vec<Frame> =
+                    desktop_slot.lock().unwrap().drain(..).collect();
+                for frame in frames {
+                    if let Frame::DesktopFrame { session_id, seq, width, height, format, data } = frame {
+                        if desktop_sessions.contains_key(&session_id) {
+                            queue_desktop_event(
+                                &mut pending_desktop,
+                                SessionEvent::DesktopFrame {
+                                    session_id, seq, width, height, format, data,
+                                },
+                            );
+                        }
                     }
                 }
             }
@@ -759,11 +834,10 @@ async fn dispatcher(
                     SessionCmd::DesktopStop { session_id } => {
                         send_frame(&sink, Frame::DesktopStop { session_id }).await;
                         desktop_sessions.remove(&session_id);
-                        if matches!(&pending_desktop,
-                            Some(SessionEvent::DesktopFrame { session_id: id, .. }) if *id == session_id)
-                        {
-                            pending_desktop = None;
-                        }
+                        pending_desktop.retain(|e| {
+                            !matches!(e, SessionEvent::DesktopFrame { session_id: id, .. }
+                                if *id == session_id)
+                        });
                         send_event(&event_tx, SessionEvent::DesktopStopped { session_id }).await;
                     }
                     SessionCmd::DesktopKeyframeRequest { session_id, last_good_seq } => {
@@ -1004,7 +1078,7 @@ async fn handle_incoming(
     downloads: &mut HashMap<u32, DownloadState>,
     uploads: &mut HashMap<u32, UploadWait>,
     desktop_sessions: &mut HashMap<u32, DesktopState>,
-    pending_desktop: &mut Option<SessionEvent>,
+    pending_desktop: &mut VecDeque<SessionEvent>,
 ) {
     match frame {
         Frame::Ping => {
@@ -1305,11 +1379,10 @@ async fn handle_incoming(
         }
         Frame::DesktopStop { session_id }
             if desktop_sessions.remove(&session_id).is_some() => {
-                if matches!(pending_desktop,
-                    Some(SessionEvent::DesktopFrame { session_id: id, .. }) if *id == session_id)
-                {
-                    *pending_desktop = None;
-                }
+                pending_desktop.retain(|e| {
+                    !matches!(e, SessionEvent::DesktopFrame { session_id: id, .. }
+                        if *id == session_id)
+                });
                 send_event(event_tx, SessionEvent::DesktopStopped { session_id }).await;
             }
         _ => {}
@@ -1475,4 +1548,60 @@ async fn upload_task(
         },
     )
     .await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn frame(session_id: u32, seq: u32, format: u8) -> Frame {
+        Frame::DesktopFrame {
+            session_id,
+            seq,
+            width: 64,
+            height: 48,
+            format,
+            data: vec![0u8; 12],
+        }
+    }
+
+    fn seqs(queue: &VecDeque<Frame>) -> Vec<u32> {
+        queue
+            .iter()
+            .map(|f| match f {
+                Frame::DesktopFrame { seq, .. } => *seq,
+                _ => unreachable!(),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn diff_frames_queue_in_chain_order() {
+        // A scheduling hiccup must not coalesce the keyframe away:
+        // the whole chain reaches the decoder in order.
+        let mut q = VecDeque::new();
+        for seq in 0..4 {
+            queue_desktop_frame(&mut q, frame(1, seq, DESKTOP_FORMAT_DIFF));
+        }
+        assert_eq!(seqs(&q), vec![0, 1, 2, 3]);
+    }
+
+    #[test]
+    fn full_frames_coalesce_latest_only() {
+        let mut q = VecDeque::new();
+        queue_desktop_frame(&mut q, frame(1, 0, 0));
+        queue_desktop_frame(&mut q, frame(1, 1, 0));
+        queue_desktop_frame(&mut q, frame(2, 0, 0));
+        assert_eq!(seqs(&q), vec![1, 0]);
+    }
+
+    #[test]
+    fn desktop_queue_cap_drops_oldest() {
+        let mut q = VecDeque::new();
+        for seq in 0..(DESKTOP_QUEUE_CAP_FRAMES as u32 + 4) {
+            queue_desktop_frame(&mut q, frame(1, seq, DESKTOP_FORMAT_DIFF));
+        }
+        assert_eq!(q.len(), DESKTOP_QUEUE_CAP_FRAMES);
+        assert_eq!(seqs(&q)[0], 4);
+    }
 }

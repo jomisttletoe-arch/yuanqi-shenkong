@@ -209,16 +209,32 @@ async fn resolve_client(conn: &mut OperatorConn, selector: &Option<String>) -> R
 }
 
 // ---------------------------------------------------------------------------
-// argv quoting (audit M8). A single argv element is passed through as
-// a shell command string (so `shell -- 'echo hi; ls'` keeps working);
-// multiple elements are quoted one by one so each stays one argument
-// on the remote side: `shell -- sh -c "exit 3"` really runs
-// sh -c 'exit 3' and reports exit code 3.
+// argv quoting. A single argv element is passed through as a shell
+// command string (so `shell -- 'echo hi; ls'` keeps working, pipes
+// and all); multiple elements are one command plus literal arguments,
+// quoted per shell so each element stays exactly one argument on the
+// remote side: `shell -- sh -c "exit 3"` really runs sh -c 'exit 3'
+// and reports exit code 3.
+//
+// The command name itself is never quoted when it is a plain word:
+// cmd.exe treats a quoted first token as a program path, so
+// `"echo" "xxx"` never reaches the echo builtin, and PowerShell
+// treats `"Write-Output" "xxx"` as two string literals, not a call.
+// (That was the Windows multi-argument bug: `echo xxx` and
+// `Write-Output xxx` failed while a bare `hostname` worked.)
 // ---------------------------------------------------------------------------
 
-pub(crate) fn quote_argv(shell: &str, args: &[String]) -> String {
-    if args.len() == 1 {
-        return args[0].clone();
+pub fn quote_argv(shell: &str, args: &[String]) -> String {
+    if args.len() <= 1 {
+        return args.first().cloned().unwrap_or_default();
+    }
+    // "auto" does not know the client's OS. Plain tokens need no
+    // quoting in sh, cmd or PowerShell alike, so join them bare and
+    // the command works on either side; anything fancier falls back
+    // to this machine's shell, and cross-OS callers with spaces or
+    // quotes in an argument should pass --shell explicitly.
+    if shell == "auto" && args.iter().all(|a| is_bare_token(a)) {
+        return args.join(" ");
     }
     let shell = if shell == "auto" {
         if cfg!(windows) {
@@ -230,16 +246,8 @@ pub(crate) fn quote_argv(shell: &str, args: &[String]) -> String {
         shell
     };
     match shell {
-        "cmd" => args
-            .iter()
-            .map(|a| quote_cmd_arg(a))
-            .collect::<Vec<_>>()
-            .join(" "),
-        "powershell" => args
-            .iter()
-            .map(|a| quote_powershell_arg(a))
-            .collect::<Vec<_>>()
-            .join(" "),
+        "cmd" => quote_cmd_argv(args),
+        "powershell" => quote_powershell_argv(args),
         _ => args
             .iter()
             .map(|a| quote_posix_arg(a))
@@ -248,32 +256,209 @@ pub(crate) fn quote_argv(shell: &str, args: &[String]) -> String {
     }
 }
 
+/// A token that needs no quoting in any of the three shells: no
+/// whitespace, quotes or shell metacharacters (backslash is an
+/// escape in sh, `@` splats in PowerShell, so neither is bare).
+/// Unicode letters and digits (e.g. a Chinese argument) are fine
+/// bare everywhere.
+fn is_bare_token(arg: &str) -> bool {
+    !arg.is_empty()
+        && arg
+            .chars()
+            .all(|c| c.is_alphanumeric() || matches!(c, '-' | '_' | '.' | '/' | ':'))
+}
+
 /// POSIX sh single-quoting: everything literal except `'` itself,
 /// which is closed, escaped, and reopened.
 fn quote_posix_arg(arg: &str) -> String {
     format!("'{}'", arg.replace('\'', "'\\''"))
 }
 
-/// PowerShell double-quoting: backtick escapes `` ` ``, `"` and `$`.
-fn quote_powershell_arg(arg: &str) -> String {
-    let mut out = String::from("\"");
-    for c in arg.chars() {
-        match c {
-            '`' => out.push_str("``"),
-            '"' => out.push_str("`\""),
-            '$' => out.push_str("`$"),
-            _ => out.push(c),
+/// PowerShell argv: the command name stays bare when it is a plain
+/// word or path (a quoted name would be a string literal, not a
+/// call); a name with spaces goes through the call operator `&`.
+/// Arguments are single-quoted, which PowerShell treats as fully
+/// literal (only `'` itself is escaped, by doubling), so spaces,
+/// double quotes, `$` and backticks survive untouched. The one
+/// exception is a parameter name (`-First`, `-First:5`): quoting it
+/// would demote it to a positional string and break parameter
+/// binding, so it stays bare.
+fn quote_powershell_argv(args: &[String]) -> String {
+    let mut parts = Vec::with_capacity(args.len());
+    let name = &args[0];
+    if is_powershell_command_name(name) {
+        parts.push(name.clone());
+    } else {
+        parts.push(format!("& {}", quote_powershell_arg(name)));
+    }
+    for arg in &args[1..] {
+        if is_powershell_parameter(arg) {
+            parts.push(arg.clone());
+        } else {
+            parts.push(quote_powershell_arg(arg));
         }
     }
-    out.push('"');
+    parts.join(" ")
+}
+
+fn is_powershell_command_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    match chars.next() {
+        // A leading digit would parse as a number expression, and a
+        // leading '-' as a parameter; both need the call operator.
+        Some(c) if c.is_alphabetic() || matches!(c, '_' | '.' | '\\' | '/') => {}
+        _ => return false,
+    }
+    name.chars()
+        .all(|c| c.is_alphanumeric() || matches!(c, '-' | '_' | '.' | '/' | '\\' | ':'))
+}
+
+fn is_powershell_parameter(arg: &str) -> bool {
+    let Some(rest) = arg.strip_prefix('-') else {
+        return false;
+    };
+    let (name, value) = match rest.split_once(':') {
+        Some((n, v)) => (n, Some(v)),
+        None => (rest, None),
+    };
+    let mut chars = name.chars();
+    if !matches!(chars.next(), Some(c) if c.is_alphabetic()) {
+        return false;
+    }
+    if !name.chars().all(|c| c.is_alphanumeric() || c == '-') {
+        return false;
+    }
+    match value {
+        None => true,
+        Some(v) => {
+            !v.is_empty()
+                && v.chars()
+                    .all(|c| {
+                        c.is_alphanumeric() || matches!(c, '-' | '_' | '.' | '/' | '\\' | ':')
+                    })
+        }
+    }
+}
+
+/// PowerShell single-quoting: literal except `'` (doubled).
+fn quote_powershell_arg(arg: &str) -> String {
+    format!("'{}'", arg.replace('\'', "''"))
+}
+
+/// cmd.exe argv. The command name stays bare when plain (quoting it
+/// would hide builtins like echo/dir from cmd); a path with spaces
+/// is double-quoted. Arguments stay bare when plain and are
+/// double-quoted otherwise, which external programs undo with the
+/// usual C-runtime rules and most builtins (dir, type, copy, ...)
+/// accept as one path. Two builtins need special handling:
+///
+/// - `echo` prints the rest of the line verbatim, quotes included,
+///   so its arguments are joined raw with cmd metacharacters
+///   caret-escaped instead of quoted: `echo hello world` and
+///   `echo say "hi"` print exactly that text.
+/// - `start` reads a quoted first token as a window title, so a
+///   quoted program path gets an explicit empty title in front.
+///
+/// Note: cmd still expands `%VAR%` inside quotes and there is no
+/// quoting that prevents that under `cmd /C`, so `%` is passed
+/// through as-is; shell syntax (pipes, redirection, `&&`) belongs
+/// in the single-string form, not in separate argv elements.
+fn quote_cmd_argv(args: &[String]) -> String {
+    if args[0].eq_ignore_ascii_case("echo") {
+        return quote_cmd_echo(&args[1..]);
+    }
+    let mut parts = Vec::with_capacity(args.len() + 1);
+    parts.push(quote_cmd_token(&args[0]));
+    let mut rest = &args[1..];
+    if args[0].eq_ignore_ascii_case("start") {
+        // Keep leading /options, then make sure a quoted program
+        // path is not mistaken for the window title.
+        let mut i = 0;
+        while i < rest.len() && rest[i].starts_with('/') && is_bare_token(&rest[i]) {
+            i += 1;
+        }
+        parts.extend(rest[..i].iter().cloned());
+        rest = &rest[i..];
+        if rest.first().is_some_and(|a| !is_cmd_bare(a)) {
+            parts.push("\"\"".to_string());
+        }
+    }
+    parts.extend(rest.iter().map(|a| quote_cmd_token(a)));
+    parts.join(" ")
+}
+
+/// `echo` with literal arguments (see quote_cmd_argv).
+fn quote_cmd_echo(args: &[String]) -> String {
+    // A lone empty / on / off / /? argument would be read as echo
+    // state or help; the `echo.` form prints it as text instead
+    // (and a lone empty argument prints the blank line asked for).
+    if args.len() == 1
+        && (args[0].is_empty()
+            || args[0].eq_ignore_ascii_case("on")
+            || args[0].eq_ignore_ascii_case("off")
+            || args[0] == "/?")
+    {
+        return format!("echo.{}", escape_cmd_echo_text(&args[0]));
+    }
+    let mut out = String::from("echo");
+    for arg in args {
+        out.push(' ');
+        out.push_str(&escape_cmd_echo_text(arg));
+    }
     out
+}
+
+/// Caret-escape the characters cmd would otherwise act on in an
+/// echo line. Quotes are left alone: echo prints them, which is
+/// what a literal argument containing quotes asks for.
+fn escape_cmd_echo_text(arg: &str) -> String {
+    let mut out = String::with_capacity(arg.len());
+    for c in arg.chars() {
+        if matches!(c, '^' | '&' | '|' | '<' | '>') {
+            out.push('^');
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// True when cmd needs no quotes around this token: no whitespace,
+/// quotes, metacharacters or token delimiters (`;`, `,`, `=`).
+/// Wildcards stay bare so `dir *.txt` keeps working.
+fn is_cmd_bare(arg: &str) -> bool {
+    !arg.is_empty()
+        && arg.chars().all(|c| {
+            c.is_alphanumeric()
+                || matches!(
+                    c,
+                    '-' | '_'
+                        | '.'
+                        | '/'
+                        | '\\'
+                        | ':'
+                        | '@'
+                        | '+'
+                        | '*'
+                        | '?'
+                        | '~'
+                        | '#'
+                        | '$'
+                        | '\''
+                )
+        })
+}
+
+fn quote_cmd_token(arg: &str) -> String {
+    if is_cmd_bare(arg) {
+        arg.to_string()
+    } else {
+        quote_cmd_arg(arg)
+    }
 }
 
 /// cmd.exe double-quoting (C-runtime rules): wrap in quotes, escape
 /// embedded quotes with `\"`, and double backslashes that precede a
-/// quote or the closing quote. Note: cmd still expands `%VAR%`
-/// inside quotes; there is no quoting that prevents that in an
-/// interactive `cmd /C`, so `%` is passed through as-is.
+/// quote or the closing quote.
 fn quote_cmd_arg(arg: &str) -> String {
     if arg.is_empty() {
         return "\"\"".to_string();
@@ -1209,31 +1394,149 @@ mod tests {
 
     #[test]
     fn powershell_argv_quoting() {
+        // The Windows bug: the command name must stay bare or
+        // PowerShell reads it as a string literal, not a call.
         assert_eq!(
-            quote_argv("powershell", &args(&["Write-Host", "a b"])),
-            "\"Write-Host\" \"a b\""
+            quote_argv("powershell", &args(&["Write-Output", "xxx"])),
+            "Write-Output 'xxx'"
         );
         assert_eq!(
+            quote_argv("powershell", &args(&["Write-Host", "a b"])),
+            "Write-Host 'a b'"
+        );
+        // Double quotes, $ and backticks are literal in single quotes.
+        assert_eq!(
             quote_argv("powershell", &args(&["echo", "say \"hi\" $x `y`"])),
-            "\"echo\" \"say `\"hi`\" `$x ``y``\""
+            "echo 'say \"hi\" $x `y`'"
+        );
+        // A single quote inside the argument is doubled.
+        assert_eq!(
+            quote_argv("powershell", &args(&["Write-Output", "it's"])),
+            "Write-Output 'it''s'"
+        );
+        assert_eq!(
+            quote_argv("powershell", &args(&["Write-Output", ""])),
+            "Write-Output ''"
+        );
+        // Parameter names stay bare so binding still works.
+        assert_eq!(
+            quote_argv("powershell", &args(&["Select-Object", "-First", "5"])),
+            "Select-Object -First '5'"
+        );
+        assert_eq!(
+            quote_argv("powershell", &args(&["Get-ChildItem", "-Path:C:\\"])),
+            "Get-ChildItem -Path:C:\\"
+        );
+        // A command path with spaces goes through the call operator.
+        assert_eq!(
+            quote_argv("powershell", &args(&["C:\\Program Files\\app.exe", "a b"])),
+            "& 'C:\\Program Files\\app.exe' 'a b'"
+        );
+        // Single element passes through as a command string (pipes).
+        assert_eq!(
+            quote_argv(
+                "powershell",
+                &args(&["Get-Process | Select-Object -First 5"])
+            ),
+            "Get-Process | Select-Object -First 5"
         );
     }
 
     #[test]
     fn cmd_argv_quoting() {
+        // The Windows bug: a quoted first token never reaches the
+        // echo builtin, and echo would print the quotes anyway.
+        assert_eq!(quote_argv("cmd", &args(&["echo", "xxx"])), "echo xxx");
         assert_eq!(
             quote_argv("cmd", &args(&["echo", "hello world"])),
-            "\"echo\" \"hello world\""
+            "echo hello world"
         );
         assert_eq!(
             quote_argv("cmd", &args(&["echo", "say \"hi\""])),
-            "\"echo\" \"say \\\"hi\\\"\""
+            "echo say \"hi\""
+        );
+        // Metacharacters in echo text are caret-escaped, not run.
+        assert_eq!(
+            quote_argv("cmd", &args(&["echo", "a & b | c > d"])),
+            "echo a ^& b ^| c ^> d"
+        );
+        assert_eq!(quote_argv("cmd", &args(&["echo", ""])), "echo.");
+        assert_eq!(quote_argv("cmd", &args(&["echo", "on"])), "echo.on");
+        assert_eq!(
+            quote_argv("cmd", &args(&["ECHO", "hello", "from", "the", "LAN"])),
+            "echo hello from the LAN"
+        );
+        // Other builtins and external programs: plain tokens bare,
+        // spaces/quotes/empty double-quoted as one argument.
+        assert_eq!(quote_argv("cmd", &args(&["dir", "C:\\"])), "dir C:\\");
+        assert_eq!(
+            quote_argv("cmd", &args(&["dir", "C:\\My Documents"])),
+            "dir \"C:\\My Documents\""
         );
         assert_eq!(
-            quote_argv("cmd", &args(&["dir", "C:\\"])),
-            "\"dir\" \"C:\\\\\""
+            quote_argv("cmd", &args(&["prog", "say \"hi\""])),
+            "prog \"say \\\"hi\\\"\""
         );
-        assert_eq!(quote_argv("cmd", &args(&["echo", ""])), "\"echo\" \"\"");
+        assert_eq!(quote_argv("cmd", &args(&["prog", ""])), "prog \"\"");
+        assert_eq!(quote_argv("cmd", &args(&["prog", "a&b"])), "prog \"a&b\"");
+        assert_eq!(quote_argv("cmd", &args(&["dir", "*.txt"])), "dir *.txt");
+        // A program path with spaces is quoted as the command.
+        assert_eq!(
+            quote_argv("cmd", &args(&["C:\\Program Files\\app.exe", "x"])),
+            "\"C:\\Program Files\\app.exe\" x"
+        );
+        // start would read a quoted program as its window title.
+        assert_eq!(
+            quote_argv("cmd", &args(&["start", "C:\\Program Files\\app.exe"])),
+            "start \"\" \"C:\\Program Files\\app.exe\""
+        );
+        assert_eq!(
+            quote_argv("cmd", &args(&["start", "/b", "notepad"])),
+            "start /b notepad"
+        );
+        // Single element passes through as a command string.
+        assert_eq!(
+            quote_argv("cmd", &args(&["echo hi & dir"])),
+            "echo hi & dir"
+        );
+    }
+
+    #[test]
+    fn auto_argv_quoting() {
+        // Plain tokens join bare: valid in sh, cmd and PowerShell,
+        // whichever OS the client runs.
+        assert_eq!(quote_argv("auto", &args(&["echo", "hello"])), "echo hello");
+        assert_eq!(
+            quote_argv("auto", &args(&["Write-Output", "xxx"])),
+            "Write-Output xxx"
+        );
+        assert_eq!(quote_argv("auto", &args(&["hostname"])), "hostname");
+    }
+
+    /// The quoted sh form must really execute as the argv given:
+    /// spaces, quotes, $ and ; stay inside their argument.
+    #[cfg(unix)]
+    #[test]
+    fn posix_argv_quoting_executes() {
+        let run = |argv: &[&str]| {
+            let out = std::process::Command::new("sh")
+                .arg("-c")
+                .arg(quote_argv("sh", &args(argv)))
+                .output()
+                .unwrap();
+            (
+                String::from_utf8(out.stdout).unwrap(),
+                out.status.code().unwrap(),
+            )
+        };
+        assert_eq!(run(&["echo", "hello world"]), ("hello world\n".into(), 0));
+        assert_eq!(run(&["echo", "say \"hi\""]), ("say \"hi\"\n".into(), 0));
+        assert_eq!(
+            run(&["echo", "it's $HOME; rm x"]),
+            ("it's $HOME; rm x\n".into(), 0)
+        );
+        assert_eq!(run(&["echo", ""]), ("\n".into(), 0));
+        assert_eq!(run(&["sh", "-c", "exit 3"]), (String::new(), 3));
     }
 
     #[test]

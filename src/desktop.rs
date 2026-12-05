@@ -1356,6 +1356,8 @@ mod platform {
 // ---------------------------------------------------------------------------
 
 #[cfg(windows)]
+// Win32 type names (HWND, HDC, ...) keep their official spelling.
+#[allow(clippy::upper_case_acronyms)]
 mod platform {
     use super::DesktopConfig;
     use crate::protocol::Frame;
@@ -1551,7 +1553,7 @@ mod platform {
                 return Err("BitBlt failed".to_string());
             }
             // 24-bit top-down DIB: rows are BGR, padded to 4 bytes.
-            let stride = ((width as usize * 3 + 3) / 4) * 4;
+            let stride = (width as usize * 3).div_ceil(4) * 4;
             let mut bgr = vec![0u8; stride * height as usize];
             let mut info = BitmapInfo {
                 header: BitmapInfoHeader {
