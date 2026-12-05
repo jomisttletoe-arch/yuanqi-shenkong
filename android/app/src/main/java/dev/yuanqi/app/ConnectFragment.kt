@@ -23,6 +23,8 @@ import android.os.Looper
 import android.view.LayoutInflater
 import android.view.View
 import android.view.ViewGroup
+import android.widget.AdapterView
+import android.widget.ArrayAdapter
 import android.widget.EditText
 import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
@@ -114,6 +116,10 @@ class ConnectFragment : Fragment() {
             activity().state.clearLog()
             refresh()
         }
+        binding.buttonAddProfile.setOnClickListener { onAddProfile() }
+        binding.buttonRenameProfile.setOnClickListener { onRenameProfile() }
+        binding.buttonDeleteProfile.setOnClickListener { onDeleteProfile() }
+        refreshProfilePicker()
         refreshOptIns()
         refresh()
     }
@@ -157,6 +163,118 @@ class ConnectFragment : Fragment() {
             "已复制全部日志（${activity().state.logLineCount()} 行）",
             Toast.LENGTH_SHORT
         ).show()
+    }
+
+    // -- configuration profiles -------------------------------------------
+
+    /** Reload every settings field from the active profile. */
+    private fun loadFieldsFromProfile() {
+        val state = activity().state
+        binding.editServer.setText(state.server)
+        binding.editClientToken.setText(state.clientToken)
+        binding.editOperatorToken.setText(state.operatorToken)
+        binding.editName.setText(state.clientName)
+        binding.editForwards.setText(state.forwardsText)
+        binding.editUdpForwards.setText(state.udpForwardsText)
+        binding.editDomains.setText(state.domainsText)
+        binding.switchShell.isChecked = state.enableShell
+        binding.switchFiles.isChecked = state.enableFiles
+        binding.editProfileName.setText(state.activeProfileName())
+        loadExpectedFingerprint(SessionState.endpointForText(state.server))
+        refreshOptIns()
+    }
+
+    private fun refreshProfilePicker() {
+        val state = activity().state
+        val adapter = ArrayAdapter(
+            requireContext(), R.layout.item_spinner, state.profileNames()
+        )
+        adapter.setDropDownViewResource(R.layout.item_spinner_dropdown)
+        binding.spinnerProfile.adapter = adapter
+        binding.spinnerProfile.setSelection(state.activeProfileIndex(), false)
+        binding.editProfileName.setText(state.activeProfileName())
+        binding.buttonDeleteProfile.isEnabled = state.profileNames().size > 1
+        binding.spinnerProfile.onItemSelectedListener =
+            object : AdapterView.OnItemSelectedListener {
+                override fun onItemSelected(
+                    parent: AdapterView<*>?, view: View?, position: Int, id: Long
+                ) {
+                    if (position != activity().state.activeProfileIndex()) {
+                        switchProfile(position)
+                    }
+                }
+
+                override fun onNothingSelected(parent: AdapterView<*>?) {}
+            }
+    }
+
+    /** Switching profiles disconnects both roles first, so
+     *  credentials never mix across profiles. */
+    private fun switchProfile(index: Int) {
+        val state = activity().state
+        saveFields()
+        activity().stopTunnel()
+        Thread({ activity().dropOperator() }, "ys-profile-drop").start()
+        try {
+            state.switchProfile(index)
+            state.appendLog("switched to profile ${state.activeProfileName()}")
+            binding.textProfileStatus.text =
+                "已切换到档案「${state.activeProfileName()}」，点连接即可用这个档案连接"
+        } catch (e: Exception) {
+            binding.textProfileStatus.text = e.message ?: "切换档案失败"
+        }
+        loadFieldsFromProfile()
+        refreshProfilePicker()
+        refresh()
+    }
+
+    private fun onAddProfile() {
+        val state = activity().state
+        saveFields()
+        try {
+            state.addProfile(binding.editProfileName.text.toString())
+            activity().stopTunnel()
+            Thread({ activity().dropOperator() }, "ys-profile-drop").start()
+            state.appendLog("added profile ${state.activeProfileName()}")
+            binding.textProfileStatus.text =
+                "已新增档案「${state.activeProfileName()}」（复制当前设置，改完点连接）"
+        } catch (e: Exception) {
+            binding.textProfileStatus.text = e.message ?: "新增档案失败"
+        }
+        loadFieldsFromProfile()
+        refreshProfilePicker()
+        refresh()
+    }
+
+    private fun onRenameProfile() {
+        val state = activity().state
+        try {
+            state.renameActiveProfile(binding.editProfileName.text.toString())
+            binding.textProfileStatus.text =
+                "档案已改名为「${state.activeProfileName()}」"
+        } catch (e: Exception) {
+            binding.textProfileStatus.text = e.message ?: "重命名失败"
+        }
+        refreshProfilePicker()
+        refresh()
+    }
+
+    private fun onDeleteProfile() {
+        val state = activity().state
+        val name = state.activeProfileName()
+        try {
+            state.deleteActiveProfile()
+            activity().stopTunnel()
+            Thread({ activity().dropOperator() }, "ys-profile-drop").start()
+            state.appendLog("deleted profile $name")
+            binding.textProfileStatus.text =
+                "已删除档案「$name」，当前档案「${state.activeProfileName()}」"
+        } catch (e: Exception) {
+            binding.textProfileStatus.text = e.message ?: "删除档案失败"
+        }
+        loadFieldsFromProfile()
+        refreshProfilePicker()
+        refresh()
     }
 
     private fun onConnectClicked() {

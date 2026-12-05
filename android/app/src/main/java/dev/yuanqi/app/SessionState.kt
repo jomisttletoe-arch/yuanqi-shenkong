@@ -26,13 +26,18 @@ import dev.yuanqi.core.ConnState
 import dev.yuanqi.core.DomainSpec
 import dev.yuanqi.core.ForwardKind
 import dev.yuanqi.core.ForwardSpec
+import dev.yuanqi.core.DEFAULT_PROFILE_NAME
 import dev.yuanqi.core.OperatorClient
+import dev.yuanqi.core.Profile
+import dev.yuanqi.core.ProfileStore
 import dev.yuanqi.core.TlsInfo
 import dev.yuanqi.core.TlsPinStore
 import dev.yuanqi.core.TunnelClient
 import dev.yuanqi.core.canonicalFingerprint
 import dev.yuanqi.core.normalizeEndpoint
 import dev.yuanqi.core.normalizeHost
+import org.json.JSONArray
+import org.json.JSONObject
 
 /** One traffic sample: upload/download rates in bytes per second. */
 data class TrafficSample(val upRate: Long, val downRate: Long)
@@ -58,38 +63,160 @@ class SessionState(context: Context) : TlsPinStore {
         }
     }
 
+    // -- configuration profiles (配置档案) --------------------------------
+    //
+    // Multiple named setups in the app's private SharedPreferences
+    // (MODE_PRIVATE: other apps cannot read them). The old flat
+    // single-config keys migrate to one 默认 profile on first load.
+    // Every settings property below reads/writes the active
+    // profile and persists the whole store. Tokens live only in
+    // this private storage: never logged, never exported.
+
+    private val profileStore: ProfileStore = loadProfiles()
+
+    private fun loadProfiles(): ProfileStore {
+        val raw = prefs.getString("profiles_json", null)
+        if (raw != null) {
+            try {
+                val array = JSONArray(raw)
+                val list = ArrayList<Profile>()
+                for (i in 0 until array.length()) {
+                    val o = array.getJSONObject(i)
+                    list.add(
+                        Profile(
+                            name = o.optString("name"),
+                            server = o.optString("server"),
+                            clientToken = o.optString("client_token"),
+                            operatorToken = o.optString("operator_token"),
+                            clientName = o.optString("name_client", "android")
+                                .ifEmpty { "android" },
+                            forwardsText = o.optString("forwards"),
+                            udpForwardsText = o.optString("udp_forwards"),
+                            domainsText = o.optString("domains"),
+                            enableShell = o.optBoolean("enable_shell"),
+                            enableFiles = o.optBoolean("enable_files")
+                        )
+                    )
+                }
+                ProfileStore.fromLoaded(list, prefs.getString("active_profile", null))
+                    ?.let { return it }
+            } catch (e: Exception) {
+                // Corrupt profile storage: fall through to migrating
+                // the flat keys rather than losing the setup.
+            }
+        }
+        // Migration: old single-config flat keys become 默认.
+        return ProfileStore.single(
+            Profile(
+                name = DEFAULT_PROFILE_NAME,
+                server = prefs.getString("server", "") ?: "",
+                clientToken = prefs.getString("client_token", "") ?: "",
+                operatorToken = prefs.getString("operator_token", "") ?: "",
+                clientName = prefs.getString("name", "android") ?: "android",
+                forwardsText = prefs.getString("forwards", "") ?: "",
+                udpForwardsText = prefs.getString("udp_forwards", "") ?: "",
+                domainsText = prefs.getString("domains", "") ?: "",
+                enableShell = prefs.getBoolean("enable_shell", false),
+                enableFiles = prefs.getBoolean("enable_files", false)
+            )
+        )
+    }
+
+    @Synchronized
+    private fun persistProfiles() {
+        val array = JSONArray()
+        for (profile in profileStore.snapshot()) {
+            array.put(
+                JSONObject()
+                    .put("name", profile.name)
+                    .put("server", profile.server)
+                    .put("client_token", profile.clientToken)
+                    .put("operator_token", profile.operatorToken)
+                    .put("name_client", profile.clientName)
+                    .put("forwards", profile.forwardsText)
+                    .put("udp_forwards", profile.udpForwardsText)
+                    .put("domains", profile.domainsText)
+                    .put("enable_shell", profile.enableShell)
+                    .put("enable_files", profile.enableFiles)
+            )
+        }
+        prefs.edit()
+            .putString("profiles_json", array.toString())
+            .putString("active_profile", profileStore.activeName())
+            .apply()
+    }
+
+    @Synchronized
+    private fun updateActive(transform: (Profile) -> Profile) {
+        profileStore.updateActive(transform(profileStore.active()))
+        persistProfiles()
+    }
+
+    fun profileNames(): List<String> = profileStore.names()
+
+    fun activeProfileName(): String = profileStore.activeName()
+
+    fun activeProfileIndex(): Int = profileStore.activeIndex
+
+    /** Add a copy of the active profile under [name] and switch to it. */
+    @Synchronized
+    fun addProfile(name: String) {
+        val index = profileStore.add(profileStore.active().copy(name = name))
+        profileStore.switch(index)
+        persistProfiles()
+    }
+
+    @Synchronized
+    fun renameActiveProfile(name: String) {
+        profileStore.rename(profileStore.activeIndex, name)
+        persistProfiles()
+    }
+
+    /** Delete the active profile; a neighbour becomes active. */
+    @Synchronized
+    fun deleteActiveProfile() {
+        profileStore.delete(profileStore.activeIndex)
+        persistProfiles()
+    }
+
+    @Synchronized
+    fun switchProfile(index: Int) {
+        profileStore.switch(index)
+        persistProfiles()
+    }
+
     /** Server address as "host:port". Empty until the user fills it in. */
     var server: String
-        get() = prefs.getString("server", "") ?: ""
-        set(v) = prefs.edit().putString("server", v).apply()
+        get() = profileStore.active().server
+        set(v) = updateActive { it.copy(server = v) }
 
     /** Client token: this phone's credential as a tunnel client. */
     var clientToken: String
-        get() = prefs.getString("client_token", "") ?: ""
-        set(v) = prefs.edit().putString("client_token", v).apply()
+        get() = profileStore.active().clientToken
+        set(v) = updateActive { it.copy(clientToken = v) }
 
     /** Operator token: credential for operating other clients. */
     var operatorToken: String
-        get() = prefs.getString("operator_token", "") ?: ""
-        set(v) = prefs.edit().putString("operator_token", v).apply()
+        get() = profileStore.active().operatorToken
+        set(v) = updateActive { it.copy(operatorToken = v) }
 
     /** Display name this client announces to operators. */
     var clientName: String
-        get() = prefs.getString("name", "android") ?: "android"
-        set(v) = prefs.edit().putString("name", v).apply()
+        get() = profileStore.active().clientName
+        set(v) = updateActive { it.copy(clientName = v) }
 
     /**
      * Forwards, one per line: "remote-port:local-host:local-port"
      * (or "remote-port:local-port", local host defaults to 127.0.0.1).
      */
     var forwardsText: String
-        get() = prefs.getString("forwards", "") ?: ""
-        set(v) = prefs.edit().putString("forwards", v).apply()
+        get() = profileStore.active().forwardsText
+        set(v) = updateActive { it.copy(forwardsText = v) }
 
     /** UDP forwards, same line format as [forwardsText]. */
     var udpForwardsText: String
-        get() = prefs.getString("udp_forwards", "") ?: ""
-        set(v) = prefs.edit().putString("udp_forwards", v).apply()
+        get() = profileStore.active().udpForwardsText
+        set(v) = updateActive { it.copy(udpForwardsText = v) }
 
     /**
      * Domain routes, one per line:
@@ -98,18 +225,18 @@ class SessionState(context: Context) : TlsPinStore {
      * omitted: "http domain:local-port").
      */
     var domainsText: String
-        get() = prefs.getString("domains", "") ?: ""
-        set(v) = prefs.edit().putString("domains", v).apply()
+        get() = profileStore.active().domainsText
+        set(v) = updateActive { it.copy(domainsText = v) }
 
     /** Opt-in: let operators run shell commands on this phone. */
     var enableShell: Boolean
-        get() = prefs.getBoolean("enable_shell", false)
-        set(v) = prefs.edit().putBoolean("enable_shell", v).apply()
+        get() = profileStore.active().enableShell
+        set(v) = updateActive { it.copy(enableShell = v) }
 
     /** Opt-in: let operators browse/transfer files on this phone. */
     var enableFiles: Boolean
-        get() = prefs.getBoolean("enable_files", false)
-        set(v) = prefs.edit().putBoolean("enable_files", v).apply()
+        get() = profileStore.active().enableFiles
+        set(v) = updateActive { it.copy(enableFiles = v) }
 
     /** Parse [forwardsText] into forward specs; throws on a bad line. */
     fun parseForwards(): List<ForwardSpec> = parseForwardLines(forwardsText)

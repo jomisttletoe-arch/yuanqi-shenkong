@@ -9,6 +9,14 @@
 //! followed. On Windows the file inherits the `%APPDATA%` ACLs
 //! (normally user-only, not enforced here — see gui/README.md).
 //!
+//! Multiple named profiles (配置档案) live in the same file: the
+//! flat top-level keys always mirror the active profile (so an
+//! older GUI still reads a sensible config), `active_profile`
+//! names it, and `[[profiles]]` holds every profile. A file
+//! without `profiles` (the old single-config layout) migrates to
+//! one profile named 默认 on load. Tokens stay in this 0600 file
+//! only: never logged, never committed.
+//!
 //! A config file that fails to parse is never overwritten: it is
 //! moved aside to `gui.toml.bak` (or the first free `.bak.N`) and
 //! the GUI starts from defaults with a visible warning. Unknown
@@ -238,7 +246,210 @@ const KNOWN_KEYS: &[&str] = &[
     "tls_known_hosts",
     "tls_client_cert",
     "tls_client_key",
+    "profiles",
+    "active_profile",
 ];
+
+/// Name of the profile an old single-config file migrates to.
+pub const DEFAULT_PROFILE_NAME: &str = "默认";
+/// Hard cap on profiles, so the file and the picker stay sane.
+pub const MAX_PROFILES: usize = 32;
+
+/// One named configuration profile: a full settings snapshot.
+/// Debug is redacted through `GuiConfig`'s manual impl.
+#[derive(Clone, Serialize, Deserialize, PartialEq)]
+pub struct Profile {
+    pub name: String,
+    #[serde(flatten)]
+    pub config: GuiConfig,
+}
+
+impl std::fmt::Debug for Profile {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Profile")
+            .field("name", &self.name)
+            .field("config", &self.config)
+            .finish()
+    }
+}
+
+/// The profile list plus which one is active. Invariants: at
+/// least one profile, names unique and valid, `active` in range.
+/// Every mutator preserves them or returns an error unchanged.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ProfileStore {
+    profiles: Vec<Profile>,
+    active: usize,
+}
+
+impl ProfileStore {
+    /// One profile (the migration / first-run shape).
+    pub fn single(name: &str, config: GuiConfig) -> ProfileStore {
+        ProfileStore {
+            profiles: vec![Profile {
+                name: name.to_string(),
+                config,
+            }],
+            active: 0,
+        }
+    }
+
+    /// Build from a loaded list, repairing the active index and
+    /// dropping duplicate/invalid names. None when nothing usable
+    /// remains (caller falls back to migrating the flat config).
+    pub fn from_loaded(profiles: Vec<Profile>, active_name: Option<&str>) -> Option<ProfileStore> {
+        let mut kept: Vec<Profile> = Vec::new();
+        for profile in profiles {
+            let name = profile.name.trim().to_string();
+            if validate_profile_name(&name).is_err()
+                || kept.iter().any(|p: &Profile| p.name == name)
+                || kept.len() >= MAX_PROFILES
+            {
+                continue;
+            }
+            kept.push(Profile { name, ..profile });
+        }
+        if kept.is_empty() {
+            return None;
+        }
+        let active = active_name
+            .and_then(|name| kept.iter().position(|p| p.name == name.trim()))
+            .unwrap_or(0);
+        Some(ProfileStore {
+            profiles: kept,
+            active,
+        })
+    }
+
+    pub fn names(&self) -> Vec<&str> {
+        self.profiles.iter().map(|p| p.name.as_str()).collect()
+    }
+
+    pub fn len(&self) -> usize {
+        self.profiles.len()
+    }
+
+    pub fn active_index(&self) -> usize {
+        self.active
+    }
+
+    pub fn active_name(&self) -> &str {
+        &self.profiles[self.active].name
+    }
+
+    pub fn active_config(&self) -> &GuiConfig {
+        &self.profiles[self.active].config
+    }
+
+    /// Fold the working copy back into the active slot.
+    pub fn update_active(&mut self, config: &GuiConfig) {
+        self.profiles[self.active].config = config.clone();
+    }
+
+    fn check_new_name(&self, name: &str, except: Option<usize>) -> Result<String, String> {
+        let name = name.trim().to_string();
+        validate_profile_name(&name)?;
+        if self
+            .profiles
+            .iter()
+            .enumerate()
+            .any(|(i, p)| Some(i) != except && p.name == name)
+        {
+            return Err(format!("档案名已存在 profile name already exists: {}", name));
+        }
+        Ok(name)
+    }
+
+    /// Add a profile (not switched to); returns its index.
+    pub fn add(&mut self, name: &str, config: GuiConfig) -> Result<usize, String> {
+        if self.profiles.len() >= MAX_PROFILES {
+            return Err(format!(
+                "档案最多 {} 个 at most {} profiles",
+                MAX_PROFILES, MAX_PROFILES
+            ));
+        }
+        let name = self.check_new_name(name, None)?;
+        self.profiles.push(Profile { name, config });
+        Ok(self.profiles.len() - 1)
+    }
+
+    pub fn rename(&mut self, index: usize, name: &str) -> Result<(), String> {
+        if index >= self.profiles.len() {
+            return Err("档案不存在 profile does not exist".to_string());
+        }
+        let name = self.check_new_name(name, Some(index))?;
+        self.profiles[index].name = name;
+        Ok(())
+    }
+
+    /// Delete a profile. The last one cannot be deleted; deleting
+    /// the active one activates its neighbour.
+    pub fn delete(&mut self, index: usize) -> Result<(), String> {
+        if index >= self.profiles.len() {
+            return Err("档案不存在 profile does not exist".to_string());
+        }
+        if self.profiles.len() == 1 {
+            return Err("至少保留一个档案 keep at least one profile".to_string());
+        }
+        self.profiles.remove(index);
+        if self.active > index {
+            self.active -= 1;
+        } else if self.active == index && self.active >= self.profiles.len() {
+            self.active = self.profiles.len() - 1;
+        }
+        Ok(())
+    }
+
+    pub fn switch(&mut self, index: usize) -> Result<(), String> {
+        if index >= self.profiles.len() {
+            return Err("档案不存在 profile does not exist".to_string());
+        }
+        self.active = index;
+        Ok(())
+    }
+
+    /// Persist every profile plus the flat active mirror.
+    pub fn save(&self, unknown: &toml::Table) -> Result<(), String> {
+        let Some(path) = GuiConfig::path() else {
+            return Err("OS config directory unknown; cannot save settings".to_string());
+        };
+        self.save_to(&path, unknown)
+    }
+
+    pub fn save_to(&self, path: &Path, unknown: &toml::Table) -> Result<(), String> {
+        let mut table = match toml::Value::try_from(self.active_config().clone()) {
+            Ok(toml::Value::Table(t)) => t,
+            Ok(_) => return Err("settings did not serialize to a table".to_string()),
+            Err(e) => return Err(format!("cannot serialize settings: {}", e)),
+        };
+        table.insert(
+            "active_profile".to_string(),
+            toml::Value::String(self.active_name().to_string()),
+        );
+        let profiles = toml::Value::try_from(&self.profiles)
+            .map_err(|e| format!("cannot serialize profiles: {}", e))?;
+        table.insert("profiles".to_string(), profiles);
+        for (key, value) in unknown {
+            table.entry(key.clone()).or_insert_with(|| value.clone());
+        }
+        write_settings_table(path, &table)
+    }
+}
+
+/// Profile names: 1-64 chars, no control characters.
+pub fn validate_profile_name(name: &str) -> Result<(), String> {
+    let name = name.trim();
+    if name.is_empty() {
+        return Err("档案名不能为空 profile name must not be empty".to_string());
+    }
+    if name.chars().count() > 64 {
+        return Err("档案名最长 64 字 profile name is at most 64 characters".to_string());
+    }
+    if name.chars().any(|c| c.is_control()) {
+        return Err("档案名不能含控制字符 profile name must not contain control characters".to_string());
+    }
+    Ok(())
+}
 
 /// Validated TLS settings snapshot handed to the backend for one
 /// operator connect / client start. `None` fields mean the core
@@ -289,7 +500,10 @@ fn non_empty_path(text: &str) -> Option<PathBuf> {
 
 /// Result of loading the settings file.
 pub struct LoadedConfig {
+    /// Working copy: the active profile's settings.
     pub config: GuiConfig,
+    /// All profiles; `config` mirrors the active one.
+    pub profiles: ProfileStore,
     /// User-visible warning (broken file moved aside, permissions
     /// tightened, unknown keys kept, ...), if any.
     pub warning: Option<String>,
@@ -305,6 +519,7 @@ impl LoadedConfig {
     fn defaults() -> Self {
         LoadedConfig {
             config: GuiConfig::default(),
+            profiles: ProfileStore::single(DEFAULT_PROFILE_NAME, GuiConfig::default()),
             warning: None,
             unknown: toml::Table::new(),
             save_blocked: false,
@@ -468,13 +683,36 @@ impl GuiConfig {
                 names.join(", ")
             ));
         }
+        let active_name = table
+            .get("active_profile")
+            .and_then(|v| v.as_str())
+            .map(|v| v.to_string());
+        let loaded_profiles = table
+            .get("profiles")
+            .cloned()
+            .and_then(|v| v.try_into::<Vec<Profile>>().ok());
         match toml::Value::Table(table).try_into::<GuiConfig>() {
-            Ok(config) => LoadedConfig {
-                config,
-                warning: join_warnings(warnings),
-                unknown,
-                save_blocked: false,
-            },
+            Ok(flat) => {
+                // Profiles are the source of truth when present;
+                // the flat keys mirror the active one for older
+                // GUIs. No profiles => old single-config file,
+                // migrated to one 默认 profile.
+                let profiles = loaded_profiles
+                    .and_then(|list| {
+                        ProfileStore::from_loaded(list, active_name.as_deref())
+                    })
+                    .unwrap_or_else(|| {
+                        ProfileStore::single(DEFAULT_PROFILE_NAME, flat.clone())
+                    });
+                let config = profiles.active_config().clone();
+                LoadedConfig {
+                    config,
+                    profiles,
+                    warning: join_warnings(warnings),
+                    unknown,
+                    save_blocked: false,
+                }
+            }
             Err(e) => Self::broken(path, &e.to_string(), warnings),
         }
     }
@@ -514,13 +752,7 @@ impl GuiConfig {
     /// write a fresh temp file in the same directory with owner-only
     /// permissions, fsync, rename over the target. Errors are
     /// returned for the status bar, never swallowed (M15).
-    pub fn save(&self, unknown: &toml::Table) -> Result<(), String> {
-        let Some(path) = Self::path() else {
-            return Err("OS config directory unknown; cannot save settings".to_string());
-        };
-        self.save_to(&path, unknown)
-    }
-
+    #[cfg(test)]
     pub fn save_to(&self, path: &Path, unknown: &toml::Table) -> Result<(), String> {
         let mut table = match toml::Value::try_from(self.clone()) {
             Ok(toml::Value::Table(t)) => t,
@@ -530,25 +762,31 @@ impl GuiConfig {
         for (key, value) in unknown {
             table.entry(key.clone()).or_insert_with(|| value.clone());
         }
-        let text = toml::to_string_pretty(&toml::Value::Table(table))
-            .map_err(|e| format!("cannot serialize settings: {}", e))?;
-
-        let dir = path
-            .parent()
-            .ok_or_else(|| "settings path has no parent directory".to_string())?;
-        create_private_dir(dir)?;
-        let tmp = temp_path(dir);
-        let result = write_private_file(&tmp, text.as_bytes())
-            .and_then(|()| {
-                std::fs::rename(&tmp, path)
-                    .map_err(|e| format!("cannot replace {}: {}", path.display(), e))
-            })
-            .and_then(|()| sync_dir(dir));
-        if result.is_err() {
-            let _ = std::fs::remove_file(&tmp);
-        }
-        result
+        write_settings_table(path, &table)
     }
+}
+
+/// Serialize + atomically write the settings table (0600 temp
+/// file in the same directory, fsync, rename). Shared by the
+/// flat save and the profile save.
+fn write_settings_table(path: &Path, table: &toml::Table) -> Result<(), String> {
+    let text = toml::to_string_pretty(&toml::Value::Table(table.clone()))
+        .map_err(|e| format!("cannot serialize settings: {}", e))?;
+    let dir = path
+        .parent()
+        .ok_or_else(|| "settings path has no parent directory".to_string())?;
+    create_private_dir(dir)?;
+    let tmp = temp_path(dir);
+    let result = write_private_file(&tmp, text.as_bytes())
+        .and_then(|()| {
+            std::fs::rename(&tmp, path)
+                .map_err(|e| format!("cannot replace {}: {}", path.display(), e))
+        })
+        .and_then(|()| sync_dir(dir));
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    result
 }
 
 fn join_warnings(warnings: Vec<String>) -> Option<String> {
@@ -910,6 +1148,102 @@ mod tests {
         assert_eq!(loaded.config, cfg);
         assert!(loaded.unknown.is_empty());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+#[test]
+    fn old_single_config_migrates_to_default_profile() {
+        let dir = temp_dir("profile-migrate");
+        let path = dir.join("gui.toml");
+        std::fs::write(
+            &path,
+            "server = \"example.invalid:7000\"\nclient_name = \"old\"\n",
+        )
+        .unwrap();
+        let loaded = GuiConfig::load_from(&path);
+        assert_eq!(loaded.profiles.len(), 1);
+        assert_eq!(loaded.profiles.active_name(), DEFAULT_PROFILE_NAME);
+        assert_eq!(loaded.config.server, "example.invalid:7000");
+        assert_eq!(loaded.config.client_name, "old");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn profile_add_rename_switch_delete() {
+        let mut store = ProfileStore::single("默认", GuiConfig::default());
+        let work = GuiConfig {
+            server: "work.invalid:7000".to_string(),
+            ..Default::default()
+        };
+        let idx = store.add("公司", work).unwrap();
+        assert_eq!(idx, 1);
+        // Duplicate and invalid names are refused, store unchanged.
+        assert!(store.add("公司", GuiConfig::default()).is_err());
+        assert!(store.add("  ", GuiConfig::default()).is_err());
+        assert!(store.add("bad\nname", GuiConfig::default()).is_err());
+        assert_eq!(store.len(), 2);
+        store.switch(idx).unwrap();
+        assert_eq!(store.active_name(), "公司");
+        assert_eq!(store.active_config().server, "work.invalid:7000");
+        store.rename(idx, "办公室").unwrap();
+        assert_eq!(store.active_name(), "办公室");
+        assert!(store.rename(idx, "默认").is_err());
+        assert!(store.switch(99).is_err());
+        // Deleting the active profile activates the neighbour.
+        store.delete(idx).unwrap();
+        assert_eq!(store.len(), 1);
+        assert_eq!(store.active_name(), "默认");
+        // The last profile cannot be deleted.
+        assert!(store.delete(0).is_err());
+        assert_eq!(store.len(), 1);
+    }
+
+    #[test]
+    fn profiles_round_trip_through_file() {
+        let dir = temp_dir("profile-roundtrip");
+        let path = dir.join("gui.toml");
+        let mut store = ProfileStore::single(
+            "默认",
+            GuiConfig {
+                server: "home.invalid:7000".to_string(),
+                ..Default::default()
+            },
+        );
+        let idx = store
+            .add(
+                "公司",
+                GuiConfig {
+                    server: "work.invalid:7000".to_string(),
+                    clipboard_enabled: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        store.switch(idx).unwrap();
+        store.save_to(&path, &toml::Table::new()).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        // Flat keys mirror the active profile for older GUIs.
+        assert!(text.contains("work.invalid:7000"), "got: {}", text);
+        assert!(text.contains("active_profile"), "got: {}", text);
+        let loaded = GuiConfig::load_from(&path);
+        assert_eq!(loaded.profiles, store);
+        assert_eq!(loaded.config.server, "work.invalid:7000");
+        assert!(loaded.config.clipboard_enabled);
+        assert!(loaded.unknown.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn profile_debug_never_shows_tokens() {
+        let store = ProfileStore::single(
+            "默认",
+            GuiConfig {
+                token: "super-secret-client-token".to_string(),
+                operator_token: "super-secret-operator-token".to_string(),
+                ..Default::default()
+            },
+        );
+        let shown = format!("{:?}", store);
+        assert!(!shown.contains("super-secret"), "got: {}", shown);
     }
 
     #[test]

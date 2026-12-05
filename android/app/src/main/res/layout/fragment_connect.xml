@@ -73,6 +73,74 @@
             style="@style/YsSection"
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
+            android:text="配置档案" />
+
+        <Spinner
+            android:id="@+id/spinner_profile"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="6dp" />
+
+        <EditText
+            android:id="@+id/edit_profile_name"
+            style="@style/YsInput"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="8dp"
+            android:hint="档案名（新增/重命名用）"
+            android:inputType="text" />
+
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="8dp"
+            android:orientation="horizontal">
+
+            <Button
+                android:id="@+id/button_add_profile"
+                style="@style/YsButtonGhost"
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_weight="1"
+                android:text="新增档案" />
+
+            <Button
+                android:id="@+id/button_rename_profile"
+                style="@style/YsButtonGhost"
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_marginLeft="8dp"
+                android:layout_weight="1"
+                android:text="重命名" />
+
+            <Button
+                android:id="@+id/button_delete_profile"
+                style="@style/YsButtonGhost"
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_marginLeft="8dp"
+                android:layout_weight="1"
+                android:text="删除档案" />
+        </LinearLayout>
+
+        <TextView
+            style="@style/YsHint"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:text="每个档案存一套服务器/令牌/转发/开关；切换档案会断开当前连接，点连接即用新档案。令牌只存在应用私有存储，不进日志。" />
+
+        <TextView
+            android:id="@+id/text_profile_status"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="4dp"
+            android:textColor="@color/ys_text_muted"
+            android:textSize="13sp" />
+
+        <TextView
+            style="@style/YsSection"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
             android:text="服务器" />
 
         <TextView

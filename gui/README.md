@@ -101,6 +101,16 @@ cross-compiled and has not been run-tested on real Windows.
      enable; copy it again to sync it. Clipboards hold passwords —
      enable only between ends you trust and turn it off when done.
 
+左侧顶部有配置档案卡：每个档案存一套服务器/指纹/token/开关，
+可新增/重命名/删除/切换；切换断开当前连接，点连接即用新档案。
+旧单配置自动迁移为「默认」档案；档案同存 gui.toml（0600）。
+
+The left column top has a Profiles card: each profile holds one
+full setup (server/fingerprint/tokens/switches); add, rename,
+delete, switch. Switching disconnects; Connect then uses the new
+profile. An old single config migrates to a 默认 profile; all
+profiles share gui.toml (0600).
+
 窗口底部有日志栏：内存环形缓冲（上限 64 KiB），只显示、不落盘，
 连接/鉴权/指纹/错误事件都进日志（UTC 时间），可一键复制全部或
 清除。日志不记录 token、密码或剪贴板文本。

@@ -57,3 +57,19 @@ tls_known_hosts = ""
 # TLS (--tls-client-ca); generate them with `yuanqi-shenkong cert`.
 tls_client_cert = ""
 tls_client_key = ""
+
+# 配置档案 Profiles: the flat keys above mirror the active
+# profile. Add more profiles in the GUI (配置档案 card), or by
+# hand as [[profiles]] tables with a name plus the same keys:
+# active_profile = "默认"
+# [[profiles]]
+# name = "默认"
+# server = "YOUR-SERVER:7000"
+# token = "YOUR-CLIENT-TOKEN"
+# operator_token = "YOUR-OPERATOR-TOKEN"
+# [[profiles]]
+# name = "公司"
+# server = "OTHER-SERVER:7000"
+# token = "OTHER-CLIENT-TOKEN"
+# operator_token = "OTHER-OPERATOR-TOKEN"
+# An old file without profiles migrates to one 默认 profile.

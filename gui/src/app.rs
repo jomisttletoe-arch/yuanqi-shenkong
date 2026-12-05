@@ -16,7 +16,7 @@
 //! by bytes, and long lists render virtualised.
 
 use crate::backend::{BackendCmd, BackendEvent, BackendHandle};
-use crate::config::{parse_tls_fingerprint, GuiConfig, LoadedConfig};
+use crate::config::{parse_tls_fingerprint, GuiConfig, LoadedConfig, ProfileStore};
 use crate::theme;
 use crate::tls_ui::{
     effective_known_hosts_path, forget_saved_pin, parse_mismatch, saved_pin, short_fingerprint,
@@ -148,6 +148,11 @@ pub struct GuiApp {
     backend: BackendHandle,
     backend_dead: bool,
     cfg: GuiConfig,
+    /// All configuration profiles; `cfg` is the active one's
+    /// working copy, folded back on save/switch.
+    profiles: ProfileStore,
+    profile_name_edit: String,
+    profile_status: String,
     unknown_keys: toml::Table,
     config_warning: Option<String>,
     config_save_blocked: bool,
@@ -262,7 +267,12 @@ impl GuiApp {
         let logo_texture = load_logo_texture(&cc.egui_ctx);
         let logo_anim = load_animated_logo(&cc.egui_ctx);
         let cfg = loaded.config;
+        let profiles = loaded.profiles;
+        let profile_name_edit = profiles.active_name().to_string();
         GuiApp {
+            profiles,
+            profile_name_edit,
+            profile_status: String::new(),
             backend: crate::backend::spawn_backend(),
             backend_dead: false,
             cfg_saved: cfg.clone(),
@@ -454,7 +464,8 @@ impl GuiApp {
     }
 
     fn do_save(&mut self) {
-        match self.cfg.save(&self.unknown_keys) {
+        self.profiles.update_active(&self.cfg);
+        match self.profiles.save(&self.unknown_keys) {
             Ok(()) => {
                 self.cfg_saved = self.cfg.clone();
                 self.save_status = "settings saved".to_string();
@@ -471,6 +482,95 @@ impl GuiApp {
         if !self.config_save_blocked && self.cfg != self.cfg_saved {
             self.cfg_last_edit = None;
             self.do_save();
+        }
+    }
+
+    /// Switch the working copy to profile `index`: fold current
+    /// edits into the old slot, disconnect both roles (credentials
+    /// must never mix across profiles), load the new settings,
+    /// persist. The user reconnects with one click afterwards.
+    fn switch_profile(&mut self, index: usize) {
+        if index == self.profiles.active_index() {
+            return;
+        }
+        self.profiles.update_active(&self.cfg);
+        if let Err(e) = self.profiles.switch(index) {
+            self.profile_status = e;
+            return;
+        }
+        self.disconnect_operator();
+        self.stop_client();
+        self.cfg = self.profiles.active_config().clone();
+        self.cfg_saved = self.cfg.clone();
+        self.cfg_prev = self.cfg.clone();
+        self.cfg_last_edit = None;
+        self.saved_pin_key = None;
+        self.profile_name_edit = self.profiles.active_name().to_string();
+        self.profile_status = format!(
+            "已切换到档案「{}」，点连接即可用这个档案连接",
+            self.profiles.active_name()
+        );
+        self.push_log(format!(
+            "switched to profile {}",
+            self.profiles.active_name()
+        ));
+        if !self.config_save_blocked {
+            self.do_save();
+        }
+    }
+
+    fn add_profile(&mut self) {
+        let name = self.profile_name_edit.trim().to_string();
+        self.profiles.update_active(&self.cfg);
+        match self.profiles.add(&name, self.cfg.clone()) {
+            Ok(index) => {
+                self.profile_status = format!("已新增档案「{}」", name);
+                self.switch_profile(index);
+            }
+            Err(e) => self.profile_status = e,
+        }
+    }
+
+    fn rename_profile(&mut self) {
+        let index = self.profiles.active_index();
+        match self.profiles.rename(index, &self.profile_name_edit) {
+            Ok(()) => {
+                self.profile_name_edit = self.profiles.active_name().to_string();
+                self.profile_status =
+                    format!("档案已改名为「{}」", self.profiles.active_name());
+                if !self.config_save_blocked {
+                    self.do_save();
+                }
+            }
+            Err(e) => self.profile_status = e,
+        }
+    }
+
+    fn delete_profile(&mut self) {
+        let index = self.profiles.active_index();
+        let name = self.profiles.active_name().to_string();
+        self.profiles.update_active(&self.cfg);
+        match self.profiles.delete(index) {
+            Ok(()) => {
+                self.disconnect_operator();
+                self.stop_client();
+                self.cfg = self.profiles.active_config().clone();
+                self.cfg_saved = self.cfg.clone();
+                self.cfg_prev = self.cfg.clone();
+                self.cfg_last_edit = None;
+                self.saved_pin_key = None;
+                self.profile_name_edit = self.profiles.active_name().to_string();
+                self.profile_status = format!(
+                    "已删除档案「{}」，当前档案「{}」",
+                    name,
+                    self.profiles.active_name()
+                );
+                self.push_log(format!("deleted profile {}", name));
+                if !self.config_save_blocked {
+                    self.do_save();
+                }
+            }
+            Err(e) => self.profile_status = e,
         }
     }
 
@@ -2488,6 +2588,59 @@ impl eframe::App for GuiApp {
 impl GuiApp {
     fn show_left_panel(&mut self, ui: &mut egui::Ui) {
         let connecting = matches!(self.operator_state, OperatorState::Connecting { .. });
+
+        // ---- Profile card ----
+        theme::card().show(ui, |ui| {
+            theme::section_title(ui, "配置档案 Profiles");
+            let names: Vec<String> =
+                self.profiles.names().iter().map(|n| n.to_string()).collect();
+            let active = self.profiles.active_index();
+            let mut chosen = active;
+            egui::ComboBox::from_id_salt("profile-picker")
+                .selected_text(names.get(active).cloned().unwrap_or_default())
+                .width(ui.available_width())
+                .show_ui(ui, |ui| {
+                    for (i, name) in names.iter().enumerate() {
+                        ui.selectable_value(&mut chosen, i, name);
+                    }
+                });
+            if chosen != active {
+                self.switch_profile(chosen);
+            }
+            ui.add_space(4.0);
+            ui.add(
+                egui::TextEdit::singleline(&mut self.profile_name_edit)
+                    .hint_text("档案名（新增/重命名用）")
+                    .desired_width(f32::INFINITY),
+            );
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                if ui.button("新增档案").clicked() {
+                    self.add_profile();
+                }
+                if ui.button("重命名").clicked() {
+                    self.rename_profile();
+                }
+                if ui
+                    .add_enabled(self.profiles.len() > 1, egui::Button::new("删除档案"))
+                    .clicked()
+                {
+                    self.delete_profile();
+                }
+            });
+            theme::hint(
+                ui,
+                "每个档案存一套服务器/指纹/token/开关；切换档案会断开当前连接，点连接即用新档案。token 只存在本机配置文件（0600），不进日志。",
+            );
+            if !self.profile_status.is_empty() {
+                ui.label(
+                    egui::RichText::new(&self.profile_status)
+                        .small()
+                        .color(theme::MUTED),
+                );
+            }
+        });
+        ui.add_space(10.0);
 
         // ---- Connection card ----
         theme::card().show(ui, |ui| {
@@ -4609,7 +4762,8 @@ impl Drop for GuiApp {
         // Persist pending edits, but never overwrite a config file
         // we promised to preserve (M15).
         if !self.config_save_blocked && self.cfg != self.cfg_saved {
-            let _ = self.cfg.save(&self.unknown_keys);
+            self.profiles.update_active(&self.cfg);
+            let _ = self.profiles.save(&self.unknown_keys);
         }
         let _ = self.backend.cmd_tx.try_send(BackendCmd::Shutdown);
     }

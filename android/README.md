@@ -151,6 +151,14 @@ and confirm the new fingerprint.
   is needed. 剪贴板文本同步默认关、两端都要开启，上限64KiB，
   应用在前台时工作。
 
+The Connect tab has **configuration profiles** (配置档案): each
+profile holds one full setup (server, both tokens, forwards,
+switches) in app-private SharedPreferences; add (copies current
+settings), rename, delete, switch — switching disconnects, then
+Connect uses the new profile. An old single config migrates to a
+默认 profile. Tokens never enter logs. 连接页有配置档案：新增/
+重命名/删除/切换，旧单配置自动迁移为「默认」档案。
+
 The Connect tab bottom has an **in-memory log column** (ring
 buffer, 500 lines max, timestamped, display-only, never written
 to disk): connection, auth, fingerprint-confirmation, and error
