@@ -1,15 +1,16 @@
 // 元启深空 (yuanqi-shenkong) — Android client: Connect tab.
 //
-// Original code written for this project. Status card first, then the
-// server, the TLS card (encryption status, server fingerprint, the
-// optional expected fingerprint, the saved pin, and the deliberate
-// forget action — all surfaced right under the server address), the
-// two split tokens (client / operator, each at least 32 characters and
-// different), forwards, and the opt-in serving switches for this phone
-// (shell / files default off; desktop sharing is not available on
-// Android and is shown as such). One big connect button, one-tap
-// shortcuts to the operator tabs, visible errors, and the bounded
-// status log owned by SessionState.
+// Original code written for this project. Status card first, then
+// the one-box connection code (paste and connect; the code carries
+// server + TLS fingerprint + token), a scan placeholder (the app
+// holds no camera permission), and everything manual — profiles,
+// server, the TLS card, the two split tokens (dual-token advanced
+// mode; single-token mode needs only one), forwards, and the opt-in
+// serving switches for this phone (shell / files default off;
+// desktop sharing is not available on Android and is shown as
+// such) — folded into the advanced section. One big connect
+// button, one-tap shortcuts to the operator tabs, visible errors,
+// and the bounded status log owned by SessionState.
 
 package dev.yuanqi.app
 
@@ -30,7 +31,10 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AlertDialog
 import androidx.fragment.app.Fragment
 import dev.yuanqi.app.databinding.FragmentConnectBinding
+import dev.yuanqi.core.CodeRole
 import dev.yuanqi.core.ConnState
+import dev.yuanqi.core.ConnectionCode
+import dev.yuanqi.core.generateToken
 
 class ConnectFragment : Fragment() {
 
@@ -82,6 +86,17 @@ class ConnectFragment : Fragment() {
     override fun onViewCreated(view: View, savedInstanceState: Bundle?) {
         logo = AnimatedLogo(binding.imageLogo).also { it.attach() }
         val state = activity().state
+        // First run (no code, no token anywhere): generate the
+        // 32-char token for the user and save it to the profile,
+        // instead of asking them to invent one. Pasting a server
+        // connection code replaces it; regenerate/copy buttons
+        // are in the advanced section.
+        if (state.connectionCode.isBlank() && state.clientToken.isBlank() &&
+            state.operatorToken.isBlank()
+        ) {
+            state.clientToken = generateToken()
+        }
+        binding.editConnectionCode.setText(state.connectionCode)
         binding.editServer.setText(state.server)
         binding.editClientToken.setText(state.clientToken)
         binding.editOperatorToken.setText(state.operatorToken)
@@ -117,6 +132,35 @@ class ConnectFragment : Fragment() {
             refreshOptIns()
         }
         binding.buttonConnect.setOnClickListener { onConnectClicked() }
+        binding.buttonConnectTop.setOnClickListener { onConnectClicked() }
+        binding.buttonScanCode.setOnClickListener { onScanCodeClicked() }
+        binding.buttonCopyCode.setOnClickListener {
+            copyToClipboard("connection code", binding.editConnectionCode.text.toString().trim())
+        }
+        binding.buttonSaveProfile.setOnClickListener { onSaveProfileClicked() }
+        binding.buttonGenClientToken.setOnClickListener { onGenerateToken(operator = false) }
+        binding.buttonGenOperatorToken.setOnClickListener { onGenerateToken(operator = true) }
+        binding.buttonCopyClientToken.setOnClickListener {
+            copyToClipboard("client token", binding.editClientToken.text.toString().trim())
+        }
+        binding.buttonCopyOperatorToken.setOnClickListener {
+            copyToClipboard("operator token", binding.editOperatorToken.text.toString().trim())
+        }
+        binding.buttonToggleAdvanced.setOnClickListener { onToggleAdvanced() }
+        binding.editConnectionCode.addTextChangedListener(
+            object : android.text.TextWatcher {
+                override fun beforeTextChanged(
+                    s: CharSequence?, start: Int, count: Int, after: Int
+                ) {}
+                override fun onTextChanged(
+                    s: CharSequence?, start: Int, before: Int, count: Int
+                ) {}
+                override fun afterTextChanged(editable: android.text.Editable?) {
+                    onConnectionCodeEdited()
+                }
+            }
+        )
+        refreshCodeStatus()
         binding.buttonGoClients.setOnClickListener { activity().showTab(MainActivity.TAB_CLIENTS) }
         binding.buttonGoShell.setOnClickListener { activity().showTab(MainActivity.TAB_SHELL) }
         binding.buttonGoFiles.setOnClickListener { activity().showTab(MainActivity.TAB_FILES) }
@@ -180,6 +224,7 @@ class ConnectFragment : Fragment() {
     /** Reload every settings field from the active profile. */
     private fun loadFieldsFromProfile() {
         val state = activity().state
+        binding.editConnectionCode.setText(state.connectionCode)
         binding.editServer.setText(state.server)
         binding.editClientToken.setText(state.clientToken)
         binding.editOperatorToken.setText(state.operatorToken)
@@ -194,6 +239,7 @@ class ConnectFragment : Fragment() {
         binding.editProfileName.setText(state.activeProfileName())
         loadExpectedFingerprint(SessionState.endpointForText(state.server))
         refreshOptIns()
+        refreshCodeStatus()
     }
 
     private fun refreshProfilePicker() {
@@ -279,11 +325,129 @@ class ConnectFragment : Fragment() {
         refresh()
     }
 
+    /** Paste-to-fill: a valid code immediately populates the
+     *  advanced fields; status line says what was recognized. */
+    private fun onConnectionCodeEdited() {
+        val state = activity().state
+        state.connectionCode = binding.editConnectionCode.text.toString().trim()
+        try {
+            if (state.applyConnectionCode(null) != null) {
+                binding.editServer.setText(state.server)
+                binding.editClientToken.setText(state.clientToken)
+                binding.editOperatorToken.setText(state.operatorToken)
+                loadExpectedFingerprint(SessionState.endpointForText(state.server))
+            }
+        } catch (e: Exception) {
+            // Invalid/incomplete code: status line explains; fields
+            // stay as they were until a valid code arrives.
+        }
+        refreshCodeStatus()
+    }
+
+    private fun refreshCodeStatus() {
+        val text = binding.editConnectionCode.text.toString().trim()
+        binding.textCodeStatus.text = when {
+            text.isEmpty() ->
+                "服务器地址、TLS 指纹、token 都在连接码里。连接码含 token，按密码保管，" +
+                    "不要公开分享。没有连接码时展开下面的高级设置手动填。"
+            else -> try {
+                val code = ConnectionCode.decode(text)
+                val roleLabel = when (code.role) {
+                    CodeRole.ANY -> "单 token（客户端和操作端通用）"
+                    CodeRole.CLIENT -> "客户端"
+                    CodeRole.OPERATOR -> "操作端"
+                }
+                "已识别：服务器 ${code.server} · $roleLabel · TLS 指纹已锁定" +
+                    "（连接时严格核对，对不上拒绝且不发 token）。点连接即可。"
+            } catch (e: Exception) {
+                e.message ?: "连接码无效"
+            }
+        }
+    }
+
+    /** Scan entry placeholder: this build deliberately holds no
+     *  camera permission, so scanning is not silently faked —
+     *  paste the code instead. A future scan feature would need
+     *  the CAMERA permission, asked for at scan time. */
+    private fun onScanCodeClicked() {
+        AlertDialog.Builder(requireContext())
+            .setTitle("扫码连接")
+            .setMessage(
+                "当前版本没有申请相机权限，扫码入口先占位。" +
+                    "请把服务端打印的连接码复制过来，粘贴到上面的连接码输入框，点连接即可。" +
+                    "\n\n以后若加入扫码，会在点扫码时才申请相机权限，不会默认开启。"
+            )
+            .setPositiveButton("知道了", null)
+            .show()
+    }
+
+    private fun copyToClipboard(label: String, text: String) {
+        if (text.isEmpty()) {
+            activity().state.log("没有可复制的内容（$label 为空）")
+            return
+        }
+        val clipboard = requireContext()
+            .getSystemService(android.content.Context.CLIPBOARD_SERVICE)
+            as android.content.ClipboardManager
+        clipboard.setPrimaryClip(android.content.ClipData.newPlainText(label, text))
+        activity().state.log("已复制 $label（含 token，按密码保管，不要公开分享）")
+    }
+
+    /** Explicit save: the profile (code/token/server) persists and
+     *  is auto-loaded next open. Also saved on edit/connect; this
+     *  is the visible confirmation for multi-client setups. */
+    private fun onSaveProfileClicked() {
+        saveFields()
+        val state = activity().state
+        state.log(
+            "已保存到档案「${state.activeProfileName()}」，下次打开自动载入，不用再找密码。"
+        )
+        refresh()
+    }
+
+    /** Generate/regenerate a 32-char token in place. Clears the
+     *  connection code (which would otherwise override it) and
+     *  reminds that the server must be given the same token. */
+    private fun onGenerateToken(operator: Boolean) {
+        val token = generateToken()
+        if (operator) {
+            binding.editOperatorToken.setText(token)
+        } else {
+            binding.editClientToken.setText(token)
+        }
+        binding.editConnectionCode.setText("")
+        saveFields()
+        activity().state.log(
+            "已随机生成新的 ${if (operator) "operator" else "client"} token（32 位，连接码已清空）；" +
+                "记得把同一个 token 配到服务端，再点保存到档案。"
+        )
+        refresh()
+    }
+
+    private fun onToggleAdvanced() {
+        val advanced = binding.layoutAdvanced
+        val show = advanced.visibility != View.VISIBLE
+        advanced.visibility = if (show) View.VISIBLE else View.GONE
+        binding.buttonToggleAdvanced.text = if (show) {
+            "高级设置（手动填服务器 / 双 token / TLS / 转发）▾"
+        } else {
+            "高级设置（手动填服务器 / 双 token / TLS / 转发）▸"
+        }
+    }
+
     private fun onConnectClicked() {
         val state = activity().state
         saveFields()
         if (state.tunnel?.isRunning() == true) {
             activity().stopTunnel()
+            refresh()
+            return
+        }
+        try {
+            // Invalid code: clear error here, no connection attempt.
+            state.applyConnectionCode(wantOperator = false)
+        } catch (e: Exception) {
+            state.lastError = e.message ?: "连接码无效"
             refresh()
             return
         }
@@ -299,6 +463,7 @@ class ConnectFragment : Fragment() {
 
     private fun saveFields() {
         val state = activity().state
+        state.connectionCode = binding.editConnectionCode.text.toString().trim()
         state.server = binding.editServer.text.toString().trim()
         state.clientToken = binding.editClientToken.text.toString().trim()
         state.operatorToken = binding.editOperatorToken.text.toString().trim()
@@ -310,6 +475,19 @@ class ConnectFragment : Fragment() {
         state.enableFiles = binding.switchFiles.isChecked
         state.p2pClient = binding.switchP2pClient.isChecked
         state.p2pOperator = binding.switchP2pOperator.isChecked
+        // A valid connection code is the source of truth for
+        // server/token/fingerprint: apply it over the manual
+        // fields just saved, and do not let the (possibly stale)
+        // expected-fingerprint field overwrite the code's pin.
+        val codeApplied = try {
+            state.applyConnectionCode(null) != null
+        } catch (e: Exception) {
+            false
+        }
+        if (codeApplied) {
+            loadExpectedFingerprint(SessionState.endpointForText(state.server))
+            return
+        }
         // Expected fingerprint belongs to one endpoint: save it only
         // for the endpoint it was loaded for, or when the user edited
         // the field after changing the server address.
@@ -479,7 +657,7 @@ class ConnectFragment : Fragment() {
         val (title, detail) = when {
             state.connState == ConnState.TLS_FAILED && !running ->
                 "TLS 校验失败，已停止" to "看下面的错误说明，处理好后再点连接（不会自动重试）"
-            !running -> "未连接" to "填好服务器和令牌，点下面的连接"
+            !running -> "未连接" to "粘贴连接码，点连接"
             state.connState == ConnState.CONNECTED ->
                 "已连接 · TLS" to buildString {
                     append("${state.server} · 本机名称 ${state.clientName}")
@@ -497,6 +675,7 @@ class ConnectFragment : Fragment() {
         b.textConnState.text = title
         b.textConnDetail.text = detail
         b.buttonConnect.text = if (running) "断开连接" else "连接"
+        b.buttonConnectTop.text = b.buttonConnect.text
         refreshTlsCard()
         val error = state.lastError
         b.textError.visibility = if (error.isNullOrEmpty()) View.GONE else View.VISIBLE

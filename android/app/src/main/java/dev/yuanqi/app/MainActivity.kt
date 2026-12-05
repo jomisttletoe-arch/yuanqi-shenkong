@@ -517,13 +517,11 @@ class MainActivity : AppCompatActivity() {
      */
     fun startTunnel() {
         val snapshot = synchronized(transitionLock) {
+            // Connection code (if set) fills server/token/fingerprint;
+            // an invalid code fails here with a clear message.
+            state.applyConnectionCode(wantOperator = false)
             val (host, port) = state.parseServer()
             checkToken(state.clientToken, "客户端令牌")
-            if (state.operatorToken.isNotEmpty() &&
-                state.operatorToken == state.clientToken
-            ) {
-                throw IllegalArgumentException("客户端令牌和操作端令牌不能相同，请分别设置")
-            }
             val generation = state.tunnelGeneration
             TunnelSnapshot(
                 generation = generation,
@@ -671,19 +669,17 @@ class MainActivity : AppCompatActivity() {
                     state.operator = null
                     staleOperator = existing
                 }
+                state.applyConnectionCode(wantOperator = true)
                 val (host, port) = state.parseServer()
-                checkToken(state.operatorToken, "操作端令牌")
-                if (state.clientToken.isNotEmpty() &&
-                    state.clientToken == state.operatorToken
-                ) {
-                    throw IllegalArgumentException("操作端令牌和客户端令牌不能相同，请分别设置")
-                }
+                // Single-token mode: operator token empty falls
+                // back to the one shared (client) token.
+                checkToken(state.effectiveOperatorToken(), "操作端令牌")
                 val generation = state.operatorGeneration
                 OperatorSnapshot(
                     generation = generation,
                     host = host,
                     port = port,
-                    operatorToken = state.operatorToken,
+                    operatorToken = state.effectiveOperatorToken(),
                     serverText = state.server,
                     p2pOperator = state.p2pOperator,
                     tls = tlsOptions("operator", host, port) {

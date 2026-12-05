@@ -19,7 +19,7 @@ For the detailed usage guide, see [USAGE.md](USAGE.md) (Chinese + English): setu
 - **服务端**运行在有公网地址的机器上，监听客户端的控制连接，并对外开放转发端口。
 - **客户端**运行在局域网内的机器上，与服务端保持一条持久控制连接，并注册自己的端口转发。
 - 到达公网转发端口的每个连接，都会以编号流的形式复用在所属客户端的控制连接上；客户端拨通本地服务，双向转发字节。
-- 凭证是分开的：客户端用**客户端 token**（服务端 `--token`），操作端用**操作端 token**（服务端 `--operator-token`），两个 token 必须不同。角色由出示的是哪个 token 决定——拿客户端 token 以操作端身份连接会被拒绝，反之亦然。服务端没配置操作端 token 时，操作端一律连不上（安全默认）。控制连接断开后，客户端会按退避策略重连并重新注册转发。
+- 凭证有两种模式。**单 token 模式（最省事）**：服务端只配 `--token`，同一个 token 客户端和操作端通用，角色由连接类型区分；服务端启动时会打印一条**连接码**（`yq1.…`，内含服务器地址+TLS 指纹+token），客户端/操作端/图形界面/安卓粘贴这一串就能连。代价写清楚：拿到这条 token 的人就能操作所有在线客户端，服务端启动时会大声警告。**双 token 高级模式**：再配 `--operator-token`（与 `--token` 必须不同），角色严格由出示的是哪个 token 决定——拿客户端 token 以操作端身份连接会被拒绝，反之亦然；启动时分别打印客户端码和操作端码。只做转发、谁都不许远程控制时加 `--no-operator`。控制连接断开后，客户端会按退避策略重连并重新注册转发。
 - **远程控制**走同一条控制连接：操作端（`shell` / `clients` / `ls` / `download` / `upload` / `desktop`）用操作端 token 连接服务端，按名称、id 或对端地址选中一台已连接的客户端，服务端把请求路由给该客户端并把应答传回。只有一台客户端在线时可以省略 `--client`；多于一台时必须显式写 `--client`，否则命令会报错并列出在线客户端。见下文。
 - 客户端的远程 shell、文件访问、远程桌面、剪贴板同步默认全部关闭，分别用 `--enable-shell`、`--enable-files`、`--desktop`、`--clipboard` 显式开启。没开启的功能被请求时，客户端会立即明确拒绝并说明原因，操作端不会干等。P2P直连同样默认关，操作端与客户端两端都要显式开启；未开启时不做信令、不开UDP打洞，行为与纯中继完全一致。
 - **控制连接一律 TLS**：客户端↔服务端、操作端↔服务端都走 TLS 1.2/1.3（支持时协商 ALPN `yuanqi-shenkong/2`，旧端用 `/1`），默认开启、没有明文模式也没有明文回退。**这是破坏性变更**：旧版明文客户端/操作端连不上新版服务端，新版也连不上旧版明文服务端，升级时所有端一起升。服务端身份靠证书指纹固定（pinning）或 CA 校验确认，token 仍然必填——TLS 负责加密和确认服务端身份，不替代 token。还可可选开启双向 TLS（mTLS，默认关）：服务端要求每台客户端/操作端出示客户端证书，作为 token 之外的第二重身份。细节见下文「TLS 与首次连接」。
@@ -27,7 +27,7 @@ For the detailed usage guide, see [USAGE.md](USAGE.md) (Chinese + English): setu
 - **Server** runs on a machine with a public address. It listens for client control connections and exposes forwarded ports.
 - **Client** runs on a machine inside a LAN. It opens one persistent control connection to the server and registers its port forwards.
 - Every connection that arrives on a public forwarded port is multiplexed over the owning client's control connection as a numbered stream; the client dials the local service and pipes bytes both ways.
-- Credentials are split: clients present the **client token** (server `--token`), operators present the **operator token** (server `--operator-token`), and the two must differ. The role is bound to which token matched — connecting as an operator with the client token is rejected, and vice versa. If the server has no operator token configured, operators cannot connect at all (the secure default). If the control connection drops, the client reconnects with backoff and re-registers its forwards.
+- Credentials come in two modes. **Single-token mode (the easy path)**: configure only `--token` on the server and the same token works for clients and operators, the role decided by the connection type; at startup the server prints one **connection code** (`yq1.…`, carrying the server address + TLS fingerprint + token) and clients/operators/GUI/Android connect by pasting that one string. The cost, stated plainly: anyone holding that token can operate every connected client, and the server warns loudly at startup. **Dual-token advanced mode**: also set `--operator-token` (must differ from `--token`) and the role is strictly bound to which token matched — connecting as an operator with the client token is rejected, and vice versa; startup prints a client code and an operator code separately. Forward-only, nobody may remote-control: add `--no-operator`. If the control connection drops, the client reconnects with backoff and re-registers its forwards.
 - **Remote control** rides the same control connection: an operator (`shell` / `clients` / `ls` / `download` / `upload` / `desktop`) connects to the server with the operator token, picks a connected client by name, id, or peer address, and the server routes the request to that client and relays the answer back. `--client` may be omitted only when exactly one client is connected; with more than one, it is required and the command otherwise fails listing the connected clients. See below.
 - Remote shell, file access, remote desktop, and clipboard sync on the client are all off by default and are opted into separately with `--enable-shell`, `--enable-files`, `--desktop`, and `--clipboard`. A request for a disabled feature is refused immediately with a reason; the operator never hangs waiting. P2P direct links are likewise off by default and must be explicitly enabled at both the operator and client ends; while off there is no signalling and no UDP hole punching, and behaviour is exactly the relay-only behaviour.
 - **Control connections are always TLS**: client↔server and operator↔server both use TLS 1.2/1.3 (negotiating ALPN `yuanqi-shenkong/2` where supported, `/1` for older peers), on by default, with no plaintext mode and no plaintext fallback. **This is a breaking change**: old plaintext clients/operators cannot connect to a new server, and new peers cannot connect to an old plaintext server — upgrade every end together. The server's identity is confirmed by certificate-fingerprint pinning or CA verification, and the token is still required — TLS encrypts and authenticates the server; it does not replace the token. Mutual TLS (mTLS) can optionally be turned on (off by default): the server then requires every client/operator to present a client certificate as a second factor beside the token. See "TLS and First Connection" below.
@@ -43,43 +43,54 @@ cargo build --release
 # binary: target/release/yuanqi-shenkong
 ```
 
-在公网机器上运行服务端。首次启动时服务端会自动生成持久的自签名 TLS 身份（见下文），并在启动日志里打印证书的 SHA256 指纹——把这串指纹记下来，客户端/操作端首次连接时要拿它核对：
+在公网机器上运行服务端，**不用自己想密码**：不给 `--token` 时，服务端首次启动会自动随机生成一个 32 位 token 并保存（默认 `yuanqi-server-token.txt`，仅本人可读；重启自动载入，连接码一直有效），同时生成持久的自签名 TLS 身份，并在启动日志里打印一条**连接码**——服务器地址、TLS 指纹、token 全在这一串里，客户端和操作端通用（单 token 模式）：
 
-Run a server (public machine). On first start the server generates a persistent self-signed TLS identity automatically (see below) and prints the certificate's SHA256 fingerprint in its startup log — note that fingerprint down; clients and operators compare against it on first connection:
-
-```sh
-yuanqi-shenkong server --listen 0.0.0.0:7000 \
-  --token YOUR-SECRET-TOKEN --operator-token YOUR-OPERATOR-TOKEN
-```
-
-两个 token 都至少 32 个字符，且必须互不相同；空的或太短的 token 会让程序在启动时直接拒绝运行并说明原因（客户端、操作端、图形界面同样如此）。生成随机 token 的例子（每个 token 各生成一次，不要复用）：
-
-Both tokens must be at least 32 characters and different from each other; an empty or short token makes the program refuse to start with a clear error (the same rule applies to the client, the operator, and the GUI). To generate a random token (run it once per token; never reuse one value for both):
+Run a server (public machine) — **no password to invent**: with no `--token`, first start auto-generates a random 32-character token and saves it (default `yuanqi-server-token.txt`, owner-only; restarts load it, so the code keeps working), generates a persistent self-signed TLS identity, and prints one **connection code** in its startup log — server address, TLS fingerprint, and token in a single string, usable by both clients and operators (single-token mode):
 
 ```sh
-openssl rand -hex 24
+yuanqi-shenkong server --listen 0.0.0.0:7000 --public-addr YOUR-SERVER:7000
+# startup log prints:  yq1.…   <- the connection code
 ```
 
-只想做端口转发、不需要远程控制时，可以不给服务端配置 `--operator-token`，这时任何操作端都连不上。
+`--public-addr` 是客户端实际要拨的地址（域名或公网 IP:端口），会写进连接码；监听地址本身不是通配地址时可以省略。连接码含 token，**按密码保管**：不要公开分享，日志文件也别外传（不想让它进日志就加 `--no-print-code`，之后用 `code` 子命令生成）。token 至少 32 个字符，太短程序拒绝启动。单 token 模式启动时会打印明确警告：拿到这条 token 的人就能操作所有在线客户端（客户端开启的 shell/文件/桌面）。只做端口转发、谁都不许远程控制，加 `--no-operator`；要把客户端和操作端凭证分开，见下面的双 token 高级模式。
 
-If you only want port forwarding and no remote control, leave `--operator-token` unset on the server; no operator can connect then.
+`--public-addr` is the address clients actually dial (domain or public IP:port) and is embedded in the code; it may be omitted when the listen address is not a wildcard. The code contains the token — **treat it like a password**: never share it publicly, and do not hand out the log file (add `--no-print-code` to keep it out of the log and generate codes later with the `code` subcommand). Tokens must be at least 32 characters or the program refuses to start. Single-token mode prints a clear startup warning: anyone holding the token can operate every connected client (whatever shell/files/desktop each client enabled). Forward-only with no remote control at all: add `--no-operator`. To split client and operator credentials, see dual-token mode below.
 
-在局域网内的机器上运行客户端，把本地 Web 服务暴露出去。首次连接自签名服务端时，客户端会先显示服务端证书指纹并停下来等你确认：核对它与服务端启动日志里的指纹完全一致后，在终端输入 `yes`，指纹会被保存（pin），之后自动核对、不再询问。指纹对不上就不要确认——先查清服务端是不是被换了：
+在局域网内的机器上粘贴连接码运行客户端，把本地 Web 服务暴露出去。指纹在连接码里锁定，连接时严格核对，对不上直接拒绝且不发送 token，不需要再手动核对首次连接弹窗：
 
-Run a client (machine inside the LAN) to expose a local web service. On first connection to a self-signed server, the client shows the server certificate fingerprint and waits for your confirmation: check it matches the fingerprint in the server's startup log exactly, then type `yes` in the terminal. The fingerprint is pinned and checked automatically from then on. If it does not match, do not confirm — find out whether the server was replaced first:
+On the LAN machine, paste the connection code to run a client and expose a local web service. The fingerprint is pinned inside the code and checked strictly at connect time — a mismatch refuses the connection before any token is sent, so there is no first-use prompt to compare by hand:
 
 ```sh
-yuanqi-shenkong client --server YOUR-SERVER:7000 --token YOUR-SECRET-TOKEN \
-  --forward 8080:127.0.0.1:80
+yuanqi-shenkong client --code yq1.… --forward 8080:127.0.0.1:80
+# same code, operator role:
+yuanqi-shenkong clients --code yq1.…
+yuanqi-shenkong shell --code yq1.… -- echo hello
 ```
+
+图形界面和安卓应用同样只填这一串：默认界面只有一个连接码输入框加连接按钮，粘贴后自动填充，点「保存到档案」后下次打开自动载入、不用再找密码（多台客户端各存各的档案）；「复制连接码」可转发给下一台。服务器/token/双 token/TLS 等手动字段收在「高级设置」折叠区，token 旁有「随机生成/重新随机」和「复制」按钮，首次打开且什么都没填时软件还会自动生成一个 32 位 token 并保存。安卓有扫码入口占位（当前版本不申请相机权限，请粘贴连接码）。
+
+The GUI and the Android app take the same one string: the default view is a single connection-code box plus a connect button, paste fills everything in, and "Save to profile" makes the next open load it automatically — no password to hunt for (each client keeps its own profile); "Copy code" forwards it to the next machine. The manual server/token/dual-token/TLS fields live in the collapsed Advanced section, token fields have Generate/Regenerate and Copy buttons, and on first open with nothing filled the app auto-generates and saves a 32-character token. Android has a scan entry placeholder (this build requests no camera permission; paste the code).
 
 现在访问 `http://YOUR-SERVER:8080/` 就能到达本地 80 端口的服务。`--forward` 可以重复使用：`remote-port:local-host:local-port`（或 `remote-port:local-port`，本地主机默认为 127.0.0.1）。远程端口写 0 会被拒绝；小于 1024 的特权端口默认也被拒绝，除非服务端启动时加了 `--allow-privileged-ports`。上面这条客户端命令只做转发——远程 shell、文件、桌面都没开，操作端请求这些功能会被明确拒绝；需要时在客户端加 `--enable-shell` / `--enable-files` / `--desktop`。
 
 Now `http://YOUR-SERVER:8080/` reaches the local service on port 80. `--forward` is repeatable: `remote-port:local-host:local-port` (or `remote-port:local-port`, which forwards to 127.0.0.1). A remote port of 0 is always rejected, and privileged remote ports below 1024 are rejected unless the server was started with `--allow-privileged-ports`. The client command above only forwards ports — shell, files, and desktop are all off, and operator requests for them are refused with a reason; add `--enable-shell` / `--enable-files` / `--desktop` on the client when you want them.
 
-token 也可以用环境变量传，避免出现在命令行里：`YUANQI_TOKEN` 是当前模式的 token（服务端/客户端模式下是客户端 token，操作端模式下是操作端 token），`YUANQI_OPERATOR_TOKEN` 是服务端的操作端 token（在操作端模式下它也会覆盖操作端 token）。取值顺序是：命令行参数 > 环境变量 > 配置文件。
+### 双 token 高级模式 · Dual-Token Advanced Mode
 
-Tokens can also come from the environment instead of the command line: `YUANQI_TOKEN` is the token for the mode being run (the client token in server/client mode, the operator token in operator mode), and `YUANQI_OPERATOR_TOKEN` is the server's operator token (in operator mode it also overrides the operator token). Resolution order is: CLI flag > environment > config file.
+客户端和操作端凭证分开：服务端同时配 `--token` 和 `--operator-token`（必须不同、各至少 32 字符，相同拒绝启动）。启动时分别打印客户端连接码和操作端连接码，各自只能当对应角色用；手动填 `--server` + `--token`/`--operator-token` + `--tls-fingerprint` 的老路子照常可用。`--code` 与 `--server`/token/`--tls-fingerprint` 同时给会明确报错，不会静默覆盖。手动生成或查看连接码：`yuanqi-shenkong code --server YOUR-SERVER:7000 --tls-fingerprint SHA256:… --token YOUR-TOKEN --role any|client|operator`；`code --decode yq1.…` 只显示服务器/角色/指纹，永不显示 token。
+
+Split client and operator credentials: set both `--token` and `--operator-token` on the server (must differ, each at least 32 characters; equal values refuse startup). Startup prints a client code and an operator code separately, each usable only for its role; the manual `--server` + `--token`/`--operator-token` + `--tls-fingerprint` path keeps working. Combining `--code` with `--server`/a token/`--tls-fingerprint` is an explicit error, never a silent override. Generate or inspect a code by hand: `yuanqi-shenkong code --server YOUR-SERVER:7000 --tls-fingerprint SHA256:… --token YOUR-TOKEN --role any|client|operator`; `code --decode yq1.…` shows server/role/fingerprint and never the token.
+
+```sh
+yuanqi-shenkong server --listen 0.0.0.0:7000 --public-addr YOUR-SERVER:7000 \
+  --token YOUR-CLIENT-TOKEN --operator-token YOUR-OPERATOR-TOKEN
+yuanqi-shenkong client --server YOUR-SERVER:7000 --token YOUR-CLIENT-TOKEN \
+  --forward 8080:127.0.0.1:80
+```
+
+连接码也可以用环境变量 `YUANQI_CODE` 传（`--code` 的等价物）。token 也可以用环境变量传，避免出现在命令行里：`YUANQI_TOKEN` 是当前模式的 token（服务端/客户端模式下是客户端 token，操作端模式下是操作端 token），`YUANQI_OPERATOR_TOKEN` 是服务端的操作端 token（在操作端模式下它也会覆盖操作端 token）。取值顺序是：命令行参数 > 环境变量 > 配置文件。
+
+The connection code can also come from the `YUANQI_CODE` environment variable (equivalent to `--code`). Tokens can also come from the environment instead of the command line: `YUANQI_TOKEN` is the token for the mode being run (the client token in server/client mode, the operator token in operator mode), and `YUANQI_OPERATOR_TOKEN` is the server's operator token (in operator mode it also overrides the operator token). Resolution order is: CLI flag > environment > config file.
 
 配置文件（可选，TOML 格式；命令行参数优先）：
 
@@ -95,6 +106,9 @@ yuanqi-shenkong --config operator.toml shell -- echo hello
 # server.toml
 [server]
 listen = "0.0.0.0:7000"
+# public_addr = "YOUR-SERVER:7000"  # address embedded in the startup connection code
+# print_code = true                # print connection code(s) at startup (default)
+# no_operator = false              # true = forward-only, reject all operators
 token = "YOUR-SECRET-TOKEN"            # client token, at least 32 chars
 operator_token = "YOUR-OPERATOR-TOKEN" # operator token; omit = no operators
 bind = "0.0.0.0"          # address forwarded public ports bind on
@@ -107,6 +121,7 @@ allow_privileged_ports = false  # true allows remote ports below 1024
 
 # client.toml
 [client]
+# code = "yq1.…"                   # connection code: server+fingerprint+token in one string (instead of server/token/tls_fingerprint)
 server = "YOUR-SERVER:7000"
 token = "YOUR-SECRET-TOKEN"
 forward = ["8080:127.0.0.1:80", "2222:127.0.0.1:22"]
@@ -123,6 +138,7 @@ enable_files = false      # remote file access opt-in (default off)
 
 # operator.toml
 [operator]
+# code = "yq1.…"                   # connection code, as in [client]
 server = "YOUR-SERVER:7000"
 operator_token = "YOUR-OPERATOR-TOKEN"
 # tls_fingerprint = "SHA256:..."  # optional expected server fingerprint (exact match or fail)
@@ -159,33 +175,33 @@ my-laptop = [8080, 2222]          # this client may register only these
 
 Once `[server.client_tokens]` is configured, the shared client token no longer authenticates clients: each client must present its own token from the map, and its `--name` must equal that entry's name. A client with a `[server.client_ports]` entry may register only the listed remote ports.
 
-### 从旧版单 token 迁移 · Migrating from the old single token
+### 单 token 与双 token 怎么选 · Single Token vs Dual Token
 
-旧版客户端和操作端共用一个 token。新版请这样迁：
+单 token 模式（只配 `--token` + 一条连接码）是最省事的默认路径，适合自己一个人用；它的代价是拿到 token 的人同时具备客户端和操作端权限。把连接码/token 分发给别人、或多台机器共用一个服务端时，建议迁到双 token，把两种角色分开：
 
-Older versions used one token for both clients and operators. To migrate:
+Single-token mode (only `--token` + one connection code) is the easy default for one person; its cost is that whoever holds the token has both client and operator privileges. When you hand the code/token to other people or share one server across machines, migrate to dual tokens and split the roles:
 
 1. 生成两个不同的、至少 32 字符的随机 token（见上文 `openssl rand -hex 24`）。旧 token 如果不到 32 字符，必须换掉；即使够长，也建议两个都换新，因为旧 token 曾经同时具备两种角色的权限。
-2. 服务端：`--token` 填客户端 token，再加 `--operator-token` 填操作端 token（或在配置里写 `token` / `operator_token`）。两个 token 相同服务端会拒绝启动。
+2. 服务端：`--token` 填客户端 token，再加 `--operator-token` 填操作端 token（或在配置里写 `token` / `operator_token`）。两个 token 相同服务端会拒绝启动。之后启动打印的是客户端码和操作端码两条，旧的单 token 连接码随之失效。
 3. 每台客户端：`--token` 填客户端 token。需要远程 shell / 文件的客户端，启动时加上 `--enable-shell` / `--enable-files`（默认关；桌面仍是 `--desktop`）。
 4. 操作端：改用 `--operator-token YOUR-OPERATOR-TOKEN`。旧写法 `--token` 在操作端命令上仍可作别名使用，但填的必须是操作端 token，且已不推荐；配置文件 `[operator]` 段改写 `operator_token`（旧的 `token` 键仍可作回退）。
-5. 图形界面：Client token 填客户端 token，Operator token 填操作端 token，并按需勾选 shell / files 两个开关；首次连接时在弹窗里核对服务端 TLS 指纹。
+5. 图形界面：粘贴对应角色的连接码即可；手动填时在高级设置里 Client token 填客户端 token、Operator token 填操作端 token，并按需勾选 shell / files 两个开关。
 6. 如果转发用了小于 1024 的远程端口，要么换到 1024 以上，要么给服务端加 `--allow-privileged-ports`。
-7. 安卓应用分别填写客户端令牌和操作端令牌：前者用于手机作为隧道客户端，后者用于操作其他设备；只加入隧道时操作端令牌可留空。远程终端和远程文件开关默认关闭；首次连接时在弹窗里核对服务端 TLS 指纹。
+7. 安卓应用粘贴连接码即可；手动填时在高级设置里分别填客户端令牌和操作端令牌（单 token 模式操作端令牌留空自动共用）。远程终端和远程文件开关默认关闭。
 8. **TLS 是破坏性变更**：新版控制连接一律 TLS、没有明文回退，旧版明文端连不上新版服务端，新版也连不上旧版服务端。服务端、每台客户端、每个操作端（含图形界面与安卓）必须一起升级；升级后每台机器首次连接都要核对并确认服务端指纹（或预先配好 `--tls-fingerprint` / CA 证书）。
 
 1. Generate two different random tokens of at least 32 characters (see `openssl rand -hex 24` above). If the old token is shorter than 32 characters it must be replaced; even if it is long enough, rotating both is recommended, because the old token once carried both roles' privileges.
 2. Server: put the client token in `--token` and add `--operator-token` with the operator token (or `token` / `operator_token` in the config). The server refuses to start if the two are equal.
 3. Each client: `--token` takes the client token. Clients that should offer remote shell / files need `--enable-shell` / `--enable-files` at startup (off by default; desktop is still `--desktop`).
 4. Operators: switch to `--operator-token YOUR-OPERATOR-TOKEN`. The old `--token` spelling still works as a deprecated alias on operator commands, but the value must now be the operator token; in the config file, write `operator_token` in `[operator]` (the old `token` key remains as a fallback).
-5. GUI: fill Client token with the client token and Operator token with the operator token, tick the shell / files checkboxes as needed, and verify the server TLS fingerprint in the first-connect dialog.
+5. GUI: paste the connection code for the role; when filling manually, put the client token in Client token and the operator token in Operator token under Advanced settings, and tick the shell / files checkboxes as needed.
 6. If a forward uses a remote port below 1024, either move it to 1024 or above, or start the server with `--allow-privileged-ports`.
-7. The Android app has separate client-token and operator-token fields: the first joins the phone as a tunnel client, the second operates other devices; leave the operator token empty if the phone only joins. Remote terminal and remote files switches are off by default; verify the server TLS fingerprint in the first-connect dialog.
+7. The Android app takes a pasted connection code; when filling manually under Advanced settings it has separate client-token and operator-token fields (in single-token mode leave the operator token empty and it reuses the one token). Remote terminal and remote files switches are off by default.
 8. **TLS is a breaking change**: control connections are always TLS now, with no plaintext fallback — old plaintext peers cannot connect to a new server, and new peers cannot connect to an old server. Upgrade the server, every client, and every operator (GUI and Android included) together; after upgrading, each machine verifies and confirms the server fingerprint on first connection (or pre-configure `--tls-fingerprint` / a CA certificate).
 
-日志每行记录一个事件（连接建立/关闭、鉴权、转发状态）。日志不记录 token、shell 命令文本、文件内容、桌面帧内容或剪贴板文本（剪贴板只记字节数）。需要更详细的信息可设置 `RUST_LOG=debug`。
+日志每行记录一个事件（连接建立/关闭、鉴权、转发状态）。除启动时按要求打印的连接码外（`--no-print-code` 可关），日志不记录 token；shell 命令文本、文件内容、桌面帧内容、剪贴板文本永不进日志（剪贴板只记字节数）。需要更详细的信息可设置 `RUST_LOG=debug`。
 
-Logs are one line per event (connection open/close, auth, forward status). Logs never contain tokens, shell command text, file contents, desktop frame contents, or clipboard text (clipboard activity logs byte counts only). Set `RUST_LOG=debug` for more detail.
+Logs are one line per event (connection open/close, auth, forward status). Apart from the connection code printed at startup on purpose (`--no-print-code` suppresses it), logs never contain tokens; shell command text, file contents, desktop frame contents, and clipboard text are never logged (clipboard activity logs byte counts only). Set `RUST_LOG=debug` for more detail.
 
 ## TLS 与首次连接 · TLS and First Connection
 
@@ -513,7 +529,7 @@ Build from source as above; release packages are produced by the scripts in `pac
 | 包 Package | 内容 Contents | 安装与运行 Install & run |
 | ---------- | ------------- | ------------------------ |
 | `yuanqi-shenkong-linux-x86_64.tar.gz` | CLI + 桌面 GUI + 图标/desktop 文件 + README/USAGE/LICENSE / CLI + desktop GUI + icons/desktop entry + README/USAGE/LICENSE | 解压后直接运行 / unpack and run: `tar xzf yuanqi-shenkong-linux-x86_64.tar.gz && ./yuanqi-shenkong-linux-x86_64/yuanqi-shenkong server --listen 0.0.0.0:7000 --token YOUR-SECRET-TOKEN --operator-token YOUR-OPERATOR-TOKEN` |
-| `yuanqi-shenkong_<version>_amd64.deb` | CLI + 桌面 GUI（已构建时）+ 应用菜单图标 + 文档/许可证 / CLI + desktop GUI when built + launcher icons + docs/license | `sudo dpkg -i yuanqi-shenkong_0.1.0_amd64.deb`（或 `sudo apt install ./yuanqi-shenkong_0.1.0_amd64.deb`），然后直接运行 `yuanqi-shenkong` / install, then just run `yuanqi-shenkong` |
+| `yuanqi-shenkong_<version>_amd64.deb` | CLI + 桌面 GUI（已构建时）+ 应用菜单图标 + 文档/许可证 / CLI + desktop GUI when built + launcher icons + docs/license | `sudo dpkg -i yuanqi-shenkong_0.2.0_amd64.deb`（或 `sudo apt install ./yuanqi-shenkong_0.2.0_amd64.deb`），然后直接运行 `yuanqi-shenkong` / install, then just run `yuanqi-shenkong` |
 | `yuanqi-shenkong-windows-x86_64.zip` | `yuanqi-shenkong.exe` + 带 logo 图标的 `yuanqi-gui.exe` + `.ico` + README/USAGE/LICENSE / CLI + GUI with logo icon + `.ico` + README/USAGE/LICENSE | 解压后双击 `yuanqi-gui.exe` 打开图形界面，或在命令行运行 `yuanqi-shenkong.exe` / unzip, then double-click `yuanqi-gui.exe` for the GUI, or run `yuanqi-shenkong.exe` from a command prompt |
 
 图形界面 `yuanqi-gui` 提供与命令行相同的能力（隧道客户端、远程 shell、文件浏览、远程桌面查看），无需记命令。浅色界面（白/浅灰底、深色文字、蓝色主按钮）顶部常驻操作端/本机客户端/目标状态，Shell / Files / Desktop 一键切换，连接后常驻显示最近 2 分钟上传/下载实时流量曲线、当前速率与合计。界面上有分开的 **Client token** 与 **Operator token** 两个字段（都至少 32 字符），以及 shell / files / desktop / clipboard 四个默认关闭的开关，与命令行的 `--enable-shell` / `--enable-files` / `--desktop` / `--clipboard` 对应；Desktop 页另有剪贴板同步开关与状态提示（操作端一侧）。连接卡显示 TLS 状态、完整指纹与信任方式，设置里可填预期指纹、CA 证书路径、服务器名与 known-hosts 路径，已保存指纹可一键忘记；首次连接弹确认框，指纹不一致只能关闭警告、连不上。桌面端流量统计按 TLS 密文在 socket 层计数。窗口、Linux 应用菜单和 Windows 程序图标均使用元启深空 logo。Linux 上远程桌面需要 X11 与 libXtst（见上文）。
@@ -598,7 +614,7 @@ These limits are built in; the behaviour you may notice:
 ## 安全说明 · Security Notes
 
 - **操作端 token 权限很大：拿到它的人可以在每一台已连接且开启了对应功能的客户端上执行命令、移动文件、看屏幕。**把两个 token 都当 root 密码对待：至少 32 字符、随机生成、互不相同、不分享、不提交、泄露就轮换。客户端 token 只够让一台机器作为隧道客户端连上来，不能拿来当操作端用；只转发端口的客户端如果没开 `--enable-shell` / `--enable-files` / `--desktop` / `--clipboard`，操作端对它什么远程功能都用不了。剪贴板同步开启后，操作端复制的文本会写进客户端剪贴板、客户端复制的文本会回到操作端——剪贴板里可能有密码，只在信任的两端之间开启，用完关掉。
-- 服务端没配置操作端 token 时操作端连不上；不需要远程控制就别配。需要更细的隔离时，用 `[server.client_tokens]` 给每台客户端独立 token（共享客户端 token 随之失效），用 `[server.client_ports]` 限定每台客户端能注册的远程端口；特权远程端口（小于 1024）默认拒绝。
+- 单 token 模式（只配 `--token`）下拿到 token 的人就能操作所有在线客户端；连接码含 token，按密码保管、不要公开分享，日志别外传（或 `--no-print-code`）。不需要远程控制就加 `--no-operator`（纯转发）；要分开角色就配双 token。需要更细的隔离时，用 `[server.client_tokens]` 给每台客户端独立 token（共享客户端 token 随之失效），用 `[server.client_ports]` 限定每台客户端能注册的远程端口；特权远程端口（小于 1024）默认拒绝。
 - 鉴权失败有限速和临时 IP 封禁，连接数有上限，但这只是减速带，不是替代强 token 的理由。
 - 控制连接走 TLS 1.2/1.3 加密，服务端身份由指纹 pin 或 CA 校验确认，token 仍然必填。首次连接确认指纹时，务必和服务端启动日志逐字核对——随手点确认等于把信任交给中间人。指纹不一致时没有「仍然连接」，先带外核实是不是正常轮换。服务端私钥（`yuanqi-server-key.pem`）绝不分享、不提交；证书过期会被拒绝，哪怕 pin 对得上。开启 mTLS 后，CA 私钥（`ca-key.pem`）和每台机器的客户端私钥同样绝不分享、不提交，CA 私钥最好不放服务端；客户端证书没有吊销列表，吊销靠换 CA 重发。TLS 不替代防火墙和访问控制：控制端口仍建议只对需要连接的来源开放。
 - 转发出来的公网端口暴露的是本地服务本身：那个服务自己的协议（比如明文 HTTP）不会因为隧道加密而变安全，公网访问者到服务端这一段、以及客户端到本地服务这一段本地 TCP，都是服务自身协议的明文或密文，隧道只加密客户端↔服务端这一段。本地服务该上 HTTPS、该设密码的，照样要做。
@@ -608,7 +624,7 @@ These limits are built in; the behaviour you may notice:
 - 文件访问限定在客户端的文件根目录内，但 shell 以客户端自身的权限运行，工作目录就是文件根目录——只把客户端连接到你信任的服务端，只把操作端 token 交给信任这些机器的人。
 
 - **The operator token is powerful: anyone holding it can run commands, move files, and watch the screen on every connected client that has the matching feature enabled.** Treat both tokens like root passwords: at least 32 characters, randomly generated, different from each other, never shared, never committed, rotated when they leak. The client token only lets a machine connect as a tunnel client; it cannot be used as an operator credential. A forwarding-only client that never enabled `--enable-shell` / `--enable-files` / `--desktop` / `--clipboard` exposes no remote-control surface to operators at all. With clipboard sync on, text copied on the operator lands in the client's clipboard and text copied on the client comes back — clipboards hold passwords, so enable it only between ends you trust and turn it off when done.
-- With no operator token configured on the server, operators cannot connect; do not configure one if you do not need remote control. For finer isolation, give each client its own token via `[server.client_tokens]` (the shared client token then stops working) and restrict registerable remote ports via `[server.client_ports]`; privileged remote ports (below 1024) are refused by default.
+- In single-token mode (only `--token`) whoever holds the token can operate every connected client; the connection code contains the token — treat it like a password, never share it publicly, and do not hand out the log (or use `--no-print-code`). No remote control needed: add `--no-operator` (forward-only). To split roles, configure dual tokens. For finer isolation, give each client its own token via `[server.client_tokens]` (the shared client token then stops working) and restrict registerable remote ports via `[server.client_ports]`; privileged remote ports (below 1024) are refused by default.
 - Auth failures are rate-limited with temporary IP bans and connection counts are capped, but that is a speed bump, not a substitute for strong tokens.
 - Control connections are encrypted with TLS 1.2/1.3, the server's identity is confirmed by fingerprint pin or CA verification, and the token is still required. When confirming a fingerprint on first connection, compare it character by character with the server's startup log — confirming blindly hands your trust to a man in the middle. A fingerprint mismatch has no "connect anyway"; verify out of band that it is a legitimate rotation first. Never share or commit the server private key (`yuanqi-server-key.pem`); an expired certificate is refused even when the pin matches. With mTLS on, the CA private key (`ca-key.pem`) and each machine's client key get the same treatment — never shared, never committed, CA key preferably off the server — and with no revocation list, revoking means rotating the CA and re-issuing. TLS does not replace a firewall and access controls: still expose the control port only to sources that need it.
 - A forwarded public port exposes the local service itself: that service's own protocol (plain HTTP, say) does not become secure because the tunnel is encrypted. The public-visitor-to-server leg and the client-to-local-service leg (plain local TCP) carry whatever the service's own protocol is; the tunnel encrypts only the client↔server leg. If the local service needs HTTPS or a password, it still does.

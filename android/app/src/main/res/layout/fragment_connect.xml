@@ -1,9 +1,10 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- Connect tab: status first, then server, the TLS card (encryption
-     status, fingerprint, optional expected fingerprint, saved pin,
-     forget action — surfaced, not buried), the two split tokens,
-     forwards, the opt-in serving switches (default off), one big
-     connect button, one-tap shortcuts, and the log. -->
+<!-- Connect tab: status first, then the one-box connection code
+     (paste and connect), a scan placeholder (no camera permission),
+     and everything manual — profiles, server, the TLS card, the two
+     split tokens, forwards, the opt-in serving switches (default
+     off) — folded into the advanced section. One big connect
+     button, one-tap shortcuts, and the log stay visible. -->
 <ScrollView xmlns:android="http://schemas.android.com/apk/res/android"
     android:layout_width="match_parent"
     android:layout_height="match_parent"
@@ -52,7 +53,7 @@
                     android:id="@+id/text_conn_detail"
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
-                    android:text="填好服务器和令牌，点下面的连接"
+                    android:text="粘贴连接码，点连接"
                     android:textColor="@color/ys_text_muted"
                     android:textSize="13sp" />
             </LinearLayout>
@@ -68,6 +69,90 @@
             android:textColor="@color/ys_error"
             android:textSize="14sp"
             android:visibility="gone" />
+
+        <TextView
+            style="@style/YsSection"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:text="连接码（只填这一串）" />
+
+        <EditText
+            android:id="@+id/edit_connection_code"
+            style="@style/YsInput"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:hint="粘贴服务端打印的连接码 yq1.…，其余自动填好"
+            android:importantForAutofill="no"
+            android:inputType="textPassword" />
+
+        <TextView
+            android:id="@+id/text_code_status"
+            style="@style/YsHint"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="服务器地址、TLS 指纹、token 都在连接码里。连接码含 token，按密码保管，不要公开分享。没有连接码时展开下面的高级设置手动填。" />
+
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="8dp"
+            android:orientation="horizontal">
+
+            <Button
+                android:id="@+id/button_connect_top"
+                style="@style/YsButtonPrimary"
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_weight="1"
+                android:text="连接" />
+
+            <Button
+                android:id="@+id/button_scan_code"
+                style="@style/YsButtonGhost"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginLeft="8dp"
+                android:text="扫码" />
+        </LinearLayout>
+
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="8dp"
+            android:orientation="horizontal">
+
+            <Button
+                android:id="@+id/button_copy_code"
+                style="@style/YsButtonGhost"
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_weight="1"
+                android:text="复制连接码" />
+
+            <Button
+                android:id="@+id/button_save_profile"
+                style="@style/YsButtonGhost"
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_marginLeft="8dp"
+                android:layout_weight="1"
+                android:text="保存到档案" />
+        </LinearLayout>
+
+        <Button
+            android:id="@+id/button_toggle_advanced"
+            style="@style/YsButtonGhost"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="10dp"
+            android:text="高级设置（手动填服务器 / 双 token / TLS / 转发）▸" />
+
+        <LinearLayout
+            android:id="@+id/layout_advanced"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:orientation="vertical"
+            android:visibility="gone">
 
         <TextView
             style="@style/YsSection"
@@ -132,7 +217,7 @@
             style="@style/YsHint"
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
-            android:text="每个档案存一套服务器/令牌/转发/开关；切换档案会断开当前连接，点连接即用新档案。令牌只存在应用私有存储，不进日志。" />
+            android:text="每个档案存一套连接码/服务器/令牌/转发/开关；切换档案会断开当前连接，点连接即用新档案。连接码和令牌只存在应用私有存储，不进日志。" />
 
         <TextView
             android:id="@+id/text_profile_status"
@@ -309,6 +394,30 @@
             android:layout_height="wrap_content"
             android:text="至少 32 个字符，和服务器的客户端令牌一致。建议用随机生成串，不要用短密码。" />
 
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="6dp"
+            android:orientation="horizontal">
+
+            <Button
+                android:id="@+id/button_gen_client_token"
+                style="@style/YsButtonGhost"
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_weight="1"
+                android:text="随机生成" />
+
+            <Button
+                android:id="@+id/button_copy_client_token"
+                style="@style/YsButtonGhost"
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_marginLeft="8dp"
+                android:layout_weight="1"
+                android:text="复制" />
+        </LinearLayout>
+
         <TextView
             style="@style/YsLabel"
             android:layout_width="wrap_content"
@@ -328,7 +437,31 @@
             style="@style/YsHint"
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
-            android:text="至少 32 个字符，必须和客户端令牌不同。只想把本机接入、不操作别人时可以不填。" />
+            android:text="单 token 模式留空即可（自动共用客户端令牌）；双 token 高级模式才填，且必须和客户端令牌不同。至少 32 个字符。" />
+
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="6dp"
+            android:orientation="horizontal">
+
+            <Button
+                android:id="@+id/button_gen_operator_token"
+                style="@style/YsButtonGhost"
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_weight="1"
+                android:text="随机生成" />
+
+            <Button
+                android:id="@+id/button_copy_operator_token"
+                style="@style/YsButtonGhost"
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_marginLeft="8dp"
+                android:layout_weight="1"
+                android:text="复制" />
+        </LinearLayout>
 
         <TextView
             style="@style/YsLabel"
@@ -605,6 +738,8 @@
                 android:id="@+id/switch_p2p_operator"
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content" />
+        </LinearLayout>
+
         </LinearLayout>
 
         <Button

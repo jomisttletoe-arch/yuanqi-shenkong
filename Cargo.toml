@@ -1,6 +1,6 @@
 [package]
 name = "yuanqi-shenkong"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 description = "元启深空 (Yuanqi Shenkong): a self-contained intranet penetration (tunnel) tool. One binary, server and client modes, TLS control channel with multiplexed data streams."
 license = "PolyForm-Noncommercial-1.0.0"

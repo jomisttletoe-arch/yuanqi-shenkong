@@ -7,15 +7,21 @@
 # (atomically, owner-only on Unix). Never commit the real file —
 # it contains your tokens.
 #
-# Tokens must be at least 32 characters; generate long random ones
-# and use different values for the client and operator tokens.
+# Easiest: paste the connection code the server printed (yq1.…).
+# It carries server + TLS fingerprint + token and wins over the
+# manual fields below while set. It contains the token: treat it
+# like a password. Each profile stores its own code.
+connection_code = ""
+# Manual fields (Advanced settings in the GUI). Tokens must be at
+# least 32 characters. Single-token mode: fill only `token` and
+# leave `operator_token` empty. Dual-token mode: different values.
 
 server = "127.0.0.1:7000"
 # Client token: this machine's credential when it runs as a client.
 token = "YOUR-CLIENT-TOKEN-AT-LEAST-32-CHARACTERS"
 # Operator token: credential for operating other clients.
-# Leave empty to reuse the client token (only works if the server
-# accepts that value as its operator token).
+# Leave empty in single-token mode to reuse the one token; in
+# dual-token mode fill the server's operator token.
 operator_token = "YOUR-OPERATOR-TOKEN-AT-LEAST-32-CHARACTERS"
 client_name = "gui-client"
 file_root = "."
@@ -64,6 +70,7 @@ tls_client_key = ""
 # active_profile = "默认"
 # [[profiles]]
 # name = "默认"
+# connection_code = "yq1.…"   # or the manual fields below
 # server = "YOUR-SERVER:7000"
 # token = "YOUR-CLIENT-TOKEN"
 # operator_token = "YOUR-OPERATOR-TOKEN"

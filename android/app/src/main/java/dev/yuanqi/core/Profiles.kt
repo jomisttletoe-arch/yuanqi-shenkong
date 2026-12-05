@@ -6,7 +6,8 @@
 // private SharedPreferences; tokens live only there (app-private
 // storage), never in logs and never in the repository.
 //
-// One profile is a full connection setup: server, both tokens,
+// One profile is a full connection setup: connection code (or
+// server + both tokens manually),
 // client name, forwards, domain routes, and the opt-in serving
 // switches. TLS fingerprint pins and expected fingerprints are
 // stored per server endpoint elsewhere (SessionState), so they
@@ -23,6 +24,10 @@ const val MAX_PROFILES = 32
 /** One named configuration profile. Never log its tokens. */
 data class Profile(
     val name: String,
+    /** Connection code (yq1.…): one-string setup; when set it is
+     *  the source of truth for server/fingerprint/token(s).
+     *  Contains the token: never log it. */
+    val connectionCode: String = "",
     val server: String = "",
     val clientToken: String = "",
     val operatorToken: String = "",
@@ -38,7 +43,8 @@ data class Profile(
 ) {
     /** Redacted: tokens must never be printable. */
     override fun toString(): String =
-        "Profile(name=$name, server=$server, clientToken=<redacted>, " +
+        "Profile(name=$name, connectionCode=<redacted>, server=$server, " +
+            "clientToken=<redacted>, " +
             "operatorToken=<redacted>, clientName=$clientName)"
 }
 

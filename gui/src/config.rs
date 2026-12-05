@@ -27,11 +27,19 @@
 
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
+use yuanqi_shenkong::conncode::{CodeRole, ConnectionCode};
 use yuanqi_shenkong::tls::Fingerprint;
 
 /// GUI settings, persisted between runs.
 #[derive(Clone, Serialize, Deserialize, PartialEq)]
 pub struct GuiConfig {
+    /// Connection code (yq1.…): the one-string setup. When set, it
+    /// is the source of truth for server / fingerprint / token(s)
+    /// (applied on paste and again at connect time); clear it to
+    /// use the manual advanced fields instead. Contains the token:
+    /// stored only in this 0600 file, never logged.
+    #[serde(default)]
+    pub connection_code: String,
     /// Server address, host:port.
     #[serde(default = "default_server")]
     pub server: String,
@@ -139,6 +147,7 @@ pub struct GuiConfig {
 impl std::fmt::Debug for GuiConfig {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("GuiConfig")
+            .field("connection_code", &redacted(&self.connection_code))
             .field("server", &self.server)
             .field("token", &redacted(&self.token))
             .field("operator_token", &redacted(&self.operator_token))
@@ -202,6 +211,7 @@ fn default_shell() -> String {
 impl Default for GuiConfig {
     fn default() -> Self {
         GuiConfig {
+            connection_code: String::new(),
             server: default_server(),
             token: String::new(),
             operator_token: String::new(),
@@ -235,6 +245,7 @@ impl Default for GuiConfig {
 /// Keys this version understands; anything else in the file is an
 /// unknown key and is preserved verbatim across saves.
 const KNOWN_KEYS: &[&str] = &[
+    "connection_code",
     "server",
     "token",
     "operator_token",
@@ -568,6 +579,85 @@ impl GuiConfig {
         } else {
             op
         }
+    }
+
+    /// Decode `connection_code` (if set) and fill server /
+    /// fingerprint / token fields from it. `want_operator` checks
+    /// the role hint for the connection being started (`None` =
+    /// just filling fields, any role). Returns the role, or `None`
+    /// when no code is set (manual advanced fields apply). An
+    /// invalid code is an error, never a silent fallback to stale
+    /// manual fields: clear the code to go manual.
+    pub fn apply_connection_code(
+        &mut self,
+        want_operator: Option<bool>,
+    ) -> Result<Option<CodeRole>, String> {
+        let text = self.connection_code.trim().to_string();
+        if text.is_empty() {
+            return Ok(None);
+        }
+        let code = ConnectionCode::decode(&text).map_err(|e| e.to_string())?;
+        if let Some(want_operator) = want_operator {
+            let allowed = if want_operator {
+                code.role.allows_operator()
+            } else {
+                code.role.allows_client()
+            };
+            // A mismatched code still allows a separately-set
+            // manual token for that role (dual-token profile:
+            // client code pasted, operator token typed by hand).
+            let manual_token = if want_operator {
+                self.operator_token.trim()
+            } else {
+                self.token.trim()
+            };
+            if !allowed && (manual_token.is_empty() || manual_token == code.token) {
+                return Err(format!(
+                    "这是{}连接码，不能{}。请向服务端要对的连接码，或清空连接码后在高级设置里手动填。\
+                     This is a {} connection code and cannot be used {}.",
+                    match code.role {
+                        CodeRole::Client => "客户端",
+                        CodeRole::Operator => "操作端",
+                        CodeRole::Any => "单 token",
+                    },
+                    if want_operator {
+                        "当操作端用"
+                    } else {
+                        "当客户端用"
+                    },
+                    code.role.as_str(),
+                    if want_operator {
+                        "as an operator"
+                    } else {
+                        "as a client"
+                    }
+                ));
+            }
+        }
+        self.server = code.server.clone();
+        self.tls_fingerprint = code.fingerprint.to_string();
+        match code.role {
+            CodeRole::Any => {
+                // Single token: operator falls back to the client
+                // token, so the separate field must not hold a
+                // stale different value.
+                self.token = code.token.clone();
+                self.operator_token = String::new();
+            }
+            CodeRole::Client => {
+                self.token = code.token.clone();
+                if self.operator_token.trim() == code.token {
+                    self.operator_token = String::new();
+                }
+            }
+            CodeRole::Operator => {
+                self.operator_token = code.token.clone();
+                if self.token.trim() == code.token {
+                    self.token = String::new();
+                }
+            }
+        }
+        Ok(Some(code.role))
     }
 
     /// Validate the TLS fields and snapshot them for one connect /
@@ -1010,6 +1100,69 @@ mod tests {
         assert_eq!(cfg.effective_operator_token(), "client-token");
         cfg.operator_token = " operator-token ".to_string();
         assert_eq!(cfg.effective_operator_token(), "operator-token");
+    }
+
+    #[test]
+    fn connection_code_fills_fields_by_role() {
+        let fp: Fingerprint = TEST_FP.parse().unwrap();
+        let token = "gui-code-token-0123456789-abcdefghijklmnop";
+        // Any (single-token): both roles from one code.
+        let code = ConnectionCode::new("example.com:7000", fp, token, CodeRole::Any).unwrap();
+        let mut cfg = GuiConfig {
+            connection_code: code.encode(),
+            operator_token: "stale-operator-token-0123456789-abcdef".to_string(),
+            ..Default::default()
+        };
+        assert_eq!(
+            cfg.apply_connection_code(Some(true)).unwrap(),
+            Some(CodeRole::Any)
+        );
+        assert_eq!(cfg.server, "example.com:7000");
+        assert_eq!(cfg.client_token(), token);
+        assert_eq!(cfg.effective_operator_token(), token);
+        assert_eq!(cfg.tls_fingerprint, TEST_FP);
+        // Operator code cannot start the client, and vice versa.
+        let op_code =
+            ConnectionCode::new("example.com:7000", fp, token, CodeRole::Operator).unwrap();
+        cfg.connection_code = op_code.encode();
+        assert!(cfg.apply_connection_code(Some(false)).is_err());
+        assert_eq!(
+            cfg.apply_connection_code(Some(true)).unwrap(),
+            Some(CodeRole::Operator)
+        );
+        // Invalid code errors instead of falling back; empty = manual.
+        cfg.connection_code = "yq1.truncated".to_string();
+        assert!(cfg.apply_connection_code(None).is_err());
+        cfg.connection_code = String::new();
+        assert_eq!(cfg.apply_connection_code(None).unwrap(), None);
+        // Debug never prints the code (it contains the token).
+        cfg.connection_code = code.encode();
+        assert!(!format!("{:?}", cfg).contains(token));
+    }
+
+    #[test]
+    fn generated_token_and_code_survive_save_and_reload() {
+        // Save-to-profile persistence: a generated token and a
+        // connection code written by one run are auto-loaded by
+        // the next (active profile included).
+        let dir = temp_dir("gen-save");
+        let path = dir.join("gui.toml");
+        let token = yuanqi_shenkong::config::generate_token().unwrap();
+        assert_eq!(token.chars().count(), 32);
+        let fp: Fingerprint = TEST_FP.parse().unwrap();
+        let code = ConnectionCode::new("example.com:7000", fp, &token, CodeRole::Any).unwrap();
+        let cfg = GuiConfig {
+            connection_code: code.encode(),
+            token: token.clone(),
+            ..Default::default()
+        };
+        let store = ProfileStore::single("家里", cfg);
+        store.save_to(&path, &toml::Table::new()).unwrap();
+        let loaded = GuiConfig::load_from(&path);
+        assert_eq!(loaded.profiles.active_name(), "家里");
+        assert_eq!(loaded.config.token, token);
+        assert_eq!(loaded.config.connection_code, code.encode());
+        let _ = std::fs::remove_dir_all(dir.parent().unwrap());
     }
 
     const TEST_FP: &str = "SHA256:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:\
