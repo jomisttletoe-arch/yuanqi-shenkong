@@ -17,9 +17,11 @@
 //!   healthy bulk transfer the moment a queue fills, and only a
 //!   consumer stuck past the bound loses its stream/transfer
 //!   ([`SinkError::Full`]). Memory stays bounded either way.
-//! - **Desktop mailbox**: one slot per desktop session id holding
-//!   only the latest frame. [`FrameSink::send_desktop`] never blocks;
-//!   a stale frame is overwritten, never queued.
+//! - **Desktop mailbox**: per desktop session id, full frames
+//!   (PNG/JPEG) coalesce to the latest only, while diff frames
+//!   queue in chain order up to a small cap (dropping one breaks
+//!   the delta chain until the next keyframe). [`FrameSink::send_desktop`]
+//!   never blocks.
 //!
 //! The writer drains with biased priority: control first, then data,
 //! then the desktop mailbox. Sending `DesktopStop` via
@@ -39,7 +41,7 @@
 //! await the writer handle with a timeout and then abort it.
 
 use crate::protocol::{write_frame, Frame};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -57,6 +59,11 @@ pub const DATA_CAPACITY: usize = 64;
 /// consumer is cut before keepalives are starved for good; far
 /// above the milliseconds a healthy queue needs to drain.
 pub const RELAY_WAIT: std::time::Duration = std::time::Duration::from_secs(15);
+/// DesktopFrame format byte for the lossless diff payload.
+const DESKTOP_FORMAT_DIFF: u8 = 2;
+/// Per-session diff queue caps in the desktop mailbox.
+const DESKTOP_QUEUE_CAP_FRAMES: usize = 16;
+const DESKTOP_QUEUE_CAP_BYTES: usize = 32 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SinkError {
@@ -77,10 +84,10 @@ impl fmt::Display for SinkError {
 
 impl std::error::Error for SinkError {}
 
-/// Latest-frame mailbox for desktop sessions, shared between the
-/// sink clones and the writer task.
+/// Desktop mailbox shared between the sink clones and the writer
+/// task: one queue per session (see module docs).
 struct Mailbox {
-    frames: Mutex<HashMap<u32, Frame>>,
+    frames: Mutex<HashMap<u32, VecDeque<Frame>>>,
     notify: Notify,
 }
 
@@ -93,20 +100,47 @@ impl Mailbox {
     }
 
     /// Returns true when an unsent frame for the session was
-    /// overwritten (dropped). Diff-frame producers use this to
-    /// request a keyframe, since the overwritten frame may be the
-    /// base of the next delta.
+    /// dropped. Diff-frame producers use this to request a
+    /// keyframe, since the dropped frame may be the base of the
+    /// next delta. Full frames coalesce latest-only; diff frames
+    /// queue in order up to the caps, oldest dropped first.
     fn put(&self, session_id: u32, frame: Frame) -> bool {
-        let overwritten = self
-            .frames
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(session_id, frame)
-            .is_some();
+        let format = match &frame {
+            Frame::DesktopFrame { format, .. } => *format,
+            _ => return false,
+        };
+        let mut frames = self.frames.lock().unwrap_or_else(|e| e.into_inner());
+        let queue = frames.entry(session_id).or_default();
+        let mut dropped = false;
+        if format != DESKTOP_FORMAT_DIFF {
+            // A full frame supersedes any unsent full frame; queued
+            // diff frames stay (they precede it in seq order).
+            let before = queue.len();
+            queue.retain(|f| {
+                matches!(f, Frame::DesktopFrame { format: fmt, .. }
+                    if *fmt == DESKTOP_FORMAT_DIFF)
+            });
+            dropped = queue.len() != before;
+        }
+        queue.push_back(frame);
+        while queue.len() > DESKTOP_QUEUE_CAP_FRAMES
+            || queue
+                .iter()
+                .map(|f| match f {
+                    Frame::DesktopFrame { data, .. } => data.len(),
+                    _ => 0,
+                })
+                .sum::<usize>()
+                > DESKTOP_QUEUE_CAP_BYTES
+        {
+            queue.pop_front();
+            dropped = true;
+        }
+        drop(frames);
         // notify_one stores a permit when nobody is waiting yet, so
         // a frame put before the writer parks is not missed.
         self.notify.notify_one();
-        overwritten
+        dropped
     }
 
     fn clear(&self, session_id: u32) {
@@ -120,13 +154,18 @@ impl Mailbox {
         self.frames.lock().unwrap_or_else(|e| e.into_inner()).clear();
     }
 
-    /// Take one pending frame (lowest session id, for determinism).
-    /// If more remain, re-notify so the writer comes back after
-    /// re-checking the control/data channels.
+    /// Take one pending frame (lowest session id first, queue
+    /// order within a session). If more remain, re-notify so the
+    /// writer comes back after re-checking the control/data
+    /// channels.
     fn take_one(&self) -> Option<Frame> {
         let mut frames = self.frames.lock().unwrap_or_else(|e| e.into_inner());
         let key = frames.keys().min().copied()?;
-        let frame = frames.remove(&key);
+        let queue = frames.get_mut(&key)?;
+        let frame = queue.pop_front();
+        if queue.is_empty() {
+            frames.remove(&key);
+        }
         if !frames.is_empty() {
             self.notify.notify_one();
         }
@@ -266,12 +305,11 @@ impl FrameSink {
         })
     }
 
-    /// Queue a desktop frame in the latest-only mailbox for its
-    /// session. Never blocks; an unsent older frame for the same
-    /// session is overwritten. Non-DesktopFrame frames are ignored.
-    /// Returns true when an unsent frame was overwritten, so diff
-    /// producers can request a keyframe (the overwritten frame may
-    /// be the base of the next delta; see diff.rs).
+    /// Queue a desktop frame in the mailbox for its session.
+    /// Never blocks. Non-DesktopFrame frames are ignored. Returns
+    /// true when an unsent frame was dropped, so diff producers
+    /// can request a keyframe (the dropped frame may be the base
+    /// of the next delta; see diff.rs).
     pub fn send_desktop(&self, frame: Frame) -> bool {
         if self.close_state.is_closed() {
             return false;
@@ -476,6 +514,41 @@ mod tests {
             other => panic!("wrong frame: {:?}", other),
         }
         assert!(sink.mailbox.take_one().is_none());
+    }
+
+    #[test]
+    fn desktop_mailbox_queues_diff_chain_in_order() {
+        let (sink, _c, _d) = detached_sink();
+        let diff = |seq: u32| Frame::DesktopFrame {
+            session_id: 7,
+            seq,
+            width: 2,
+            height: 2,
+            format: DESKTOP_FORMAT_DIFF,
+            data: vec![seq as u8],
+        };
+        // A writer scheduling hiccup must not coalesce the
+        // keyframe away: the whole chain is delivered in order,
+        // and nothing reports a drop.
+        for seq in 0..4 {
+            assert!(!sink.send_desktop(diff(seq)));
+        }
+        for want in 0..4 {
+            match sink.mailbox.take_one() {
+                Some(Frame::DesktopFrame { seq, .. }) => assert_eq!(seq, want),
+                other => panic!("wrong frame: {:?}", other),
+            }
+        }
+        assert!(sink.mailbox.take_one().is_none());
+        // Past the cap the oldest drops and the drop is reported.
+        for seq in 0..DESKTOP_QUEUE_CAP_FRAMES as u32 {
+            assert!(!sink.send_desktop(diff(seq)));
+        }
+        assert!(sink.send_desktop(diff(99)), "cap drop must be reported");
+        match sink.mailbox.take_one() {
+            Some(Frame::DesktopFrame { seq, .. }) => assert_eq!(seq, 1),
+            other => panic!("wrong frame: {:?}", other),
+        }
     }
 
     #[tokio::test]

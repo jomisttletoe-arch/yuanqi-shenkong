@@ -687,8 +687,24 @@ async fn dispatcher(
     send_event(&event_tx, SessionEvent::Connected { tls: tls_info }).await;
 
     'main: loop {
-        // Flush queued desktop frames if the GUI has room.
-        while let Some(ev) = pending_desktop.pop_front() {
+        // Flush queued desktop frames if the GUI has room. A frame
+        // is never emitted before its session's DesktopStarted:
+        // the ack and the first frame race through different
+        // channels, and a consumer waiting for the start event
+        // would otherwise drop the keyframe on the floor. Frames
+        // for a session that is gone are dropped here.
+        while let Some(ev) = pending_desktop.front() {
+            if let SessionEvent::DesktopFrame { session_id, .. } = ev {
+                match desktop_sessions.get(session_id) {
+                    Some(state) if state.acked => {}
+                    Some(_) => break,
+                    None => {
+                        pending_desktop.pop_front();
+                        continue;
+                    }
+                }
+            }
+            let ev = pending_desktop.pop_front().unwrap();
             match event_tx.try_send(ev) {
                 Ok(()) => {}
                 Err(mpsc::error::TrySendError::Full(ev)) => {
