@@ -20,6 +20,19 @@
 //! operator_token = "YOUR-SECRET-OPERATOR-TOKEN-AT-LEAST-32"
 //! bind = "0.0.0.0"
 //! allow_privileged_ports = false
+//! # Optional HTTP/HTTPS domain gateways (off unless set): clients
+//! # claim domains, the gateway routes by Host / TLS SNI.
+//! # http_port = 8080
+//! # https_port = 8443
+//! # Optional bandwidth limits in bytes/second (0/unset = unlimited):
+//! # rate_limit_bps = 1048576        # per client, each direction
+//! # tunnel_rate_limit_bps = 262144  # per forward/domain, each direction
+//! # Optional read-only status dashboard (off unless enabled;
+//! # default bind 127.0.0.1:7500; a non-loopback bind requires
+//! # dashboard_token):
+//! # dashboard = true
+//! # dashboard_listen = "127.0.0.1:7500"
+//! # dashboard_token = "YOUR-SECRET-DASHBOARD-TOKEN-32-CHARS-MIN"
 //!
 //! # Optional: per-client tokens. When this table is non-empty the
 //! # shared [server] token no longer authenticates clients; each
@@ -44,6 +57,10 @@
 //! # tls_client_key = "client-key.pem"
 //! token = "YOUR-SECRET-CLIENT-TOKEN-AT-LEAST-32-CHARS"
 //! forward = ["8080:127.0.0.1:80", "2222:127.0.0.1:22"]
+//! # udp_forward = ["5353:127.0.0.1:53"]
+//! # http_domain = ["app.example.com:127.0.0.1:3000"]
+//! # https_domain = ["app.example.com:127.0.0.1:8443"]
+//! # rate_limit_bps = 1048576  # self limit, bytes/second, each direction
 //! enable_shell = false
 //! enable_files = false
 //!
@@ -105,7 +122,10 @@ pub fn validate_token(token: &str, what: &str) -> Result<()> {
 pub fn sanitize_for_log(s: &str) -> String {
     let mut out = String::new();
     for c in s.chars().take(128) {
-        if c.is_control() || ('\u{202a}'..='\u{202e}').contains(&c) || ('\u{2066}'..='\u{2069}').contains(&c) {
+        if c.is_control()
+            || ('\u{202a}'..='\u{202e}').contains(&c)
+            || ('\u{2066}'..='\u{2069}').contains(&c)
+        {
             out.push('?');
         } else {
             out.push(c);
@@ -183,6 +203,31 @@ pub struct ServerSection {
     /// client/operator must present a certificate chaining to
     /// this CA during the handshake. The token is still required.
     pub tls_client_ca: Option<String>,
+    /// Per-client domain allowlist, name -> domains (an entry
+    /// allows itself and its subdomains).
+    #[serde(default)]
+    pub client_domains: HashMap<String, Vec<String>>,
+    /// HTTP domain gateway port (Host-header routing). Unset = off.
+    pub http_port: Option<u16>,
+    /// HTTPS domain gateway port (SNI passthrough). Unset = off.
+    pub https_port: Option<u16>,
+    /// Per-client bandwidth limit, bytes/second per direction.
+    /// Unset or 0 = unlimited (the default).
+    pub rate_limit_bps: Option<u64>,
+    /// Per-forward/domain bandwidth limit, bytes/second per
+    /// direction. Unset or 0 = unlimited (the default).
+    pub tunnel_rate_limit_bps: Option<u64>,
+    /// Per-client rate-limit overrides, name -> bytes/second.
+    #[serde(default)]
+    pub client_rates: HashMap<String, u64>,
+    /// Enable the read-only status dashboard (default off).
+    pub dashboard: Option<bool>,
+    /// Dashboard bind address (default 127.0.0.1:7500). A
+    /// non-loopback bind requires `dashboard_token`.
+    pub dashboard_listen: Option<String>,
+    /// Dashboard access token. Required for non-loopback binds;
+    /// when set it is enforced on loopback binds too.
+    pub dashboard_token: Option<String>,
 }
 
 #[derive(Deserialize, Default)]
@@ -215,6 +260,16 @@ pub struct ClientSection {
     /// mTLS client private key PEM. Must be set together with
     /// `tls_client_cert`.
     pub tls_client_key: Option<String>,
+    /// UDP forward specs, same syntax as `forward`.
+    pub udp_forward: Option<Vec<String>>,
+    /// HTTP domain specs: `domain:local_host:local_port` or
+    /// `domain:local_port`.
+    pub http_domain: Option<Vec<String>>,
+    /// HTTPS domain specs (SNI passthrough), same syntax.
+    pub https_domain: Option<Vec<String>>,
+    /// Self-imposed bandwidth limit, bytes/second per direction.
+    /// Unset or 0 = unlimited (the default).
+    pub rate_limit_bps: Option<u64>,
 }
 
 /// Shared by the operator subcommands (shell, clients, ls, download,
@@ -271,13 +326,25 @@ impl fmt::Debug for ServerSection {
             .field("operator_token", &redacted(self.operator_token.is_some()))
             .field("bind", &self.bind)
             .field("allow_privileged_ports", &self.allow_privileged_ports)
-            .field("client_tokens", &format_args!("<{} entries>", self.client_tokens.len()))
+            .field(
+                "client_tokens",
+                &format_args!("<{} entries>", self.client_tokens.len()),
+            )
             .field("client_ports", &self.client_ports)
             .field("tls_cert", &self.tls_cert)
             .field("tls_key", &self.tls_key)
             .field("tls_cert_dir", &self.tls_cert_dir)
             .field("tls_names", &self.tls_names)
             .field("tls_client_ca", &self.tls_client_ca)
+            .field("client_domains", &self.client_domains)
+            .field("http_port", &self.http_port)
+            .field("https_port", &self.https_port)
+            .field("rate_limit_bps", &self.rate_limit_bps)
+            .field("tunnel_rate_limit_bps", &self.tunnel_rate_limit_bps)
+            .field("client_rates", &self.client_rates)
+            .field("dashboard", &self.dashboard)
+            .field("dashboard_listen", &self.dashboard_listen)
+            .field("dashboard_token", &redacted(self.dashboard_token.is_some()))
             .finish()
     }
 }
@@ -302,6 +369,10 @@ impl fmt::Debug for ClientSection {
             .field("tls_server_name", &self.tls_server_name)
             .field("tls_client_cert", &self.tls_client_cert)
             .field("tls_client_key", &self.tls_client_key)
+            .field("udp_forward", &self.udp_forward)
+            .field("http_domain", &self.http_domain)
+            .field("https_domain", &self.https_domain)
+            .field("rate_limit_bps", &self.rate_limit_bps)
             .finish()
     }
 }
@@ -334,7 +405,7 @@ impl FileConfig {
 }
 
 /// A single port forward: remote port on the server -> local host:port.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Forward {
     pub remote_port: u16,
     pub local_host: String,
@@ -378,9 +449,9 @@ impl Forward {
             // Shorthand remote:local.
             ("127.0.0.1".to_string(), rest)
         };
-        let local_port: u16 = local_port_s.parse().with_context(|| {
-            format!("bad forward spec {:?}: local port must be a number", spec)
-        })?;
+        let local_port: u16 = local_port_s
+            .parse()
+            .with_context(|| format!("bad forward spec {:?}: local port must be a number", spec))?;
         if remote_port == 0 {
             anyhow::bail!("bad forward spec {:?}: remote port 0 is not allowed", spec);
         }
@@ -388,7 +459,9 @@ impl Forward {
             anyhow::bail!("bad forward spec {:?}: local port 0 is not allowed", spec);
         }
         if local_host.is_empty()
-            || local_host.chars().any(|c| c.is_control() || c.is_whitespace())
+            || local_host
+                .chars()
+                .any(|c| c.is_control() || c.is_whitespace())
         {
             anyhow::bail!("bad forward spec {:?}: bad local host", spec);
         }
@@ -396,6 +469,51 @@ impl Forward {
             remote_port,
             local_host,
             local_port,
+        })
+    }
+}
+
+/// A domain route: an HTTP or HTTPS domain claimed on the server
+/// gateway, forwarded to a local service. `kind` is
+/// [`crate::protocol::ForwardKind::HttpDomain`] or
+/// [`crate::protocol::ForwardKind::HttpsDomain`]; the domain is
+/// stored normalized (lowercase, no trailing dot).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DomainForward {
+    pub kind: crate::protocol::ForwardKind,
+    pub domain: String,
+    pub local_host: String,
+    pub local_port: u16,
+}
+
+impl DomainForward {
+    /// Parse `domain:local_host:local_port`, the shorthand
+    /// `domain:local_port` (local host defaults to 127.0.0.1), or
+    /// an IPv6 local host in brackets:
+    /// `domain:[::1]:local_port`. The domain must be a valid
+    /// fully-qualified name (see [`crate::vhost::normalize_domain`]).
+    pub fn parse(spec: &str, kind: crate::protocol::ForwardKind) -> Result<DomainForward> {
+        if !kind.is_domain() {
+            anyhow::bail!("domain forward kind must be http or https");
+        }
+        let (domain_s, rest) = spec
+            .split_once(':')
+            .with_context(|| format!("bad domain spec {:?}: expected domain:host:local", spec))?;
+        let domain = crate::vhost::normalize_domain(domain_s).with_context(|| {
+            format!(
+                "bad domain spec {:?}: {:?} is not a valid domain name",
+                spec, domain_s
+            )
+        })?;
+        // Reuse the forward grammar for the local end by parsing a
+        // synthetic port forward and keeping its local half.
+        let local = Forward::parse(&format!("1:{}", rest))
+            .with_context(|| format!("bad domain spec {:?}", spec))?;
+        Ok(DomainForward {
+            kind,
+            domain,
+            local_host: local.local_host,
+            local_port: local.local_port,
         })
     }
 }
@@ -427,7 +545,9 @@ mod tests {
         assert!(validate_token(&"x".repeat(32), "client token").is_ok());
         assert!(validate_token(&format!("{}\n", "x".repeat(40)), "client token").is_err());
         // Error names the token kind but never echoes the token.
-        let err = validate_token("hunter2", "operator token").unwrap_err().to_string();
+        let err = validate_token("hunter2", "operator token")
+            .unwrap_err()
+            .to_string();
         assert!(err.contains("operator token"));
         assert!(!err.contains("hunter2"));
     }
@@ -445,11 +565,20 @@ mod tests {
     #[test]
     fn forward_parse_ipv6_and_shorthand() {
         let f = Forward::parse("8080:[::1]:80").unwrap();
-        assert_eq!((f.remote_port, f.local_host.as_str(), f.local_port), (8080, "::1", 80));
+        assert_eq!(
+            (f.remote_port, f.local_host.as_str(), f.local_port),
+            (8080, "::1", 80)
+        );
         let f = Forward::parse("8080:127.0.0.1:80").unwrap();
-        assert_eq!((f.remote_port, f.local_host.as_str(), f.local_port), (8080, "127.0.0.1", 80));
+        assert_eq!(
+            (f.remote_port, f.local_host.as_str(), f.local_port),
+            (8080, "127.0.0.1", 80)
+        );
         let f = Forward::parse("2222:22").unwrap();
-        assert_eq!((f.remote_port, f.local_host.as_str(), f.local_port), (2222, "127.0.0.1", 22));
+        assert_eq!(
+            (f.remote_port, f.local_host.as_str(), f.local_port),
+            (2222, "127.0.0.1", 22)
+        );
         let f = Forward::parse("8080:localhost:80").unwrap();
         assert_eq!(f.local_host, "localhost");
         assert!(Forward::parse("0:127.0.0.1:80").is_err());
@@ -469,7 +598,10 @@ mod tests {
                     [operator]\noperator_token = \"z\"\n";
         let cfg: FileConfig = toml::from_str(good).unwrap();
         assert_eq!(cfg.server.as_ref().unwrap().client_tokens.len(), 1);
-        assert_eq!(cfg.server.as_ref().unwrap().client_ports["office"], vec![8080]);
+        assert_eq!(
+            cfg.server.as_ref().unwrap().client_ports["office"],
+            vec![8080]
+        );
         assert_eq!(cfg.client.as_ref().unwrap().enable_shell, Some(true));
         assert_eq!(
             cfg.client.as_ref().unwrap().tls_server_name.as_deref(),
@@ -479,6 +611,59 @@ mod tests {
             cfg.server.as_ref().unwrap().tls_names.as_deref(),
             Some(&["example.com".to_string()][..])
         );
+    }
+
+    #[test]
+    fn tunnel_breadth_config_fields_parse_and_redact() {
+        let text = "[server]\nhttp_port = 8080\nhttps_port = 8443\nrate_limit_bps = 1048576\n\
+                    tunnel_rate_limit_bps = 262144\ndashboard = true\n\
+                    dashboard_listen = \"127.0.0.1:7500\"\n\
+                    dashboard_token = \"dashboard-secret-value-0123456789\"\n\
+                    [server.client_domains]\nmy-laptop = [\"example.com\"]\n\
+                    [server.client_rates]\nmy-laptop = 524288\n\
+                    [client]\nudp_forward = [\"5353:127.0.0.1:53\"]\n\
+                    http_domain = [\"app.example.com:127.0.0.1:3000\"]\n\
+                    https_domain = [\"app.example.com:8443\"]\n\
+                    rate_limit_bps = 131072\n";
+        let cfg: FileConfig = toml::from_str(text).unwrap();
+        let server = cfg.server.as_ref().unwrap();
+        assert_eq!(server.http_port, Some(8080));
+        assert_eq!(server.https_port, Some(8443));
+        assert_eq!(server.rate_limit_bps, Some(1048576));
+        assert_eq!(server.tunnel_rate_limit_bps, Some(262144));
+        assert_eq!(server.dashboard, Some(true));
+        assert_eq!(server.client_domains["my-laptop"], vec!["example.com"]);
+        assert_eq!(server.client_rates["my-laptop"], 524288);
+        // Dashboard token never appears in Debug output.
+        let debug = format!("{:?}", server);
+        assert!(!debug.contains("dashboard-secret-value"));
+        let client = cfg.client.as_ref().unwrap();
+        assert_eq!(client.udp_forward.as_deref().unwrap().len(), 1);
+        assert_eq!(client.http_domain.as_deref().unwrap().len(), 1);
+        assert_eq!(client.https_domain.as_deref().unwrap().len(), 1);
+        assert_eq!(client.rate_limit_bps, Some(131072));
+        // Unknown breadth keys are still rejected.
+        assert!(toml::from_str::<FileConfig>("[server]\nhttp_ports = 8080\n").is_err());
+    }
+
+    #[test]
+    fn domain_forward_parse_forms() {
+        use crate::protocol::ForwardKind;
+        let d = DomainForward::parse("App.Example.COM:127.0.0.1:3000", ForwardKind::HttpDomain)
+            .unwrap();
+        assert_eq!(
+            (d.domain.as_str(), d.local_host.as_str(), d.local_port),
+            ("app.example.com", "127.0.0.1", 3000)
+        );
+        let d = DomainForward::parse("app.example.com:8443", ForwardKind::HttpsDomain).unwrap();
+        assert_eq!((d.local_host.as_str(), d.local_port), ("127.0.0.1", 8443));
+        let d = DomainForward::parse("app.example.com:[::1]:8443", ForwardKind::HttpsDomain)
+            .unwrap();
+        assert_eq!((d.local_host.as_str(), d.local_port), ("::1", 8443));
+        assert!(DomainForward::parse("app.example.com:80", ForwardKind::Tcp).is_err());
+        assert!(DomainForward::parse("not a domain:80", ForwardKind::HttpDomain).is_err());
+        assert!(DomainForward::parse("*.example.com:80", ForwardKind::HttpDomain).is_err());
+        assert!(DomainForward::parse("app.example.com:0", ForwardKind::HttpDomain).is_err());
     }
 
     #[test]

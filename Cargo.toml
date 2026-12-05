@@ -72,4 +72,5 @@ opt-level = 3
 # over localhost TLS. tokio and rcgen mirror the library's own
 # versions/features; neither ships in the release binaries.
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "time", "sync", "fs"] }
+socket2 = "0.6"
 rcgen = { version = "0.14", default-features = false, features = ["pem", "ring", "x509-parser"] }

@@ -26,9 +26,13 @@
 //! consumer can never grow memory or stall the dispatch loop.
 //! Desktop frames go through the sink's latest-frame mailbox.
 
-use crate::config::{sanitize_for_log, validate_token, Forward};
+use crate::config::{sanitize_for_log, validate_token, DomainForward, FileConfig, Forward};
 use crate::desktop::{DesktopConfig, DesktopFormat, DesktopService};
-use crate::protocol::{read_frame, read_frame_limited, FileEntry, Frame, DATA_CHUNK_SIZE};
+use crate::protocol::{
+    read_frame, read_frame_limited, FileEntry, ForwardKind, Frame, DATA_CHUNK_SIZE,
+    MAX_UDP_PACKET_SIZE,
+};
+use crate::ratelimit::DirectionLimiters;
 use crate::sink::{spawn_writer, FrameSink, RELAY_WAIT};
 use crate::stats::TrafficCounters;
 use crate::tls::{connect_tls, ClientReadHalf, ClientTlsOptions, TlsConnectionInfo, TlsError};
@@ -42,9 +46,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 use tokio::fs;
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
-use tokio::net::TcpStream;
+use tokio::net::{TcpStream, UdpSocket};
 use tokio::process::Command;
-use tokio::sync::{mpsc, Semaphore};
+use tokio::sync::{mpsc, oneshot, Semaphore};
 use tokio::task::{AbortHandle, JoinSet};
 use tokio::time::{sleep, timeout};
 
@@ -62,6 +66,8 @@ pub(crate) const MAX_FILE_SIZE: u64 = 100 * 1024 * 1024;
 const UPLOAD_IDLE_TIMEOUT: Duration = Duration::from_secs(600);
 /// Resource caps per client (audit M2).
 const MAX_FORWARDS: usize = 64;
+const MAX_UDP_SESSIONS: usize = 1024;
+const UDP_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 const MAX_STREAMS: usize = 512;
 const MAX_SHELL_RUNS: usize = 8;
 const MAX_TRANSFERS: usize = 8;
@@ -180,6 +186,16 @@ pub struct ClientOptions {
     pub server: String,
     pub token: String,
     pub forwards: Vec<Forward>,
+    /// UDP forwards (public UDP port -> local UDP service).
+    pub udp_forwards: Vec<Forward>,
+    /// HTTP/HTTPS domain routes claimed on the server gateway.
+    pub domains: Vec<DomainForward>,
+    /// Self-imposed bandwidth limit, bytes/second per direction,
+    /// tunnel data only. 0 = unlimited (the default).
+    pub rate_limit_bps: u64,
+    /// Config file to watch for hot reload of the forwarding
+    /// rules (forwards/udp/domains/rate). `None` = no watching.
+    pub config_path: Option<PathBuf>,
     pub name: String,
     pub file_root: PathBuf,
     pub desktop: Option<DesktopConfig>,
@@ -222,6 +238,103 @@ pub enum ClientEvent {
     /// the session: the client reconnects rather than running with
     /// a dead forward (audit L2).
     ForwardFailed { remote_port: u16, message: String },
+    /// A config hot-reload attempt finished. `ok` false means the
+    /// previous rules are still in effect (nothing half-applied).
+    ConfigReloaded { ok: bool, message: String },
+    /// The server tore down one of our forwards (its rules
+    /// changed). The session stays up.
+    ForwardRemoved {
+        kind: ForwardKind,
+        remote_port: u16,
+        domain: String,
+        message: String,
+    },
+}
+
+/// The client's forwarding rules: what it asks the server to
+/// expose. Hot reload diffs a new `ClientRules` against the
+/// current one and applies the difference without reconnecting.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ClientRules {
+    pub tcp: Vec<Forward>,
+    pub udp: Vec<Forward>,
+    pub domains: Vec<DomainForward>,
+    pub rate_limit_bps: u64,
+}
+
+impl ClientRules {
+    pub fn validate(&self) -> Result<()> {
+        let total = self.tcp.len() + self.udp.len() + self.domains.len();
+        if total > MAX_FORWARDS {
+            anyhow::bail!("too many forwards: {} (max {})", total, MAX_FORWARDS);
+        }
+        let mut seen = HashSet::new();
+        for fwd in &self.tcp {
+            if !seen.insert(fwd.remote_port) {
+                anyhow::bail!("duplicate tcp forward remote port {}", fwd.remote_port);
+            }
+        }
+        let mut seen = HashSet::new();
+        for fwd in &self.udp {
+            if !seen.insert(fwd.remote_port) {
+                anyhow::bail!("duplicate udp forward remote port {}", fwd.remote_port);
+            }
+        }
+        let mut seen = HashSet::new();
+        for domain in &self.domains {
+            if !seen.insert((domain.kind, domain.domain.clone())) {
+                anyhow::bail!(
+                    "duplicate {} domain {}",
+                    domain.kind.as_str(),
+                    domain.domain
+                );
+            }
+        }
+        Ok(())
+    }
+
+    fn tcp_forward(&self, remote_port: u16) -> Option<Forward> {
+        self.tcp
+            .iter()
+            .find(|f| f.remote_port == remote_port)
+            .cloned()
+    }
+
+    fn udp_forward(&self, remote_port: u16) -> Option<Forward> {
+        self.udp
+            .iter()
+            .find(|f| f.remote_port == remote_port)
+            .cloned()
+    }
+
+    fn domain_forward(&self, kind: ForwardKind, domain: &str) -> Option<DomainForward> {
+        self.domains
+            .iter()
+            .find(|d| d.kind == kind && d.domain == domain)
+            .cloned()
+    }
+}
+
+/// Key correlating a registration/unregister request with its ack,
+/// so hot reload can await outcomes instead of treating a failed
+/// ack as session-fatal.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum AckKey {
+    Tcp(u16),
+    Udp(u16),
+    Domain(ForwardKind, String),
+    Unregister(ForwardKind, u16, String),
+}
+
+type AckWaiters = Arc<Mutex<HashMap<AckKey, oneshot::Sender<(bool, String)>>>>;
+
+/// State shared between the reconnect loop, the live session and
+/// the config watcher.
+struct SharedClient {
+    rules: Mutex<ClientRules>,
+    limiters: DirectionLimiters,
+    /// The live session's sink + ack waiters, while connected.
+    session: Mutex<Option<(FrameSink, AckWaiters)>>,
 }
 
 fn report_status(tx: &Option<mpsc::Sender<ClientEvent>>, ev: ClientEvent) {
@@ -243,24 +356,15 @@ pub async fn run_client_with_status(
     mut opts: ClientOptions,
     status: Option<mpsc::Sender<ClientEvent>>,
 ) -> Result<()> {
+    let initial_rules = ClientRules {
+        tcp: opts.forwards.clone(),
+        udp: opts.udp_forwards.clone(),
+        domains: opts.domains.clone(),
+        rate_limit_bps: opts.rate_limit_bps,
+    };
     let startup = (|| -> Result<PathBuf> {
         validate_token(&opts.token, "client token")?;
-        if opts.forwards.len() > MAX_FORWARDS {
-            anyhow::bail!(
-                "too many forwards: {} (max {})",
-                opts.forwards.len(),
-                MAX_FORWARDS
-            );
-        }
-        let mut seen = HashSet::new();
-        for fwd in &opts.forwards {
-            if !seen.insert(fwd.remote_port) {
-                anyhow::bail!(
-                    "duplicate forward remote port {} in client configuration",
-                    fwd.remote_port
-                );
-            }
-        }
+        initial_rules.validate()?;
         // ClientHello names are length-prefixed u16 on the wire and
         // shown to operators; keep them short and printable-ish.
         if opts.name.chars().count() > 128 {
@@ -312,10 +416,31 @@ pub async fn run_client_with_status(
         );
     }
 
+    let shared = Arc::new(SharedClient {
+        limiters: DirectionLimiters::new(initial_rules.rate_limit_bps),
+        rules: Mutex::new(initial_rules),
+        session: Mutex::new(None),
+    });
+    // Config hot-reload watcher (forwarding rules only). It diffs
+    // against the shared rules and applies to the live session
+    // when connected, or to the next registration when not.
+    let watcher = opts.config_path.clone().map(|config_path| {
+        tracing::info!(
+            "watching {} for forwarding-rule changes (hot reload, 1s poll)",
+            config_path.display()
+        );
+        let shared = shared.clone();
+        let status = status.clone();
+        let baseline = ReloadBaseline::from_options(&opts);
+        tokio::spawn(async move {
+            watch_client_config(shared, baseline, config_path, status).await;
+        })
+    });
+
     let mut delay = Duration::from_secs(1);
     let max_delay = Duration::from_secs(30);
     loop {
-        let outcome = run_session(&opts, &file_root, &status).await;
+        let outcome = run_session(&opts, &file_root, &status, &shared).await;
         if let Some(tls_error) = outcome.fatal_tls {
             // Pin mismatch / rejected prompt / invalid TLS config:
             // retrying would fail identically (or worse, train the
@@ -327,6 +452,9 @@ pub async fn run_client_with_status(
                     message: tls_error.to_string(),
                 },
             );
+            if let Some(watcher) = &watcher {
+                watcher.abort();
+            }
             return Err(tls_error.into());
         }
         let wait = if outcome.auth_rejected {
@@ -527,6 +655,8 @@ fn graceful_close_stream(registry: &StreamRegistry, stream_id: u32) {
 async fn dial_stream(
     stream_id: u32,
     fwd: Forward,
+    label: String,
+    limiters: DirectionLimiters,
     registry: StreamRegistry,
     sink: FrameSink,
     dial_sem: Arc<Semaphore>,
@@ -576,9 +706,9 @@ async fn dial_stream(
         }
     };
     tracing::info!(
-        "stream {} opened: public :{} -> local {}",
+        "stream {} opened: {} -> local {}",
         stream_id,
-        fwd.remote_port,
+        label,
         sanitize_for_log(&local)
     );
     let (local_reader, local_writer) = local_stream.into_split();
@@ -591,6 +721,7 @@ async fn dial_stream(
         rx,
         registry.clone(),
         sink.clone(),
+        limiters.clone(),
     ));
     let reader_abort = tasks.spawn(stream_reader(
         stream_id,
@@ -598,6 +729,7 @@ async fn dial_stream(
         state,
         registry.clone(),
         sink,
+        limiters,
     ));
     let reg = registry.lock().unwrap();
     if let Some(handle) = reg.get(&stream_id) {
@@ -620,10 +752,13 @@ async fn stream_writer(
     mut rx: mpsc::Receiver<StreamMsg>,
     registry: StreamRegistry,
     sink: FrameSink,
+    limiters: DirectionLimiters,
 ) {
     while let Some(msg) = rx.recv().await {
         match msg {
             StreamMsg::Data(data) => {
+                // Self-imposed downstream limit (server -> local).
+                limiters.to_client.acquire(data.len()).await;
                 if writer.write_all(&data).await.is_err() {
                     hard_close_stream(&registry, stream_id);
                     send_ctrl_best_effort(&sink, Frame::StreamClose { stream_id }).await;
@@ -651,6 +786,7 @@ async fn stream_reader(
     state: Arc<Mutex<StreamState>>,
     registry: StreamRegistry,
     sink: FrameSink,
+    limiters: DirectionLimiters,
 ) {
     let mut buf = vec![0u8; DATA_CHUNK_SIZE];
     loop {
@@ -677,6 +813,10 @@ async fn stream_reader(
                 break;
             }
             Ok(n) => {
+                // Self-imposed upstream limit (local -> server):
+                // paid before the frame enters the sink, so pacing
+                // pauses reading the local socket.
+                limiters.from_client.acquire(n).await;
                 let frame = Frame::StreamData {
                     stream_id,
                     data: buf[..n].to_vec(),
@@ -739,6 +879,7 @@ async fn run_session(
     opts: &ClientOptions,
     file_root: &Path,
     status: &Option<mpsc::Sender<ClientEvent>>,
+    shared: &Arc<SharedClient>,
 ) -> SessionOutcome {
     let started = Instant::now();
     report_status(
@@ -844,10 +985,11 @@ async fn run_session(
     let list_sem = Arc::new(Semaphore::new(MAX_LISTS));
     let dial_sem = Arc::new(Semaphore::new(MAX_DIALS));
     let desktop_service = Arc::new(DesktopService::new(sink.clone()));
-    let mut forward_map: HashMap<u16, Forward> = HashMap::new();
-    for fwd in &opts.forwards {
-        forward_map.insert(fwd.remote_port, fwd.clone());
-    }
+    let ack_waiters: AckWaiters = Arc::new(Mutex::new(HashMap::new()));
+    let udp_sessions: UdpSessions = Arc::new(Mutex::new(HashMap::new()));
+    // Publish the live session for the config watcher.
+    *shared.session.lock().unwrap() = Some((sink.clone(), ack_waiters.clone()));
+    let rules = shared.rules.lock().unwrap().clone();
 
     // Announce + register. A failure here is session-fatal.
     let mut fatal: Option<String> = None;
@@ -861,27 +1003,67 @@ async fn run_session(
     {
         fatal = Some(e);
     } else {
-        for fwd in &opts.forwards {
-            if let Err(e) = send_ctrl(
-                &sink,
-                Frame::RegisterForward {
-                    remote_port: fwd.remote_port,
-                    local_host: fwd.local_host.clone(),
-                    local_port: fwd.local_port,
-                },
-            )
-            .await
-            {
-                fatal = Some(e);
-                break;
+        'register: {
+            for fwd in &rules.tcp {
+                if let Err(e) = send_ctrl(
+                    &sink,
+                    Frame::RegisterForward {
+                        remote_port: fwd.remote_port,
+                        local_host: fwd.local_host.clone(),
+                        local_port: fwd.local_port,
+                    },
+                )
+                .await
+                {
+                    fatal = Some(e);
+                    break 'register;
+                }
+            }
+            for fwd in &rules.udp {
+                if let Err(e) = send_ctrl(
+                    &sink,
+                    Frame::RegisterUdpForward {
+                        remote_port: fwd.remote_port,
+                        local_host: fwd.local_host.clone(),
+                        local_port: fwd.local_port,
+                    },
+                )
+                .await
+                {
+                    fatal = Some(e);
+                    break 'register;
+                }
+            }
+            for domain in &rules.domains {
+                if let Err(e) = send_ctrl(
+                    &sink,
+                    Frame::RegisterDomain {
+                        kind: domain.kind,
+                        domain: domain.domain.clone(),
+                        local_host: domain.local_host.clone(),
+                        local_port: domain.local_port,
+                    },
+                )
+                .await
+                {
+                    fatal = Some(e);
+                    break 'register;
+                }
             }
         }
     }
     if fatal.is_none() {
-        if opts.forwards.is_empty() {
+        let total = rules.tcp.len() + rules.udp.len() + rules.domains.len();
+        if total == 0 {
             tracing::info!("no forwards configured; waiting for server instructions");
         } else {
-            tracing::info!("registered {} forward(s)", opts.forwards.len());
+            tracing::info!(
+                "registered {} forward(s): {} tcp, {} udp, {} domain(s)",
+                total,
+                rules.tcp.len(),
+                rules.udp.len(),
+                rules.domains.len()
+            );
         }
         // Keepalive ping.
         let ping_sink = sink.clone();
@@ -893,12 +1075,27 @@ async fn run_session(
                 }
             }
         });
-        // Sweep: abandon stalled uploads, reap finished tasks.
+        // Sweep: abandon stalled uploads, reap idle UDP sessions.
         let sweep_uploads = uploads.clone();
         let sweep_tasks = tasks.clone();
+        let sweep_udp = udp_sessions.clone();
+        let sweep_sink = sink.clone();
         tasks.spawn(async move {
             loop {
-                sleep(Duration::from_secs(60)).await;
+                sleep(Duration::from_secs(30)).await;
+                let idle_udp: Vec<u32> = {
+                    let sessions = sweep_udp.lock().unwrap();
+                    sessions
+                        .iter()
+                        .filter(|(_, s)| s.last_seen.lock().unwrap().elapsed() > UDP_IDLE_TIMEOUT)
+                        .map(|(id, _)| *id)
+                        .collect()
+                };
+                for id in idle_udp {
+                    close_udp_session(&sweep_udp, id);
+                    send_ctrl_best_effort(&sweep_sink, Frame::UdpSessionClose { session_id: id })
+                        .await;
+                }
                 let stale: Vec<u32> = {
                     let ups = sweep_uploads.lock().unwrap();
                     ups.iter()
@@ -939,11 +1136,24 @@ async fn run_session(
             &list_sem,
             &dial_sem,
             &desktop_service,
-            &forward_map,
+            shared,
+            &ack_waiters,
+            &udp_sessions,
         )
         .await;
     }
 
+    // Unpublish from the config watcher before teardown.
+    {
+        let mut slot = shared.session.lock().unwrap();
+        if slot
+            .as_ref()
+            .map(|(_, waiters)| Arc::ptr_eq(waiters, &ack_waiters))
+            .unwrap_or(false)
+        {
+            *slot = None;
+        }
+    }
     // Teardown (audit H4): stop desktop helper, abort every session
     // task, close the sink, bounded writer wait, drop the reader.
     // Nothing here can hang reconnect.
@@ -967,6 +1177,791 @@ async fn run_session(
     }
 }
 
+/// Deliver an ack to a hot-reload waiter, if one is registered
+/// for this key. Returns true when a waiter took it (the dispatch
+/// loop then does not apply session-fatal ack handling).
+fn deliver_ack(waiters: &AckWaiters, key: &AckKey, ok: bool, message: &str) -> bool {
+    let waiter = waiters.lock().unwrap().remove(key);
+    match waiter {
+        Some(tx) => {
+            let _ = tx.send((ok, message.to_string()));
+            true
+        }
+        None => false,
+    }
+}
+
+/// Serve one OpenStream/OpenDomainStream: resolve the local
+/// target from the current rules (unknown target = refuse),
+/// enforce duplicate-id and stream caps, dial the local service.
+#[allow(clippy::too_many_arguments)]
+async fn handle_open_stream(
+    stream_id: u32,
+    fwd: Option<Forward>,
+    label: String,
+    registry: &StreamRegistry,
+    sink: &FrameSink,
+    dial_sem: &Arc<Semaphore>,
+    tasks: &Arc<TaskSet>,
+    limiters: &DirectionLimiters,
+) {
+    let fwd = match fwd {
+        Some(fwd) => fwd,
+        None => {
+            tracing::info!(
+                "server asked for unknown forward {}; refusing stream {}",
+                label,
+                stream_id
+            );
+            send_ctrl_best_effort(sink, Frame::StreamClose { stream_id }).await;
+            return;
+        }
+    };
+    let (tx, rx) = mpsc::channel::<StreamMsg>(STREAM_QUEUE_CAP);
+    // Decide under the lock, act after dropping it: holding the
+    // guard across an await would make the whole client future
+    // !Send (the GUI spawns it).
+    enum OpenDecision {
+        Duplicate,
+        CapReached,
+        Inserted,
+    }
+    let decision = {
+        let mut reg = registry.lock().unwrap();
+        if reg.contains_key(&stream_id) {
+            // Duplicate id (audit L3): refuse the new stream
+            // without touching the existing one. Sending
+            // StreamClose would kill the original on the server
+            // side, so just log and drop.
+            OpenDecision::Duplicate
+        } else if reg.len() >= MAX_STREAMS {
+            OpenDecision::CapReached
+        } else {
+            reg.insert(
+                stream_id,
+                StreamHandle {
+                    tx,
+                    state: Arc::new(Mutex::new(StreamState::default())),
+                    reader_abort: Arc::new(Mutex::new(None)),
+                    writer_abort: Arc::new(Mutex::new(None)),
+                },
+            );
+            OpenDecision::Inserted
+        }
+    };
+    match decision {
+        OpenDecision::Duplicate => {
+            tracing::warn!(
+                "duplicate OpenStream id {}; ignoring the new stream",
+                stream_id
+            );
+        }
+        OpenDecision::CapReached => {
+            tracing::warn!(
+                "stream cap {} reached; refusing stream {}",
+                MAX_STREAMS,
+                stream_id
+            );
+            send_ctrl_best_effort(sink, Frame::StreamClose { stream_id }).await;
+        }
+        OpenDecision::Inserted => {
+            tasks.spawn(dial_stream(
+                stream_id,
+                fwd,
+                label,
+                limiters.clone(),
+                registry.clone(),
+                sink.clone(),
+                dial_sem.clone(),
+                tasks.clone(),
+                rx,
+            ));
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// UDP sessions (client side): one connected UDP socket per server
+// session id, towards the local service declared for the forward.
+// ---------------------------------------------------------------------------
+
+struct UdpClientSession {
+    remote_port: u16,
+    /// `None` while the socket is still being created (resolve +
+    /// bind + connect happen on a spawned task so dispatch never
+    /// blocks); early datagrams queue in `pending` (capped).
+    socket: Mutex<Option<Arc<UdpSocket>>>,
+    pending: Mutex<Vec<Vec<u8>>>,
+    last_seen: Mutex<Instant>,
+    reader_abort: Mutex<Option<AbortHandle>>,
+}
+
+type UdpSessions = Arc<Mutex<HashMap<u32, Arc<UdpClientSession>>>>;
+
+fn close_udp_session(sessions: &UdpSessions, session_id: u32) {
+    let removed = sessions.lock().unwrap().remove(&session_id);
+    if let Some(session) = removed {
+        if let Some(abort) = session.reader_abort.lock().unwrap().take() {
+            abort.abort();
+        }
+    }
+}
+
+/// Handle one UdpPacket from the server (public sender -> local
+/// service). Unknown forward, oversize, session cap, or rate
+/// excess: drop the datagram (never queue for pacing).
+async fn handle_udp_packet(
+    session_id: u32,
+    remote_port: u16,
+    data: Vec<u8>,
+    shared: &Arc<SharedClient>,
+    sessions: &UdpSessions,
+    sink: &FrameSink,
+    tasks: &Arc<TaskSet>,
+) {
+    if data.len() > MAX_UDP_PACKET_SIZE {
+        return;
+    }
+    if !shared.limiters.to_client.try_acquire(data.len()) {
+        return;
+    }
+    let existing = sessions.lock().unwrap().get(&session_id).cloned();
+    if let Some(session) = existing {
+        *session.last_seen.lock().unwrap() = Instant::now();
+        let socket = session.socket.lock().unwrap().clone();
+        match socket {
+            Some(socket) => {
+                // Await readiness (bounded): try_send on a fresh
+                // socket can spuriously WouldBlock and lose the
+                // session's first datagram.
+                let _ = timeout(Duration::from_millis(200), socket.send(&data)).await;
+            }
+            None => {
+                let mut pending = session.pending.lock().unwrap();
+                if pending.len() < 16 {
+                    pending.push(data);
+                }
+            }
+        }
+        return;
+    }
+    // New session: only for a UDP forward in the current rules.
+    let fwd = shared.rules.lock().unwrap().udp_forward(remote_port);
+    let Some(fwd) = fwd else {
+        tracing::debug!("udp packet for unknown forward :{} dropped", remote_port);
+        return;
+    };
+    let session = Arc::new(UdpClientSession {
+        remote_port,
+        socket: Mutex::new(None),
+        pending: Mutex::new(vec![data]),
+        last_seen: Mutex::new(Instant::now()),
+        reader_abort: Mutex::new(None),
+    });
+    {
+        let mut map = sessions.lock().unwrap();
+        if map.len() >= MAX_UDP_SESSIONS {
+            tracing::warn!(
+                "udp session cap {} reached; dropping new session",
+                MAX_UDP_SESSIONS
+            );
+            return;
+        }
+        if map.contains_key(&session_id) {
+            return; // raced with another packet; it owns creation
+        }
+        map.insert(session_id, session.clone());
+    }
+    let sessions = sessions.clone();
+    let sink = sink.clone();
+    let limiters = shared.limiters.clone();
+    let outer_tasks = tasks.clone();
+    let tasks = tasks.clone();
+    outer_tasks.spawn(async move {
+        // Resolve the local target (hostname or IP, v4 or v6).
+        let target = if fwd.local_host.contains(':') && !fwd.local_host.starts_with('[') {
+            format!("[{}]:{}", fwd.local_host, fwd.local_port)
+        } else {
+            format!("{}:{}", fwd.local_host, fwd.local_port)
+        };
+        let resolved = match tokio::net::lookup_host(&target).await {
+            Ok(mut addrs) => addrs.next(),
+            Err(e) => {
+                tracing::info!(
+                    "udp session {} refused: cannot resolve local {}: {}",
+                    session_id,
+                    sanitize_for_log(&target),
+                    e
+                );
+                close_udp_session(&sessions, session_id);
+                send_ctrl_best_effort(&sink, Frame::UdpSessionClose { session_id }).await;
+                return;
+            }
+        };
+        let Some(addr) = resolved else {
+            close_udp_session(&sessions, session_id);
+            send_ctrl_best_effort(&sink, Frame::UdpSessionClose { session_id }).await;
+            return;
+        };
+        let bind: std::net::SocketAddr = if addr.is_ipv6() {
+            "[::]:0".parse().expect("ipv6 any parses")
+        } else {
+            "0.0.0.0:0".parse().expect("ipv4 any parses")
+        };
+        let socket = match UdpSocket::bind(bind).await {
+            Ok(socket) => Arc::new(socket),
+            Err(e) => {
+                tracing::info!("udp session {} bind failed: {}", session_id, e);
+                close_udp_session(&sessions, session_id);
+                send_ctrl_best_effort(&sink, Frame::UdpSessionClose { session_id }).await;
+                return;
+            }
+        };
+        if let Err(e) = socket.connect(addr).await {
+            tracing::info!(
+                "udp session {} connect to {} failed: {}",
+                session_id,
+                addr,
+                e
+            );
+            close_udp_session(&sessions, session_id);
+            send_ctrl_best_effort(&sink, Frame::UdpSessionClose { session_id }).await;
+            return;
+        }
+        // Publish the socket and flush queued early datagrams.
+        let pending: Vec<Vec<u8>> = {
+            let mut slot = session.socket.lock().unwrap();
+            *slot = Some(socket.clone());
+            std::mem::take(&mut *session.pending.lock().unwrap())
+        };
+        for packet in pending {
+            // Await readiness (bounded) for the same reason as in
+            // handle_udp_packet: the first datagram must not be
+            // lost to a not-yet-ready fresh socket.
+            let _ = timeout(Duration::from_millis(200), socket.send(&packet)).await;
+        }
+        tracing::debug!(
+            "udp session {} opened: public :{} -> local {}",
+            session_id,
+            remote_port,
+            addr
+        );
+        // Reader: local replies -> server. Datagram semantics:
+        // oversize / rate excess / full sink drops the packet.
+        let reader_sessions = sessions.clone();
+        let reader_session = session.clone();
+        let abort = tasks.spawn(async move {
+            let mut buf = vec![0u8; 65536];
+            while let Ok(n) = socket.recv(&mut buf).await {
+                *reader_session.last_seen.lock().unwrap() = Instant::now();
+                if n > MAX_UDP_PACKET_SIZE {
+                    continue;
+                }
+                if !limiters.from_client.try_acquire(n) {
+                    continue;
+                }
+                let frame = Frame::UdpPacket {
+                    session_id,
+                    remote_port: reader_session.remote_port,
+                    data: buf[..n].to_vec(),
+                };
+                if sink.try_send_data(frame).is_err() && sink.is_closed() {
+                    break;
+                }
+            }
+            close_udp_session(&reader_sessions, session_id);
+        });
+        *session.reader_abort.lock().unwrap() = abort;
+    });
+}
+
+// ---------------------------------------------------------------------------
+// Config hot reload (client side)
+// ---------------------------------------------------------------------------
+
+/// Non-reloadable startup values a reload must not contradict.
+/// The token is compared by digest only.
+struct ReloadBaseline {
+    server: String,
+    token_digest: [u8; 32],
+    name: String,
+    file_root: PathBuf,
+    enable_shell: bool,
+    enable_files: bool,
+    desktop: bool,
+    tls_fingerprint: Option<String>,
+    tls_known_hosts: Option<PathBuf>,
+    tls_ca_cert: Option<PathBuf>,
+    tls_server_name: Option<String>,
+    tls_client_cert: Option<PathBuf>,
+    tls_client_key: Option<PathBuf>,
+}
+
+impl ReloadBaseline {
+    fn from_options(opts: &ClientOptions) -> ReloadBaseline {
+        let mut h = Sha256::new();
+        h.update(opts.token.as_bytes());
+        ReloadBaseline {
+            server: opts.server.clone(),
+            token_digest: h.finalize().into(),
+            name: opts.name.clone(),
+            file_root: opts.file_root.clone(),
+            enable_shell: opts.enable_shell,
+            enable_files: opts.enable_files,
+            desktop: opts.desktop.is_some(),
+            tls_fingerprint: opts.tls.fingerprint.map(|f| f.to_string()),
+            tls_known_hosts: opts.tls.known_hosts.clone(),
+            tls_ca_cert: opts.tls.ca_cert.clone(),
+            tls_server_name: opts.tls.server_name.clone(),
+            tls_client_cert: opts.tls.client_cert.clone(),
+            tls_client_key: opts.tls.client_key.clone(),
+        }
+    }
+
+    /// Reject a reload whose file contradicts a non-reloadable
+    /// startup value. Unspecified keys count as unchanged (so
+    /// CLI/env-supplied values keep working).
+    fn check_file(&self, cfg: &FileConfig) -> Result<()> {
+        let cli = cfg
+            .client
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("config file has no [client] section"))?;
+        if let Some(server) = &cli.server {
+            if *server != self.server {
+                anyhow::bail!("server changed: restart required, reload rejected");
+            }
+        }
+        if let Some(token) = &cli.token {
+            let mut h = Sha256::new();
+            h.update(token.as_bytes());
+            let digest: [u8; 32] = h.finalize().into();
+            if digest != self.token_digest {
+                anyhow::bail!("token changed: restart required, reload rejected");
+            }
+        }
+        if let Some(name) = &cli.name {
+            if *name != self.name {
+                anyhow::bail!("name changed: restart required, reload rejected");
+            }
+        }
+        if let Some(file_root) = &cli.file_root {
+            if Path::new(file_root) != self.file_root.as_path() {
+                anyhow::bail!("file_root changed: restart required, reload rejected");
+            }
+        }
+        if let Some(v) = cli.enable_shell {
+            if v != self.enable_shell {
+                anyhow::bail!("enable_shell changed: restart required, reload rejected");
+            }
+        }
+        if let Some(v) = cli.enable_files {
+            if v != self.enable_files {
+                anyhow::bail!("enable_files changed: restart required, reload rejected");
+            }
+        }
+        if let Some(v) = cli.desktop {
+            if v != self.desktop {
+                anyhow::bail!("desktop changed: restart required, reload rejected");
+            }
+        }
+        let checks: [(&str, Option<String>, Option<String>); 6] = [
+            (
+                "tls_fingerprint",
+                cli.tls_fingerprint.clone(),
+                self.tls_fingerprint.clone(),
+            ),
+            (
+                "tls_known_hosts",
+                cli.tls_known_hosts.clone(),
+                self.tls_known_hosts
+                    .as_ref()
+                    .map(|p| p.display().to_string()),
+            ),
+            (
+                "tls_ca_cert",
+                cli.tls_ca_cert.clone(),
+                self.tls_ca_cert.as_ref().map(|p| p.display().to_string()),
+            ),
+            (
+                "tls_server_name",
+                cli.tls_server_name.clone(),
+                self.tls_server_name.clone(),
+            ),
+            (
+                "tls_client_cert",
+                cli.tls_client_cert.clone(),
+                self.tls_client_cert
+                    .as_ref()
+                    .map(|p| p.display().to_string()),
+            ),
+            (
+                "tls_client_key",
+                cli.tls_client_key.clone(),
+                self.tls_client_key
+                    .as_ref()
+                    .map(|p| p.display().to_string()),
+            ),
+        ];
+        for (what, file_value, baseline) in checks {
+            if let Some(value) = file_value {
+                if baseline.as_deref() != Some(value.as_str()) {
+                    anyhow::bail!("{} changed: restart required, reload rejected", what);
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Build candidate rules from a parsed config file. Full-file
+/// semantics: an absent forward list means no forwards of that
+/// kind, exactly as at startup.
+fn rules_from_file(cfg: &FileConfig) -> Result<ClientRules> {
+    let cli = cfg
+        .client
+        .as_ref()
+        .ok_or_else(|| anyhow::anyhow!("config file has no [client] section"))?;
+    let mut rules = ClientRules {
+        rate_limit_bps: cli.rate_limit_bps.unwrap_or(0),
+        ..Default::default()
+    };
+    for spec in cli.forward.clone().unwrap_or_default() {
+        rules.tcp.push(Forward::parse(&spec)?);
+    }
+    for spec in cli.udp_forward.clone().unwrap_or_default() {
+        rules.udp.push(Forward::parse(&spec)?);
+    }
+    for spec in cli.http_domain.clone().unwrap_or_default() {
+        rules
+            .domains
+            .push(DomainForward::parse(&spec, ForwardKind::HttpDomain)?);
+    }
+    for spec in cli.https_domain.clone().unwrap_or_default() {
+        rules
+            .domains
+            .push(DomainForward::parse(&spec, ForwardKind::HttpsDomain)?);
+    }
+    rules.validate()?;
+    Ok(rules)
+}
+
+/// Send one registration/unregister frame and await its ack
+/// (bounded). Used only by hot reload.
+async fn request_ack(
+    sink: &FrameSink,
+    waiters: &AckWaiters,
+    key: AckKey,
+    frame: Frame,
+) -> Result<(), String> {
+    let (tx, rx) = oneshot::channel();
+    waiters.lock().unwrap().insert(key.clone(), tx);
+    if let Err(e) = send_ctrl(sink, frame).await {
+        waiters.lock().unwrap().remove(&key);
+        return Err(e);
+    }
+    match timeout(Duration::from_secs(5), rx).await {
+        Ok(Ok((true, _))) => Ok(()),
+        Ok(Ok((false, message))) => Err(message),
+        Ok(Err(_)) => Err("session ended while waiting for ack".to_string()),
+        Err(_) => {
+            waiters.lock().unwrap().remove(&key);
+            Err("timed out waiting for server ack".to_string())
+        }
+    }
+}
+
+/// Apply a rules diff to the live session. Adds and target
+/// changes go first; on any failure they are rolled back and the
+/// old rules stay in effect. Removes go last (idempotent on the
+/// server). Returns a human summary.
+async fn apply_rules_diff(
+    shared: &Arc<SharedClient>,
+    sink: &FrameSink,
+    waiters: &AckWaiters,
+    old: &ClientRules,
+    new: &ClientRules,
+) -> Result<String, String> {
+    // (undo frame, undo key) for rollback.
+    let mut undo: Vec<(AckKey, Frame)> = Vec::new();
+    let mut applied = 0usize;
+
+    let register_tcp = |fwd: &Forward| {
+        (
+            AckKey::Tcp(fwd.remote_port),
+            Frame::RegisterForward {
+                remote_port: fwd.remote_port,
+                local_host: fwd.local_host.clone(),
+                local_port: fwd.local_port,
+            },
+        )
+    };
+    let register_udp = |fwd: &Forward| {
+        (
+            AckKey::Udp(fwd.remote_port),
+            Frame::RegisterUdpForward {
+                remote_port: fwd.remote_port,
+                local_host: fwd.local_host.clone(),
+                local_port: fwd.local_port,
+            },
+        )
+    };
+    let register_domain = |domain: &DomainForward| {
+        (
+            AckKey::Domain(domain.kind, domain.domain.clone()),
+            Frame::RegisterDomain {
+                kind: domain.kind,
+                domain: domain.domain.clone(),
+                local_host: domain.local_host.clone(),
+                local_port: domain.local_port,
+            },
+        )
+    };
+
+    // Adds + target changes.
+    // (ack key, register frame, rollback frame if this add fails later)
+    type ReloadAdd = (AckKey, Frame, Option<(AckKey, Frame)>);
+    let mut adds: Vec<ReloadAdd> = Vec::new();
+    for fwd in &new.tcp {
+        match old.tcp_forward(fwd.remote_port) {
+            None => {
+                let (key, frame) = register_tcp(fwd);
+                adds.push((
+                    key,
+                    frame,
+                    Some((
+                        AckKey::Unregister(ForwardKind::Tcp, fwd.remote_port, String::new()),
+                        Frame::UnregisterForward {
+                            kind: ForwardKind::Tcp,
+                            remote_port: fwd.remote_port,
+                            domain: String::new(),
+                        },
+                    )),
+                ));
+            }
+            Some(previous) if previous != *fwd => {
+                let (key, frame) = register_tcp(fwd);
+                let (undo_key, undo_frame) = register_tcp(&previous);
+                adds.push((key, frame, Some((undo_key, undo_frame))));
+            }
+            _ => {}
+        }
+    }
+    for fwd in &new.udp {
+        match old.udp_forward(fwd.remote_port) {
+            None => {
+                let (key, frame) = register_udp(fwd);
+                adds.push((
+                    key,
+                    frame,
+                    Some((
+                        AckKey::Unregister(ForwardKind::Udp, fwd.remote_port, String::new()),
+                        Frame::UnregisterForward {
+                            kind: ForwardKind::Udp,
+                            remote_port: fwd.remote_port,
+                            domain: String::new(),
+                        },
+                    )),
+                ));
+            }
+            Some(previous) if previous != *fwd => {
+                let (key, frame) = register_udp(fwd);
+                let (undo_key, undo_frame) = register_udp(&previous);
+                adds.push((key, frame, Some((undo_key, undo_frame))));
+            }
+            _ => {}
+        }
+    }
+    for domain in &new.domains {
+        match old.domain_forward(domain.kind, &domain.domain) {
+            None => {
+                let (key, frame) = register_domain(domain);
+                adds.push((
+                    key,
+                    frame,
+                    Some((
+                        AckKey::Unregister(domain.kind, 0, domain.domain.clone()),
+                        Frame::UnregisterForward {
+                            kind: domain.kind,
+                            remote_port: 0,
+                            domain: domain.domain.clone(),
+                        },
+                    )),
+                ));
+            }
+            Some(previous) if previous != *domain => {
+                let (key, frame) = register_domain(domain);
+                let (undo_key, undo_frame) = register_domain(&previous);
+                adds.push((key, frame, Some((undo_key, undo_frame))));
+            }
+            _ => {}
+        }
+    }
+
+    for (key, frame, undo_op) in adds {
+        match request_ack(sink, waiters, key, frame).await {
+            Ok(()) => {
+                applied += 1;
+                if let Some(op) = undo_op {
+                    undo.push(op);
+                }
+            }
+            Err(message) => {
+                // Roll back everything applied so far; the old
+                // rules remain authoritative.
+                for (undo_key, undo_frame) in undo.into_iter().rev() {
+                    let _ = request_ack(sink, waiters, undo_key, undo_frame).await;
+                }
+                return Err(format!(
+                    "registration rejected ({}); previous rules kept",
+                    sanitize_for_log(&message)
+                ));
+            }
+        }
+    }
+
+    // Removes (server-side unregister is idempotent; a failure
+    // here is reported but does not roll back the adds — the
+    // stale forward dies with the session or the next reload).
+    let mut remove_warnings = Vec::new();
+    let mut removes: Vec<(AckKey, Frame)> = Vec::new();
+    for fwd in &old.tcp {
+        if new.tcp_forward(fwd.remote_port).is_none() {
+            removes.push((
+                AckKey::Unregister(ForwardKind::Tcp, fwd.remote_port, String::new()),
+                Frame::UnregisterForward {
+                    kind: ForwardKind::Tcp,
+                    remote_port: fwd.remote_port,
+                    domain: String::new(),
+                },
+            ));
+        }
+    }
+    for fwd in &old.udp {
+        if new.udp_forward(fwd.remote_port).is_none() {
+            removes.push((
+                AckKey::Unregister(ForwardKind::Udp, fwd.remote_port, String::new()),
+                Frame::UnregisterForward {
+                    kind: ForwardKind::Udp,
+                    remote_port: fwd.remote_port,
+                    domain: String::new(),
+                },
+            ));
+        }
+    }
+    for domain in &old.domains {
+        if new.domain_forward(domain.kind, &domain.domain).is_none() {
+            removes.push((
+                AckKey::Unregister(domain.kind, 0, domain.domain.clone()),
+                Frame::UnregisterForward {
+                    kind: domain.kind,
+                    remote_port: 0,
+                    domain: domain.domain.clone(),
+                },
+            ));
+        }
+    }
+    for (key, frame) in removes {
+        match request_ack(sink, waiters, key, frame).await {
+            Ok(()) => applied += 1,
+            Err(message) => remove_warnings.push(message),
+        }
+    }
+
+    // Commit locally only after the server accepted the adds.
+    *shared.rules.lock().unwrap() = new.clone();
+    shared.limiters.set_rate(new.rate_limit_bps);
+    if remove_warnings.is_empty() {
+        Ok(format!("{} change(s) applied", applied))
+    } else {
+        Ok(format!(
+            "{} change(s) applied; {} removal(s) not confirmed ({})",
+            applied,
+            remove_warnings.len(),
+            sanitize_for_log(&remove_warnings[0])
+        ))
+    }
+}
+
+/// One client hot-reload attempt: parse + baseline + validate,
+/// then diff-apply. Any failure keeps the previous rules.
+async fn reload_client_config(
+    shared: &Arc<SharedClient>,
+    baseline: &ReloadBaseline,
+    path: &Path,
+) -> Result<String, String> {
+    let cfg = FileConfig::load(path).map_err(|e| e.to_string())?;
+    baseline.check_file(&cfg).map_err(|e| e.to_string())?;
+    let new_rules = rules_from_file(&cfg).map_err(|e| e.to_string())?;
+    let old_rules = shared.rules.lock().unwrap().clone();
+    if old_rules == new_rules {
+        return Ok("no forwarding-rule changes".to_string());
+    }
+    let session = shared.session.lock().unwrap().clone();
+    match session {
+        Some((sink, waiters)) => {
+            apply_rules_diff(shared, &sink, &waiters, &old_rules, &new_rules).await
+        }
+        None => {
+            *shared.rules.lock().unwrap() = new_rules.clone();
+            shared.limiters.set_rate(new_rules.rate_limit_bps);
+            Ok("rules updated; will apply on next connect".to_string())
+        }
+    }
+}
+
+/// Poll the config file once a second (content hash) and reload
+/// forwarding rules on change. Failures are logged + reported and
+/// not retried until the file changes again.
+async fn watch_client_config(
+    shared: Arc<SharedClient>,
+    baseline: ReloadBaseline,
+    path: PathBuf,
+    status: Option<mpsc::Sender<ClientEvent>>,
+) {
+    fn file_hash(path: &Path) -> Option<[u8; 32]> {
+        std::fs::read(path).ok().map(|bytes| {
+            let mut h = Sha256::new();
+            h.update(&bytes);
+            h.finalize().into()
+        })
+    }
+    let mut last = file_hash(&path);
+    loop {
+        sleep(Duration::from_secs(1)).await;
+        let current = file_hash(&path);
+        if current != last {
+            last = current;
+            if current.is_none() {
+                tracing::warn!(
+                    "config file {} disappeared; keeping current rules",
+                    path.display()
+                );
+                continue;
+            }
+            match reload_client_config(&shared, &baseline, &path).await {
+                Ok(summary) => {
+                    tracing::info!("config reloaded from {}: {}", path.display(), summary);
+                    report_status(
+                        &status,
+                        ClientEvent::ConfigReloaded {
+                            ok: true,
+                            message: summary,
+                        },
+                    );
+                }
+                Err(message) => {
+                    tracing::error!(
+                        "config reload from {} failed, keeping previous rules: {}",
+                        path.display(),
+                        message
+                    );
+                    report_status(&status, ClientEvent::ConfigReloaded { ok: false, message });
+                }
+            }
+        }
+    }
+}
+
 /// The main frame loop. Returns `Some(message)` on a session-fatal
 /// error, `None` on a clean server close.
 #[allow(clippy::too_many_arguments)]
@@ -984,7 +1979,9 @@ async fn dispatch_loop(
     list_sem: &Arc<Semaphore>,
     dial_sem: &Arc<Semaphore>,
     desktop_service: &Arc<DesktopService>,
-    forward_map: &HashMap<u16, Forward>,
+    shared: &Arc<SharedClient>,
+    ack_waiters: &AckWaiters,
+    udp_sessions: &UdpSessions,
 ) -> Option<String> {
     let mut last_frame = Instant::now();
     loop {
@@ -1012,77 +2009,94 @@ async fn dispatch_loop(
                 stream_id,
                 remote_port,
             } => {
-                let fwd = match forward_map.get(&remote_port) {
-                    Some(f) => f.clone(),
-                    None => {
-                        tracing::info!(
-                            "server asked for unknown remote port {}; refusing stream {}",
-                            remote_port,
-                            stream_id
-                        );
-                        send_ctrl_best_effort(sink, Frame::StreamClose { stream_id }).await;
-                        continue;
-                    }
-                };
-                let (tx, rx) = mpsc::channel::<StreamMsg>(STREAM_QUEUE_CAP);
-                // Decide under the lock, act after dropping it: holding
-                // the guard across an await would make the whole client
-                // future !Send (the GUI spawns it).
-                enum OpenDecision {
-                    Duplicate,
-                    CapReached,
-                    Inserted,
-                }
-                let decision = {
-                    let mut reg = registry.lock().unwrap();
-                    if reg.contains_key(&stream_id) {
-                        // Duplicate id (audit L3): refuse the new
-                        // stream without touching the existing one.
-                        // Sending StreamClose would kill the original
-                        // on the server side, so just log and drop.
-                        OpenDecision::Duplicate
-                    } else if reg.len() >= MAX_STREAMS {
-                        OpenDecision::CapReached
+                let fwd = shared.rules.lock().unwrap().tcp_forward(remote_port);
+                handle_open_stream(
+                    stream_id,
+                    fwd,
+                    format!("tcp:{}", remote_port),
+                    registry,
+                    sink,
+                    dial_sem,
+                    tasks,
+                    &shared.limiters,
+                )
+                .await;
+            }
+            Frame::OpenDomainStream {
+                stream_id,
+                kind,
+                domain,
+            } => {
+                // Only domains this client claimed (current rules)
+                // are served; anything else is refused, so a
+                // confused/compromised server cannot make the
+                // client dial arbitrary local services by name.
+                let fwd = shared
+                    .rules
+                    .lock()
+                    .unwrap()
+                    .domain_forward(kind, &domain)
+                    .map(|d| Forward {
+                        remote_port: 0,
+                        local_host: d.local_host,
+                        local_port: d.local_port,
+                    });
+                handle_open_stream(
+                    stream_id,
+                    fwd,
+                    format!("{}:{}", kind.as_str(), sanitize_for_log(&domain)),
+                    registry,
+                    sink,
+                    dial_sem,
+                    tasks,
+                    &shared.limiters,
+                )
+                .await;
+            }
+            Frame::UdpPacket {
+                session_id,
+                remote_port,
+                data,
+            } => {
+                handle_udp_packet(
+                    session_id,
+                    remote_port,
+                    data,
+                    shared,
+                    udp_sessions,
+                    sink,
+                    tasks,
+                )
+                .await;
+            }
+            Frame::UdpSessionClose { session_id } => {
+                close_udp_session(udp_sessions, session_id);
+            }
+            Frame::ForwardRemoved {
+                kind,
+                remote_port,
+                domain,
+                message,
+            } => {
+                tracing::warn!(
+                    "server removed {} forward {}: {}",
+                    kind.as_str(),
+                    if kind.is_domain() {
+                        sanitize_for_log(&domain)
                     } else {
-                        reg.insert(
-                            stream_id,
-                            StreamHandle {
-                                tx,
-                                state: Arc::new(Mutex::new(StreamState::default())),
-                                reader_abort: Arc::new(Mutex::new(None)),
-                                writer_abort: Arc::new(Mutex::new(None)),
-                            },
-                        );
-                        OpenDecision::Inserted
-                    }
-                };
-                match decision {
-                    OpenDecision::Duplicate => {
-                        tracing::warn!(
-                            "duplicate OpenStream id {}; ignoring the new stream",
-                            stream_id
-                        );
-                    }
-                    OpenDecision::CapReached => {
-                        tracing::warn!(
-                            "stream cap {} reached; refusing stream {}",
-                            MAX_STREAMS,
-                            stream_id
-                        );
-                        send_ctrl_best_effort(sink, Frame::StreamClose { stream_id }).await;
-                    }
-                    OpenDecision::Inserted => {
-                        tasks.spawn(dial_stream(
-                            stream_id,
-                            fwd,
-                            registry.clone(),
-                            sink.clone(),
-                            dial_sem.clone(),
-                            tasks.clone(),
-                            rx,
-                        ));
-                    }
-                }
+                        remote_port.to_string()
+                    },
+                    sanitize_for_log(&message)
+                );
+                report_status(
+                    status,
+                    ClientEvent::ForwardRemoved {
+                        kind,
+                        remote_port,
+                        domain,
+                        message,
+                    },
+                );
             }
             Frame::StreamData { stream_id, data } => {
                 let tx = {
@@ -1095,21 +2109,37 @@ async fn dispatch_loop(
                     // control channel) instead of killing a healthy
                     // bulk stream; only a local service stuck past
                     // RELAY_WAIT loses its stream (audit C1 bounds
-                    // still hold: queues never grow).
-                    match timeout(RELAY_WAIT, tx.send(StreamMsg::Data(data))).await {
-                        Ok(Ok(())) => {}
-                        Ok(Err(_)) => {
-                            hard_close_stream(registry, stream_id);
-                        }
-                        Err(_) => {
-                            tracing::warn!(
-                                "stream {} local writer stuck; closing stream",
-                                stream_id
-                            );
-                            hard_close_stream(registry, stream_id);
-                            send_ctrl_best_effort(sink, Frame::StreamClose { stream_id }).await;
+                    // still hold: queues never grow). Split into
+                    // 8 KiB messages when self-rate-limited, for
+                    // the same queue-slot turnover reason as the
+                    // server side.
+                    let chunk_size = if shared.limiters.to_client.is_limited() {
+                        8192
+                    } else {
+                        usize::MAX
+                    };
+                    let mut failed = false;
+                    for chunk in data.chunks(chunk_size) {
+                        match timeout(RELAY_WAIT, tx.send(StreamMsg::Data(chunk.to_vec()))).await {
+                            Ok(Ok(())) => {}
+                            Ok(Err(_)) => {
+                                hard_close_stream(registry, stream_id);
+                                failed = true;
+                                break;
+                            }
+                            Err(_) => {
+                                tracing::warn!(
+                                    "stream {} local writer stuck; closing stream",
+                                    stream_id
+                                );
+                                hard_close_stream(registry, stream_id);
+                                send_ctrl_best_effort(sink, Frame::StreamClose { stream_id }).await;
+                                failed = true;
+                                break;
+                            }
                         }
                     }
+                    let _ = failed;
                 }
             }
             Frame::StreamCloseWrite { stream_id } => {
@@ -1367,9 +2397,7 @@ async fn dispatch_loop(
                 let temp_path: Arc<Mutex<Option<PathBuf>>> = Arc::new(Mutex::new(None));
                 let duplicate = {
                     let mut ups = uploads.lock().unwrap();
-                    if let std::collections::hash_map::Entry::Vacant(e) =
-                        ups.entry(request_id)
-                    {
+                    if let std::collections::hash_map::Entry::Vacant(e) = ups.entry(request_id) {
                         e.insert(UploadHandle {
                             tx: tx.clone(),
                             last_activity: Arc::new(Mutex::new(Instant::now())),
@@ -1474,7 +2502,9 @@ async fn dispatch_loop(
                 ok,
                 message,
             } => {
-                if ok {
+                if deliver_ack(ack_waiters, &AckKey::Tcp(remote_port), ok, &message) {
+                    // Hot-reload registration: outcome handled there.
+                } else if ok {
                     tracing::info!(
                         "forward :{} is live ({})",
                         remote_port,
@@ -1495,6 +2525,94 @@ async fn dispatch_loop(
                         remote_port,
                         sanitize_for_log(&message)
                     ));
+                }
+            }
+            Frame::UdpForwardAck {
+                remote_port,
+                ok,
+                message,
+            } => {
+                if deliver_ack(ack_waiters, &AckKey::Udp(remote_port), ok, &message) {
+                } else if ok {
+                    tracing::info!(
+                        "udp forward :{} is live ({})",
+                        remote_port,
+                        sanitize_for_log(&message)
+                    );
+                } else {
+                    report_status(
+                        status,
+                        ClientEvent::ForwardFailed {
+                            remote_port,
+                            message: message.clone(),
+                        },
+                    );
+                    return Some(format!(
+                        "udp forward :{} failed: {}",
+                        remote_port,
+                        sanitize_for_log(&message)
+                    ));
+                }
+            }
+            Frame::DomainAck {
+                kind,
+                domain,
+                ok,
+                message,
+            } => {
+                if deliver_ack(
+                    ack_waiters,
+                    &AckKey::Domain(kind, domain.clone()),
+                    ok,
+                    &message,
+                ) {
+                } else if ok {
+                    tracing::info!(
+                        "{} domain {} is live ({})",
+                        kind.as_str(),
+                        sanitize_for_log(&domain),
+                        sanitize_for_log(&message)
+                    );
+                } else {
+                    report_status(
+                        status,
+                        ClientEvent::ForwardFailed {
+                            remote_port: 0,
+                            message: message.clone(),
+                        },
+                    );
+                    return Some(format!(
+                        "{} domain {} failed: {}",
+                        kind.as_str(),
+                        sanitize_for_log(&domain),
+                        sanitize_for_log(&message)
+                    ));
+                }
+            }
+            Frame::UnregisterAck {
+                kind,
+                remote_port,
+                domain,
+                ok,
+                message,
+            } => {
+                if !deliver_ack(
+                    ack_waiters,
+                    &AckKey::Unregister(kind, remote_port, domain.clone()),
+                    ok,
+                    &message,
+                ) {
+                    tracing::info!(
+                        "unregister {} {} -> ok={} ({})",
+                        kind.as_str(),
+                        if kind.is_domain() {
+                            sanitize_for_log(&domain)
+                        } else {
+                            remote_port.to_string()
+                        },
+                        ok,
+                        sanitize_for_log(&message)
+                    );
                 }
             }
             Frame::DesktopStart {

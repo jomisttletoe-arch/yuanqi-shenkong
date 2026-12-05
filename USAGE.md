@@ -143,6 +143,19 @@ allow_privileged_ports = false  # true 才允许小于1024的远程端口 / allo
 # tls_cert_dir = "path/to/dir"   # 可选 生成身份存放目录（默认工作目录） / optional generated-identity dir (default working dir)
 # tls_names = ["YOUR-DOMAIN"]    # 可选 生成证书的额外SAN名称 / optional extra SAN names for the generated cert
 # tls_client_ca = "path/to/ca.pem" # 可选 mTLS客户端CA，开启双向认证（默认关）/ optional mTLS client CA, turns on mutual TLS (default off)
+# http_port = 8080         # 可选 HTTP域名网关端口（默认不开）/ optional HTTP domain gateway port (off by default)
+# https_port = 8443        # 可选 HTTPS域名网关端口，SNI透传（默认不开）/ optional HTTPS domain gateway port, SNI passthrough (off by default)
+# rate_limit_bps = 0       # 可选 每客户端限速字节/秒，0或不写=不限 / optional per-client rate limit, bytes/sec, 0/unset = unlimited
+# tunnel_rate_limit_bps = 0 # 可选 每隧道/域名限速字节/秒 / optional per-tunnel/domain rate limit, bytes/sec
+# dashboard = false        # 可选 只读仪表盘（默认关，只听127.0.0.1:7500）/ optional read-only dashboard (off by default, 127.0.0.1:7500)
+# dashboard_listen = "127.0.0.1:7500" # 可选 仪表盘监听地址 / optional dashboard listen address
+# dashboard_token = "YOUR-DASHBOARD-TOKEN" # 绑非回环地址时必填，至少32字符 / required for non-loopback bind, at least 32 chars
+
+# [server.client_domains]  # 可选 每客户端可声明的域名（条目含子域名）/ optional per-client claimable domains (entry covers subdomains)
+# my-laptop = ["example.com"]
+
+# [server.client_rates]    # 可选 每客户端单独限速字节/秒 / optional per-client rate overrides, bytes/sec
+# my-laptop = 1048576
 ```
 
 配置文件里有 token：在 Unix 上，如果配置文件能被组或其他用户读到，程序会大声警告；请把权限收紧到仅本人可读（`chmod 600 server.toml`）。
@@ -428,6 +441,10 @@ yuanqi-shenkong --config client.toml client
 server = "YOUR-SERVER:7000"
 token = "YOUR-SECRET-TOKEN"
 forward = ["8080:127.0.0.1:80", "2222:127.0.0.1:22"]
+# udp_forward = ["5353:127.0.0.1:53"]        # 可选 UDP转发 / optional UDP forwards
+# http_domain = ["app.example.com:127.0.0.1:8080"]  # 可选 HTTP域名（服务端须开http_port）/ optional HTTP domains (server needs http_port)
+# https_domain = ["app.example.com:127.0.0.1:8443"] # 可选 HTTPS域名（服务端须开https_port）/ optional HTTPS domains (server needs https_port)
+# rate_limit_bps = 0       # 可选 客户端自限速字节/秒，0或不写=不限 / optional client self rate limit, bytes/sec
 name = "my-laptop"        # 报给操作端的名字（默认 "client"） / announced to operators (default "client")
 file_root = "/srv/files"  # 文件访问限定目录（默认 "."） / file access confined here (default ".")
 enable_shell = false      # 远程 shell 开关（默认 false） / remote shell opt-in (default false)
@@ -450,9 +467,111 @@ The config file holds your token — never commit it to a repository and never s
 
 ### 每台客户端的资源上限 · Per-Client Resource Caps
 
-内置上限，超出的请求会被拒绝并说明原因：转发 64 条、并发流 512 条、并发 shell 8 个、并发文件传输 8 个、桌面会话 4 个。待处理的操作请求 120 秒过期。慢消费者不会让内存无限增长：转发/文件/shell 数据在队列满时暂停读取来源；中继路径队列满时关闭那一条流或传输并记日志，控制通道不受影响；桌面只保留最新一帧，旧帧直接丢弃。
+内置上限，超出的请求会被拒绝并说明原因：转发 64 条（TCP+UDP+域名合计）、并发流 512 条、并发 shell 8 个、并发文件传输 8 个、桌面会话 4 个。待处理的操作请求 120 秒过期。慢消费者不会让内存无限增长：转发/文件/shell 数据在队列满时暂停读取来源；中继路径队列满时关闭那一条流或传输并记日志，控制通道不受影响；桌面只保留最新一帧，旧帧直接丢弃。
 
-Built-in caps; requests beyond them are refused with a reason: 64 forwards, 512 concurrent streams, 8 concurrent shell runs, 8 concurrent file transfers, 4 desktop sessions. Pending operator requests expire after 120 seconds. A slow consumer cannot grow memory without bound: forward/file/shell producers pause reading their source when the queue is full; on relay paths a full queue closes that one stream or transfer and logs it, leaving the control channel unaffected; desktop keeps only the latest frame and drops stale ones.
+Built-in caps; requests beyond them are refused with a reason: 64 forwards (TCP+UDP+domains combined), 512 concurrent streams, 8 concurrent shell runs, 8 concurrent file transfers, 4 desktop sessions. Pending operator requests expire after 120 seconds. A slow consumer cannot grow memory without bound: forward/file/shell producers pause reading their source when the queue is full; on relay paths a full queue closes that one stream or transfer and logs it, leaving the control channel unaffected; desktop keeps only the latest frame and drops stale ones.
+
+## 隧道广度：UDP、域名路由、热重载、限速、仪表盘 · Tunnel Breadth: UDP, Domain Routing, Hot Reload, Rate Limits, Dashboard
+
+### UDP 转发 · UDP Forwarding
+
+客户端 `--udp-forward 远程端口:本地主机:本地端口`（可重复，本地主机可省略）把服务端的公网 UDP 端口转到本地 UDP 服务，适合 DNS、游戏、VoIP 这类 UDP 协议：
+
+Client `--udp-forward remote-port:local-host:local-port` (repeatable; local host may be omitted) forwards a public UDP port on the server to a local UDP service — for DNS, games, VoIP, and other UDP protocols:
+
+```sh
+yuanqi-shenkong client --server YOUR-SERVER:7000 --token YOUR-SECRET-TOKEN \
+  --udp-forward 5353:127.0.0.1:53
+```
+
+规则与上限（防放大/滥用，全部内置）：每个发送者地址映射一个会话，回复从公网端口原样发回；会话 60 秒无流量回收；每条转发最多 256 个会话、每台客户端最多 1024 个；单个数据报上限 32 KiB，超了直接丢；每会话每秒最多 1000 个数据报（双向合计），超了丢弃并计数。数据报永不排队：控制通道忙时宁可丢包也不积压。特权远程端口（小于 1024）默认拒绝、`[server.client_ports]` 白名单同样适用，与 TCP 转发完全一致。注意 UDP 没有连接概念：本地服务没开时数据报会被丢弃，发送方只会看到超时，这和直连 UDP 一样。
+
+Rules and caps (anti-amplification/abuse, all built in): each sender address maps to one session and replies leave from the public port; sessions reap after 60 seconds idle; at most 256 sessions per forward and 1024 per client; datagrams cap at 32 KiB (larger ones drop); at most 1000 datagrams per second per session (both directions combined), excess dropped and counted. Datagrams never queue: under load they drop rather than pile up. Privileged remote ports (below 1024) are refused by default and `[server.client_ports]` allowlists apply, exactly as for TCP. Note UDP has no connections: if the local service is down, datagrams simply drop and the sender sees a timeout, same as direct UDP.
+
+### HTTP/HTTPS 域名路由 · HTTP/HTTPS Domain Routing
+
+服务端开网关端口，客户端声明域名，多个域名共用一个公网端口、按域名分发到不同客户端/本地服务：
+
+The server opens gateway ports and clients claim domains, so many domains share one public port and dispatch to different clients/local services by name:
+
+```sh
+# 服务端 / server
+yuanqi-shenkong server --listen 0.0.0.0:7000 --token YOUR-SECRET-TOKEN \
+  --http-port 8080 --https-port 8443
+# 客户端甲 / client A
+yuanqi-shenkong client --server YOUR-SERVER:7000 --token YOUR-SECRET-TOKEN \
+  --http-domain app.example.com:127.0.0.1:8080 \
+  --https-domain app.example.com:127.0.0.1:8443
+# 客户端乙 / client B
+yuanqi-shenkong client --server YOUR-SERVER:7000 --token YOUR-SECRET-TOKEN \
+  --http-domain blog.example.com:127.0.0.1:3000
+```
+
+- HTTP 网关只读请求头里的 `Host` 来选路，请求字节原样转发给本地服务；`Host` 缺失、重复或格式坏回 `400`，请求头超过 16 KiB 回 `431`，10 秒内没发完请求头断开。未知域名回 `404`。
+- HTTPS 网关只读 TLS ClientHello 里的 SNI 选路，之后整条连接原样透传：服务端不解密、不终止 TLS、看不到明文。本地服务必须自己持有该域名证书并终止 TLS。未知 SNI、没有 SNI、ClientHello 格式坏或被拆到多个 TLS 记录里，连接直接断开（服务端没有该域名证书，无从应答）。域名大小写不敏感，末尾的点会被去掉；通配符域名不支持，请逐个声明。
+- 域名绑定规则：只有已鉴权的隧道客户端能声明，且对应网关必须已开启（没开网关声明会被明确拒绝）。先到先得：先声明者占用，后来者冲突被拒绝、且不透露占用者是谁；同一客户端重复声明同一域名视为更新本地目标。声明随会话断开自动释放。多租户时用 `[server.client_domains]` 把每台客户端能声明的域名圈死（条目 `example.com` 允许它本身和任意子域名，不允许 `badexample.com`），再配每客户端 token，防抢注。
+- 域名规格 `域名:本地主机:本地端口`，本地主机可省略（默认 127.0.0.1），IPv6 本地主机写 `域名:[::1]:端口`。
+
+- The HTTP gateway reads only the `Host` header to route, then forwards the request bytes untouched to the local service. Missing, duplicate, or malformed `Host` gets `400`; a request head over 16 KiB gets `431`; a head not finished within 10 seconds is dropped. Unknown domains get `404`.
+- The HTTPS gateway reads only the SNI in the TLS ClientHello to route, then passes the whole connection through untouched: the server never decrypts, never terminates TLS, and sees no plaintext. The local service must hold the domain's certificate and terminate TLS itself. Unknown SNI, missing SNI, a malformed ClientHello, or one fragmented across TLS records closes the connection (the server holds no certificate for that name and cannot answer). Domains are case-insensitive and a trailing dot is stripped; wildcard domains are not supported — claim each name.
+- Claim rules: only authenticated tunnel clients may claim, and the matching gateway must be enabled (claiming with the gateway off is refused with a reason). First claimant wins; a conflicting claim is rejected without revealing the owner; re-claiming your own domain updates its local target. Claims release automatically when the session ends. For multi-tenant setups, fence each client with `[server.client_domains]` (entry `example.com` allows itself and any subdomain, not `badexample.com`) plus per-client tokens to prevent squatting.
+- Domain spec is `domain:local-host:local-port`; local host may be omitted (default 127.0.0.1); write an IPv6 local host as `domain:[::1]:port`.
+
+### 配置热重载 · Config Hot Reload
+
+服务端和客户端用 `--config` 启动后，程序每秒检查配置文件内容（按内容哈希，不是看修改时间），保存即生效，不用重启、不用断开客户端：
+
+When the server or client runs with `--config`, the file content is polled every second (by content hash, not mtime) and edits take effect on save — no restart, no client disconnect:
+
+- 服务端可热改：`allow_privileged_ports`、`[server.client_ports]`、`[server.client_domains]`、`[server.client_rates]`、`rate_limit_bps`、`tunnel_rate_limit_bps`、`http_port`、`https_port`、`dashboard` / `dashboard_listen` / `dashboard_token`。新网关/仪表盘端口会先试绑，绑不上整单拒绝、旧配置继续跑。规则收紧后不再合规的已有转发/域名会被摘掉并通知客户端（会话不断，日志有记录）；规则放宽不会自动恢复已被摘掉的转发，客户端下次重连或改自己的配置时重新注册。
+- 客户端可热改：`forward`、`udp_forward`、`http_domain`、`https_domain`、`rate_limit_bps`。新增/改目标先向服务端注册并等确认，全部成功才切换本地规则；有任何一条被服务端拒绝，整单回滚（新加的注销、改过的恢复旧目标），旧转发照常工作。删除的转发最后注销。
+- 不能热改（改了整单拒绝、保留旧配置）：服务端 `listen`、`bind`、token、每客户端 token、TLS 证书相关；客户端 `server`、`token`、`name`、`file_root`、shell/files/desktop 开关、TLS 相关。这些要改请重启进程。文件里没写这些键视为没改（命令行/环境变量给的值不受影响）。
+- 全文件语义：热重载按文件当前内容整体生效。删掉 `http_port` 就是关网关，删掉限速键就是不限速，删掉转发列表就是清空转发——和重启后读同一份文件的效果一致。
+- 重载失败（TOML 写错、校验不过、端口被占、服务端拒绝）保留旧配置并在日志报错；同一份坏文件不会反复重试，改好保存后自动再试。配置文件被删掉时保持现配置并警告。
+
+- Server-reloadable: `allow_privileged_ports`, `[server.client_ports]`, `[server.client_domains]`, `[server.client_rates]`, `rate_limit_bps`, `tunnel_rate_limit_bps`, `http_port`, `https_port`, `dashboard` / `dashboard_listen` / `dashboard_token`. New gateway/dashboard listeners are pre-bound; if a bind fails the whole reload is rejected and the old configuration keeps running. Existing forwards/domains that no longer comply with tightened rules are removed and the client is notified (session stays up, logged); loosening rules does not resurrect removed forwards — they re-register on the client's next reconnect or its own config edit.
+- Client-reloadable: `forward`, `udp_forward`, `http_domain`, `https_domain`, `rate_limit_bps`. Adds and target changes register with the server and wait for confirmation first; local rules switch only when all succeed. If the server refuses any of them, the whole reload rolls back (adds unregistered, changes restored) and old forwards keep working. Removals unregister last.
+- Not reloadable (changing them rejects the whole reload, old config kept): server `listen`, `bind`, tokens, per-client tokens, TLS material; client `server`, `token`, `name`, `file_root`, shell/files/desktop switches, TLS settings. Restart the process for those. Omitting these keys from the file counts as unchanged (values from CLI/environment are unaffected).
+- Full-file semantics: a reload applies the file as it currently stands. Deleting `http_port` closes the gateway, deleting a rate key unlimits, deleting the forward list clears forwards — exactly what a restart with the same file would do.
+- A failed reload (bad TOML, failed validation, port taken, server refusal) keeps the old configuration and logs the error; the same bad file is not retried until it changes again. Deleting the config file keeps the current configuration with a warning.
+
+### 限速 · Rate Limiting
+
+令牌桶限速，单位字节/秒，`0` 或不配就是不限速（默认不限）。突发额度约为四分之一秒的速率（夹在 4 KiB 到 256 KiB 之间），短时小请求不受影响，持续大流量被压到设定速率：
+
+Token-bucket rate limiting in bytes/second; `0` or unset means unlimited (the default). The burst allowance is about a quarter-second of rate (clamped to 4 KiB..256 KiB), so short small requests pass untouched while sustained bulk is held to the configured rate:
+
+- 服务端 `--rate-limit-bps N`：每台客户端一个上限（双向各一个桶）；`--tunnel-rate-limit-bps N`：每条 TCP/UDP 转发、每个域名一个上限；`[server.client_rates]` 给单台客户端单独定额（覆盖 `--rate-limit-bps`）。配置键同名：`rate_limit_bps`、`tunnel_rate_limit_bps`。
+- 客户端 `--rate-limit-bps N`（配置键同名）：客户端自限，服务端限速与客户端自限同时生效、取更严的那个效果。
+- 只限隧道数据（TCP 转发、UDP 数据报、域名流量）。控制帧、保活 Ping、远程 shell/文件/桌面不限速——限速再狠，控制通道和远程控制都不受影响。
+- TCP 超速表现为变慢（背压），数据不丢；UDP 超速数据报直接丢弃并计数（和 UDP 本性一致，应用层自己重传）。热重载改限速对已连接客户端和已有隧道立即生效。
+
+- Server `--rate-limit-bps N` caps each client (one bucket per direction); `--tunnel-rate-limit-bps N` caps each TCP/UDP forward and each domain; `[server.client_rates]` overrides the per-client cap for named clients. Config keys share the names: `rate_limit_bps`, `tunnel_rate_limit_bps`.
+- Client `--rate-limit-bps N` (same config key) self-limits; server and client limits compose, the stricter one wins in effect.
+- Only tunnel data is limited (TCP forwards, UDP datagrams, domain traffic). Control frames, keepalive pings, and remote shell/file/desktop are never limited — however tight the limit, the control channel and remote control stay responsive.
+- Excess TCP slows down (backpressure) without loss; excess UDP datagrams drop and are counted (matching UDP semantics; the application retransmits). Hot-reloading a limit retunes connected clients and live tunnels immediately.
+
+### 仪表盘 · Dashboard
+
+服务端 `--dashboard` 开启只读状态页，默认关、默认只听回环：
+
+Server `--dashboard` enables a read-only status page, off by default and loopback-only by default:
+
+```sh
+yuanqi-shenkong server --listen 0.0.0.0:7000 --token YOUR-SECRET-TOKEN --dashboard
+# 打开 http://127.0.0.1:7500/ 看页面，/api/status 是 JSON 快照
+# Open http://127.0.0.1:7500/ for the page; /api/status is the JSON snapshot
+```
+
+- 页面和 JSON 显示：版本、运行时长、控制监听地址、网关端口、是否要求 mTLS、每台客户端的名字/对端地址/转发与域名/活跃流与 UDP 会话数/UDP 丢弃数/限速/流量，以及总流量。5 秒自动刷新。只读：只有 GET，其他方法回 405；改不了任何配置。
+- `--dashboard-listen 地址` 改监听地址。绑非回环地址（如 `0.0.0.0:7500`）必须同时设 `--dashboard-token`（至少 32 字符），否则启动/热重载直接拒绝——远程访问默认关，开了必须鉴权。设了 token 后，回环访问也要带请求头 `Authorization: Bearer <token>` 或 `X-Dashboard-Token: <token>`，没带或带错回 401。浏览器直接打开页面时没法带头，远程查看请用能带头的工具（如 `curl -H "Authorization: Bearer <token>"`）或 SSH 端口转发到回环再看。
+- 快照里没有 token、私钥、文件路径。仪表盘是明文 HTTP：远程暴露时 token 和拓扑信息在网络上是明文，务必配合防火墙/VPN/SSH 转发，别直接裸奔公网。
+- 配置键：`dashboard = true`、`dashboard_listen`、`dashboard_token`，三者都可热重载。
+
+- The page and JSON show: version, uptime, control listen address, gateway ports, whether mTLS is required, each client's name/peer/forwards and domains/active streams and UDP sessions/UDP drop count/rate limit/traffic, and total traffic. Auto-refresh every 5 seconds. Read-only: GET only, other methods get 405; nothing can be changed through it.
+- `--dashboard-listen ADDRESS` changes the bind address. Binding a non-loopback address (e.g. `0.0.0.0:7500`) requires `--dashboard-token` (at least 32 characters) or startup/reload refuses outright — remote access is off by default and authenticated when on. Once a token is set, even loopback requests must send `Authorization: Bearer <token>` or `X-Dashboard-Token: <token>`; missing or wrong tokens get 401. A browser cannot attach headers by just opening the page, so for remote viewing use a header-capable tool (e.g. `curl -H "Authorization: Bearer <token>"`) or SSH-forward to loopback first.
+- The snapshot contains no tokens, private keys, or filesystem paths. The dashboard is plain HTTP: exposed remotely, the token and topology cross the network in plaintext — put it behind a firewall/VPN/SSH forward, never bare on the public internet.
+- Config keys: `dashboard = true`, `dashboard_listen`, `dashboard_token`; all three hot-reload.
 
 ## 操作端 · Operator Usage
 
@@ -632,11 +751,11 @@ The GUI has two separate token fields: **Client token** (used when this machine 
 
 1. 在左侧“连接”卡填 Server（`host:port`，如 `YOUR-SERVER:7000`）、Operator token 和 Client token。Operator token 用于控制别的机器，Client token 用于本机被连接；两个 token 必须不同。点连接操作端按钮后，顶部状态药丸会显示连接结果；服务端没配置操作端 token、或这里填的是客户端 token，都会被拒绝并在界面上显示错误。
 2. 左侧 **Clients** 列表会显示当前已连接的客户端，点一个选中它，后面的 Shell / Files / Desktop 都作用在选中的这台上。目标客户端没开启对应功能（shell / files / desktop）时，请求会被拒绝并在界面上说明原因。
-3. **启动本机客户端 Start client** 把本机也作为客户端连上去：用 Client token 登录，按左侧 Forwards 卡转发端口（格式与命令行 `--forward` 相同；改完转发后重启本机客户端生效）。本机是否允许别人远程 shell / 传文件 / 看屏幕，由“本机客户端”卡里三个默认关闭的开关决定（shell、files、desktop，与命令行的 `--enable-shell` / `--enable-files` / `--desktop` 对应），开启时会显示提醒。这样同一台机器既能当操作端看别人，也能被别人连。
+3. **启动本机客户端 Start client** 把本机也作为客户端连上去：用 Client token 登录，按左侧 Forwards 卡转发：卡片里四组列表都在明面上——TCP 转发、UDP 转发（格式与命令行 `--forward` / `--udp-forward` 相同）、HTTP 域名、HTTPS 域名（`域名:本机地址:本机端口`，需服务端先开网关端口），外加客户端自限速输入（字节/秒，空或 0 不限）；改完后重启本机客户端生效。卡片下方有仪表盘提示：仪表盘在服务端用 `--dashboard` 开启，默认 http://127.0.0.1:7500 只读查看。本机是否允许别人远程 shell / 传文件 / 看屏幕，由“本机客户端”卡里三个默认关闭的开关决定（shell、files、desktop，与命令行的 `--enable-shell` / `--enable-files` / `--desktop` 对应），开启时会显示提醒。这样同一台机器既能当操作端看别人，也能被别人连。
 
 1. In the Connection card on the left, enter the Server (`host:port`, e.g. `YOUR-SERVER:7000`), Operator token, and Client token. The operator token controls other machines; the client token is for this machine being connected to; they must differ. After connecting as operator, the header status pills show the result. If the server has no operator token configured, or you entered the client token here, the connection is rejected and the error is shown in the UI.
 2. The **Clients** list on the left shows the currently connected clients; click one to select it. Shell / Files / Desktop then act on the selected machine. If the target client has not enabled the matching feature (shell / files / desktop), the request is refused with the reason shown in the UI.
-3. **Start client** also connects this machine as a tunnel client: it logs in with the Client token and forwards the ports in the Forwards card on the left (same format as the CLI `--forward`; restart this-machine client after changing forwards). Whether others may run shell commands, transfer files, or watch this machine's screen is controlled by three switches in the This machine card — shell, files, desktop, matching the CLI's `--enable-shell` / `--enable-files` / `--desktop` — all off by default, with a warning shown when enabled. One machine can thus operate others and be operated at the same time.
+3. **Start client** also connects this machine as a tunnel client: it logs in with the Client token and forwards what the Forwards card on the left lists — all four lists are up front: TCP forwards and UDP forwards (same format as CLI `--forward` / `--udp-forward`), HTTP domains and HTTPS domains (`domain:local-host:local-port`, server gateway must be enabled), plus a client self rate-limit field (bytes/second, empty or 0 = unlimited); restart this-machine client after changing them. A hint under the card notes the dashboard: enabled server-side with `--dashboard`, read-only at http://127.0.0.1:7500 by default. Whether others may run shell commands, transfer files, or watch this machine's screen is controlled by three switches in the This machine card — shell, files, desktop, matching the CLI's `--enable-shell` / `--enable-files` / `--desktop` — all off by default, with a warning shown when enabled. One machine can thus operate others and be operated at the same time.
 
 ### TLS 状态与首次连接确认 · TLS Status and First-Connection Confirmation
 
@@ -675,6 +794,10 @@ operator_token = "YOUR-OPERATOR-TOKEN" # Operator token，至少32字符 / opera
 client_name = "gui-client"
 file_root = "."
 forwards = ["8080:127.0.0.1:80"]
+udp_forwards = []
+http_domains = []
+https_domains = []
+rate_limit_bps = ""
 shell_enabled = false
 files_enabled = false
 desktop_enabled = false
@@ -726,7 +849,7 @@ The Connect screen has separate **client-token** and **operator-token** fields. 
 连接页有一张 TLS 卡，显示 TLS 状态和服务端证书完整指纹，可以填预期指纹（填了必须精确匹配），已保存的指纹旁有忘记按钮。卡里还有 mTLS 客户端证书：服务端开启双向 TLS 时，点「导入客户端证书（.p12）」用系统文件选择器选证书文件并输入文件密码（没有密码留空）；PEM 证书先在电脑上转成 .p12：`openssl pkcs12 -export -inkey client-key.pem -in client-cert.pem -out client.p12`。导入后私钥只存在本机系统密钥库里、不可导出，文件密码不保存；卡里会显示证书主体、指纹和到期时间，连接成功后显示服务器是否已验证这张证书。「清除客户端证书」可随时移除。证书是第二重身份，令牌仍然必填。导入走系统文件选择器，不需要任何新权限。首次连接自签名服务端时弹确认框：与服务端启动日志里的指纹逐字核对一致才确认，确认后保存 pin 并重新发起带 pin 校验的连接，token 只在这条连接上发送。指纹与已保存 pin 不一致时只弹警告、只能关闭，没有「仍然连接」；确认服务端正常轮换证书后，用忘记按钮删旧 pin 再重连确认。系统 CA 校验和主机名校验都通过（公开 CA 证书）时自动连接、不弹窗；私有 CA 证书则用预期指纹或首次确认 pin。隧道客户端和操作端共用这套 TLS 设置与 pin；旧版明文服务端连不上新版应用，新版应用也连不上旧版服务端，升级要一起升。
 
 
-- **连接**：填服务端地址、双令牌、客户端名字和转发列表（`远程端口:本地主机:本地端口`，一行一条），设置远程终端/文件开关，点大按钮连接或断开；状态、错误和有界日志都在本页可见。
+- **连接**：填服务端地址、双令牌、客户端名字、TCP 转发列表（`远程端口:本地主机:本地端口`，一行一条）、UDP 转发列表（同格式）和域名路由列表（`http 域名:本地主机:本地端口` 或 `https 域名:本地主机:本地端口`，一行一条，服务端须先开网关端口），设置远程终端/文件开关，点大按钮连接或断开；状态、错误和有界日志都在本页可见。域名被拒（已被占用、不在白名单、网关没开）会在日志和错误提示里写明。
 - **设备**：列出当前连在服务端上的客户端，点一台选中它，再一键进入终端、文件或桌面。
 - **终端**：在选中客户端上执行命令，可选 shell（`auto` / `sh` / `cmd` / `powershell`），stdout/stderr 流式显示，带退出码；目标未开启 shell 时明确显示拒绝原因。
 - **文件**：列选中客户端目录（相对其文件根目录），下载文件（大小 + SHA-256 校验），用系统文件选择器上传；目标未开启文件访问时明确拒绝。
@@ -734,7 +857,7 @@ The Connect screen has separate **client-token** and **operator-token** fields. 
 
 The Connect tab has a TLS card showing TLS status and the server certificate's full fingerprint, with an expected-fingerprint field (if set, it must match exactly) and a forget button next to the saved fingerprint. The card also holds the mTLS client certificate: when the server has mutual TLS on, tap "import client certificate (.p12)", pick the file in the system file picker, and enter its password (leave empty if it has none). Convert a PEM pair to .p12 on a computer first: `openssl pkcs12 -export -inkey client-key.pem -in client-cert.pem -out client.p12`. After import the private key lives only in the device system key store, non-exportable, and the file password is not stored; the card shows the certificate subject, fingerprint, and expiry, and after connecting whether the server verified it. "Clear client certificate" removes it at any time. The certificate is a second factor; the token is still required. Import uses the system file picker and needs no new permission. First connection to a self-signed server pops a confirmation dialog: compare the fingerprint character by character with the server's startup log and confirm only on an exact match; confirming stores the pin and reconnects with pin verification, and the token is sent only on that connection. A mismatch against the saved pin shows a warning that can only be closed — no "connect anyway"; after confirming a legitimate server certificate rotation, forget the old pin and reconnect to re-confirm. When system-CA and hostname verification both pass (a public-CA certificate), it connects automatically with no dialog; for a private-CA certificate, use the expected fingerprint or first-use pin confirmation. The tunnel client and operator share these TLS settings and pins; an old plaintext server cannot talk to the new app, nor the new app to an old server — upgrade together.
 
-- **Connect**: enter the server address, both tokens, client name, and forwards (`remote-port:local-host:local-port`, one per line); set the remote-terminal/files switches; use the large connect/disconnect button. Status, errors, and a bounded log stay visible on this screen.
+- **Connect**: enter the server address, both tokens, client name, TCP forwards (`remote-port:local-host:local-port`, one per line), UDP forwards (same format), and domain routes (`http domain:local-host:local-port` or `https domain:local-host:local-port`, one per line; the server gateway must be enabled); set the remote-terminal/files switches; use the large connect/disconnect button. Status, errors, and a bounded log stay visible on this screen. A refused domain (already claimed, not allowlisted, gateway off) is explained in the log and error line.
 - **Devices**: list clients currently connected to the server, tap one to select it, then jump to Terminal, Files, or Desktop in one tap.
 - **Terminal**: run a command on the selected client with shell choice (`auto` / `sh` / `cmd` / `powershell`), streamed stdout/stderr, and exit code; a target without shell enabled shows the refusal reason.
 - **Files**: list a selected client's directory relative to its file root, download with size + SHA-256 verification, and upload through the system file picker; a target without file access enabled is refused explicitly.

@@ -38,11 +38,12 @@ use yuanqi_shenkong::{client, config, desktop, operator, server, tls};
 
 use anyhow::{Context, Result};
 use clap::{Args, Parser, Subcommand};
-use yuanqi_shenkong::config::{FileConfig, Forward};
 use std::collections::HashSet;
-use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
 use std::io::IsTerminal;
+use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
 use std::path::PathBuf;
+use yuanqi_shenkong::config::{DomainForward, FileConfig, Forward};
+use yuanqi_shenkong::protocol::ForwardKind;
 
 /// TLS trust flags shared by the client and every operator
 /// subcommand. With none of them, the server certificate is
@@ -143,6 +144,37 @@ enum Command {
         /// Omit to keep mTLS off (no client certificate requested).
         #[arg(long = "tls-client-ca")]
         tls_client_ca: Option<PathBuf>,
+        /// HTTP domain gateway port: clients claim domains
+        /// (--http-domain) and the gateway routes by Host header.
+        /// Off unless set.
+        #[arg(long = "http-port")]
+        http_port: Option<u16>,
+        /// HTTPS domain gateway port: routes by TLS SNI and passes
+        /// the connection through untouched (never decrypted; the
+        /// local service terminates TLS). Off unless set.
+        #[arg(long = "https-port")]
+        https_port: Option<u16>,
+        /// Per-client bandwidth limit, bytes/second per direction,
+        /// tunnel data only (control frames are never limited).
+        /// Default unlimited.
+        #[arg(long = "rate-limit-bps")]
+        rate_limit_bps: Option<u64>,
+        /// Per-forward/domain bandwidth limit, bytes/second per
+        /// direction. Default unlimited.
+        #[arg(long = "tunnel-rate-limit-bps")]
+        tunnel_rate_limit_bps: Option<u64>,
+        /// Enable the read-only status dashboard (default bind
+        /// 127.0.0.1:7500; see --dashboard-listen/--dashboard-token).
+        #[arg(long)]
+        dashboard: bool,
+        /// Dashboard bind address, host:port. A non-loopback bind
+        /// requires --dashboard-token.
+        #[arg(long = "dashboard-listen")]
+        dashboard_listen: Option<String>,
+        /// Dashboard access token (at least 32 characters).
+        /// Required for non-loopback binds; enforced whenever set.
+        #[arg(long = "dashboard-token")]
+        dashboard_token: Option<String>,
     },
     /// Run as the client inside the LAN: connect out and forward ports.
     Client {
@@ -157,6 +189,25 @@ enum Command {
         /// (or remote-port:local-port, local host defaults to 127.0.0.1).
         #[arg(long)]
         forward: Vec<String>,
+        /// UDP forward spec, repeatable: remote-port:local-host:local-port
+        /// (or remote-port:local-port). Same allowlist/privileged
+        /// rules as TCP forwards on the server.
+        #[arg(long = "udp-forward")]
+        udp_forward: Vec<String>,
+        /// HTTP domain route, repeatable:
+        /// domain:local-host:local-port (or domain:local-port).
+        /// Needs --http-port on the server.
+        #[arg(long = "http-domain")]
+        http_domain: Vec<String>,
+        /// HTTPS domain route (SNI passthrough), repeatable:
+        /// domain:local-host:local-port. Needs --https-port on
+        /// the server; the local service terminates TLS.
+        #[arg(long = "https-domain")]
+        https_domain: Vec<String>,
+        /// Self-imposed bandwidth limit, bytes/second per
+        /// direction, tunnel data only. Default unlimited.
+        #[arg(long = "rate-limit-bps")]
+        rate_limit_bps: Option<u64>,
         /// Display name this client announces to operators (default "client").
         #[arg(long)]
         name: Option<String>,
@@ -438,9 +489,7 @@ fn cli_trust_prompt() -> tls::TrustPrompt {
         .ok()
         .flatten();
         match answer {
-            Some(line) if line.trim().eq_ignore_ascii_case("yes") => {
-                tls::TrustDecision::Trust
-            }
+            Some(line) if line.trim().eq_ignore_ascii_case("yes") => tls::TrustDecision::Trust,
             _ => tls::TrustDecision::Reject,
         }
     })
@@ -563,6 +612,13 @@ async fn main() -> Result<()> {
             tls_cert_dir,
             tls_name,
             tls_client_ca,
+            http_port,
+            https_port,
+            rate_limit_bps,
+            tunnel_rate_limit_bps,
+            dashboard,
+            dashboard_listen,
+            dashboard_token,
         } => {
             let srv = file_cfg.as_ref().and_then(|c| c.server.as_ref());
             let listen = listen
@@ -615,6 +671,19 @@ async fn main() -> Result<()> {
                 client_ca: tls_client_ca
                     .or_else(|| srv.and_then(|s| s.tls_client_ca.clone()).map(PathBuf::from)),
             };
+            let dashboard_opts = server::dashboard_from_parts(
+                if dashboard {
+                    Some(true)
+                } else {
+                    srv.and_then(|s| s.dashboard)
+                },
+                dashboard_listen
+                    .as_deref()
+                    .or_else(|| srv.and_then(|s| s.dashboard_listen.as_deref())),
+                dashboard_token
+                    .clone()
+                    .or_else(|| srv.and_then(|s| s.dashboard_token.clone())),
+            )?;
             tracing::info!("元启深空 server starting");
             server::run_server(server::ServerOptions {
                 listen: listen_addr,
@@ -625,6 +694,18 @@ async fn main() -> Result<()> {
                 client_tokens,
                 client_ports,
                 tls: tls_options,
+                client_domains: srv.map(|s| s.client_domains.clone()).unwrap_or_default(),
+                http_port: http_port.or_else(|| srv.and_then(|s| s.http_port)),
+                https_port: https_port.or_else(|| srv.and_then(|s| s.https_port)),
+                rate_limit_bps: rate_limit_bps
+                    .or_else(|| srv.and_then(|s| s.rate_limit_bps))
+                    .unwrap_or(0),
+                tunnel_rate_limit_bps: tunnel_rate_limit_bps
+                    .or_else(|| srv.and_then(|s| s.tunnel_rate_limit_bps))
+                    .unwrap_or(0),
+                client_rates: srv.map(|s| s.client_rates.clone()).unwrap_or_default(),
+                dashboard: dashboard_opts,
+                config_path: cli.config.clone(),
             })
             .await
         }
@@ -632,6 +713,10 @@ async fn main() -> Result<()> {
             server,
             token,
             forward,
+            udp_forward,
+            http_domain,
+            https_domain,
+            rate_limit_bps,
             name,
             file_root,
             desktop,
@@ -662,13 +747,42 @@ async fn main() -> Result<()> {
             for spec in &specs {
                 let fwd = Forward::parse(spec)?;
                 if !seen_remote_ports.insert(fwd.remote_port) {
-                    anyhow::bail!(
-                        "duplicate remote port {} in forward specs",
-                        fwd.remote_port
-                    );
+                    anyhow::bail!("duplicate remote port {} in forward specs", fwd.remote_port);
                 }
                 forwards.push(fwd);
             }
+            let mut udp_specs = udp_forward;
+            if udp_specs.is_empty() {
+                if let Some(f) = cli_cfg.and_then(|c| c.udp_forward.clone()) {
+                    udp_specs = f;
+                }
+            }
+            let mut udp_forwards = Vec::new();
+            for spec in &udp_specs {
+                udp_forwards.push(Forward::parse(spec)?);
+            }
+            let mut http_specs = http_domain;
+            if http_specs.is_empty() {
+                if let Some(f) = cli_cfg.and_then(|c| c.http_domain.clone()) {
+                    http_specs = f;
+                }
+            }
+            let mut https_specs = https_domain;
+            if https_specs.is_empty() {
+                if let Some(f) = cli_cfg.and_then(|c| c.https_domain.clone()) {
+                    https_specs = f;
+                }
+            }
+            let mut domains = Vec::new();
+            for spec in &http_specs {
+                domains.push(DomainForward::parse(spec, ForwardKind::HttpDomain)?);
+            }
+            for spec in &https_specs {
+                domains.push(DomainForward::parse(spec, ForwardKind::HttpsDomain)?);
+            }
+            let rate_limit_bps = rate_limit_bps
+                .or_else(|| cli_cfg.and_then(|c| c.rate_limit_bps))
+                .unwrap_or(0);
             let name = name
                 .or_else(|| cli_cfg.and_then(|c| c.name.clone()))
                 .unwrap_or_else(|| "client".to_string());
@@ -686,13 +800,15 @@ async fn main() -> Result<()> {
                 let fmt = desktop_format
                     .or_else(|| cli_cfg.and_then(|c| c.desktop_format.clone()))
                     .unwrap_or_else(|| "jpeg".to_string());
-                let format = desktop::DesktopFormat::parse(&fmt)
-                    .ok_or_else(|| anyhow::anyhow!("bad --desktop-format {:?}: use jpeg or png", fmt))?;
+                let format = desktop::DesktopFormat::parse(&fmt).ok_or_else(|| {
+                    anyhow::anyhow!("bad --desktop-format {:?}: use jpeg or png", fmt)
+                })?;
                 Some(desktop::DesktopConfig::new(fps, quality, format))
             } else {
                 None
             };
-            if name.is_empty() || name.chars().count() > 128 || name.chars().any(|c| c.is_control()) {
+            if name.is_empty() || name.chars().count() > 128 || name.chars().any(|c| c.is_control())
+            {
                 anyhow::bail!("client name must be 1-128 characters without control characters");
             }
             let enable_shell =
@@ -713,6 +829,10 @@ async fn main() -> Result<()> {
                 server,
                 token,
                 forwards,
+                udp_forwards,
+                domains,
+                rate_limit_bps,
+                config_path: cli.config.clone(),
                 name,
                 file_root: PathBuf::from(file_root),
                 desktop: desktop_cfg,
@@ -734,9 +854,16 @@ async fn main() -> Result<()> {
         } => {
             let (server, token, tls_options) =
                 operator_auth(&file_cfg, server, operator_token, &tls_args)?;
-            let code =
-                operator::run_shell_cmd(&server, &token, &tls_options, &client, &shell, timeout, &command)
-                    .await?;
+            let code = operator::run_shell_cmd(
+                &server,
+                &token,
+                &tls_options,
+                &client,
+                &shell,
+                timeout,
+                &command,
+            )
+            .await?;
             std::process::exit(shell_exit_code(code));
         }
         Command::Clients {
@@ -770,7 +897,15 @@ async fn main() -> Result<()> {
         } => {
             let (server, token, tls_options) =
                 operator_auth(&file_cfg, server, operator_token, &tls_args)?;
-            operator::run_download(&server, &token, &tls_options, &client, &remote, local.as_deref()).await
+            operator::run_download(
+                &server,
+                &token,
+                &tls_options,
+                &client,
+                &remote,
+                local.as_deref(),
+            )
+            .await
         }
         Command::Upload {
             server,
@@ -782,7 +917,15 @@ async fn main() -> Result<()> {
         } => {
             let (server, token, tls_options) =
                 operator_auth(&file_cfg, server, operator_token, &tls_args)?;
-            operator::run_upload(&server, &token, &tls_options, &client, &local, remote.as_deref()).await
+            operator::run_upload(
+                &server,
+                &token,
+                &tls_options,
+                &client,
+                &local,
+                remote.as_deref(),
+            )
+            .await
         }
         Command::Desktop {
             server,
@@ -826,7 +969,10 @@ async fn main() -> Result<()> {
             } => {
                 let ca = tls::generate_client_ca(&out_dir, &name, days)?;
                 println!("client CA certificate: {}", ca.cert_path.display());
-                println!("client CA private key: {} (keep private, chmod 600)", ca.key_path.display());
+                println!(
+                    "client CA private key: {} (keep private, chmod 600)",
+                    ca.key_path.display()
+                );
                 println!("client CA fingerprint: {}", ca.fingerprint);
                 println!();
                 println!("Next steps:");

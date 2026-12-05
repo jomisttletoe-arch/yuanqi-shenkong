@@ -28,7 +28,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 use tokio::sync::mpsc;
 use yuanqi_shenkong::client::{run_client_with_status, ClientEvent, ClientOptions};
-use yuanqi_shenkong::config::{validate_token, Forward};
+use yuanqi_shenkong::config::{validate_token, DomainForward, Forward};
 use yuanqi_shenkong::desktop::{DesktopConfig, DesktopFormat};
 use yuanqi_shenkong::session::{connect_with_stats, OperatorSession, SessionEvent};
 use yuanqi_shenkong::stats::{TrafficCounters, TrafficSnapshot};
@@ -104,6 +104,9 @@ pub enum BackendCmd {
         server: String,
         token: String,
         forwards: Vec<Forward>,
+        udp_forwards: Vec<Forward>,
+        domains: Vec<DomainForward>,
+        rate_limit_bps: u64,
         name: String,
         file_root: PathBuf,
         desktop: Option<DesktopConfig>,
@@ -316,6 +319,8 @@ fn client_event_name(ev: &ClientEvent) -> &'static str {
         ClientEvent::Reconnecting { .. } => "Reconnecting",
         ClientEvent::AuthRejected { .. } => "AuthRejected",
         ClientEvent::ForwardFailed { .. } => "ForwardFailed",
+        ClientEvent::ConfigReloaded { .. } => "ConfigReloaded",
+        ClientEvent::ForwardRemoved { .. } => "ForwardRemoved",
     }
 }
 
@@ -439,13 +444,13 @@ impl Backend {
 fn is_droppable(ev: &BackendEvent) -> bool {
     matches!(ev, BackendEvent::Traffic { .. })
         || matches!(
-        ev,
-        BackendEvent::Session(
-            SessionEvent::Clients(_)
-                | SessionEvent::ShellOutput { .. }
-                | SessionEvent::DownloadProgress { .. }
-                | SessionEvent::UploadProgress { .. }
-        )
+            ev,
+            BackendEvent::Session(
+                SessionEvent::Clients(_)
+                    | SessionEvent::ShellOutput { .. }
+                    | SessionEvent::DownloadProgress { .. }
+                    | SessionEvent::UploadProgress { .. }
+            )
         )
 }
 
@@ -832,6 +837,9 @@ async fn handle_cmd(be: &mut Backend, cmd: BackendCmd) -> bool {
             server,
             token,
             forwards,
+            udp_forwards,
+            domains,
+            rate_limit_bps,
             name,
             file_root,
             desktop,
@@ -882,6 +890,10 @@ async fn handle_cmd(be: &mut Backend, cmd: BackendCmd) -> bool {
                 server,
                 token: token.trim().to_string(),
                 forwards,
+                udp_forwards,
+                domains,
+                rate_limit_bps,
+                config_path: None,
                 name,
                 file_root,
                 desktop,

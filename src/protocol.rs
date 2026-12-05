@@ -25,6 +25,8 @@
 //! 0x10-0x1F  remote shell: run a command, stream its output (phase 2)
 //! 0x20-0x2F  file access: list, upload, download (phase 2)
 //! 0x30-0x3F  remote desktop: screen frames, keyboard/mouse (phase 3)
+//! 0x40-0x4F  tunnel breadth: UDP forwards, HTTP/HTTPS domain
+//!            routing, unregister / server-removed notices
 //! 0xF0-0xFF  reserved
 //! ```
 
@@ -43,6 +45,9 @@ fn max_frame_size_for(ty: u8) -> usize {
     match ty {
         FRAME_AUTH_REQUEST | FRAME_CLIENT_HELLO | FRAME_OPERATOR_HELLO => 8 * 1024,
         FRAME_STREAM_DATA | FRAME_FILE_DATA | FRAME_SHELL_OUTPUT => 256 * 1024,
+        // One UDP datagram (capped at 32 KiB by both endpoints)
+        // plus its 6-byte header.
+        FRAME_UDP_PACKET => 64 * 1024,
         FRAME_DESKTOP_FRAME => MAX_FRAME_SIZE,
         FRAME_FILE_LIST_RESULT | FRAME_CLIENTS_LIST => 4 * 1024 * 1024,
         FRAME_AUTH_RESPONSE
@@ -67,7 +72,16 @@ fn max_frame_size_for(ty: u8) -> usize {
         | FRAME_DESKTOP_START
         | FRAME_DESKTOP_START_ACK
         | FRAME_DESKTOP_INPUT
-        | FRAME_DESKTOP_STOP => 64 * 1024,
+        | FRAME_DESKTOP_STOP
+        | FRAME_REGISTER_UDP_FORWARD
+        | FRAME_UDP_FORWARD_ACK
+        | FRAME_UDP_SESSION_CLOSE
+        | FRAME_REGISTER_DOMAIN
+        | FRAME_DOMAIN_ACK
+        | FRAME_OPEN_DOMAIN_STREAM
+        | FRAME_UNREGISTER_FORWARD
+        | FRAME_UNREGISTER_ACK
+        | FRAME_FORWARD_REMOVED => 64 * 1024,
         _ => MAX_FRAME_SIZE, // Unknown: forward compatibility.
     }
 }
@@ -111,6 +125,68 @@ pub const FRAME_DESKTOP_START_ACK: u8 = 0x31;
 pub const FRAME_DESKTOP_FRAME: u8 = 0x32;
 pub const FRAME_DESKTOP_INPUT: u8 = 0x33;
 pub const FRAME_DESKTOP_STOP: u8 = 0x34;
+// --- tunnel breadth (frame range 0x40-0x4F) ---
+pub const FRAME_REGISTER_UDP_FORWARD: u8 = 0x40;
+pub const FRAME_UDP_FORWARD_ACK: u8 = 0x41;
+pub const FRAME_UDP_PACKET: u8 = 0x42;
+pub const FRAME_UDP_SESSION_CLOSE: u8 = 0x43;
+pub const FRAME_REGISTER_DOMAIN: u8 = 0x44;
+pub const FRAME_DOMAIN_ACK: u8 = 0x45;
+pub const FRAME_OPEN_DOMAIN_STREAM: u8 = 0x46;
+pub const FRAME_UNREGISTER_FORWARD: u8 = 0x47;
+pub const FRAME_UNREGISTER_ACK: u8 = 0x48;
+pub const FRAME_FORWARD_REMOVED: u8 = 0x49;
+
+/// Maximum UDP datagram payload carried by one UdpPacket frame.
+/// Larger datagrams are dropped (and counted) by both endpoints:
+/// a hard cap keeps one datagram from becoming an amplification
+/// or memory problem. 32 KiB is far above DNS/game/VoIP datagrams.
+pub const MAX_UDP_PACKET_SIZE: usize = 32 * 1024;
+
+/// Which kind of forward a frame refers to. Wire values are fixed:
+/// 0 = TCP port forward, 1 = UDP port forward, 2 = HTTP domain,
+/// 3 = HTTPS domain (SNI passthrough).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ForwardKind {
+    Tcp,
+    Udp,
+    HttpDomain,
+    HttpsDomain,
+}
+
+impl ForwardKind {
+    pub fn as_u8(self) -> u8 {
+        match self {
+            ForwardKind::Tcp => 0,
+            ForwardKind::Udp => 1,
+            ForwardKind::HttpDomain => 2,
+            ForwardKind::HttpsDomain => 3,
+        }
+    }
+
+    pub fn from_u8(v: u8) -> Option<ForwardKind> {
+        match v {
+            0 => Some(ForwardKind::Tcp),
+            1 => Some(ForwardKind::Udp),
+            2 => Some(ForwardKind::HttpDomain),
+            3 => Some(ForwardKind::HttpsDomain),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ForwardKind::Tcp => "tcp",
+            ForwardKind::Udp => "udp",
+            ForwardKind::HttpDomain => "http",
+            ForwardKind::HttpsDomain => "https",
+        }
+    }
+
+    pub fn is_domain(self) -> bool {
+        matches!(self, ForwardKind::HttpDomain | ForwardKind::HttpsDomain)
+    }
+}
 
 /// One connected tunnel client, as shown to an operator.
 #[derive(Debug, Clone)]
@@ -138,9 +214,14 @@ pub struct FileEntry {
 #[derive(Clone)]
 pub enum Frame {
     /// Client -> server. First frame on the control connection.
-    AuthRequest { token: String },
+    AuthRequest {
+        token: String,
+    },
     /// Server -> client. Answers an AuthRequest.
-    AuthResponse { ok: bool, message: String },
+    AuthResponse {
+        ok: bool,
+        message: String,
+    },
     /// Server -> client. Pre-auth handshake confirmation, sent only
     /// when ALPN `yuanqi-shenkong/2` was negotiated, immediately
     /// after the server side of the TLS handshake completes. This
@@ -171,23 +252,35 @@ pub enum Frame {
     },
     /// Server -> client. A new connection arrived on `remote_port`;
     /// please dial the local service for this stream.
-    OpenStream { stream_id: u32, remote_port: u16 },
+    OpenStream {
+        stream_id: u32,
+        remote_port: u16,
+    },
     /// Either direction. Bytes belonging to `stream_id`.
-    StreamData { stream_id: u32, data: Vec<u8> },
+    StreamData {
+        stream_id: u32,
+        data: Vec<u8>,
+    },
     /// Either direction. `stream_id` is finished; stop sending data.
-    StreamClose { stream_id: u32 },
+    StreamClose {
+        stream_id: u32,
+    },
     /// Either direction. Half-close: the sender will send no more
     /// StreamData for `stream_id` (its local socket hit EOF) but can
     /// still receive data for it. The stream is fully closed once
     /// both directions have half-closed, or on StreamClose.
-    StreamCloseWrite { stream_id: u32 },
+    StreamCloseWrite {
+        stream_id: u32,
+    },
     /// Either direction. Keepalive probe.
     Ping,
     /// Either direction. Answer to Ping.
     Pong,
     /// Client -> server. Sent right after a successful auth; announces
     /// the client's display name so an operator can pick it later.
-    ClientHello { name: String },
+    ClientHello {
+        name: String,
+    },
     /// Operator -> server. Sent right after a successful auth; marks this
     /// connection as an operator session (no forwards, no listeners).
     /// An operator routes shell/file requests to a chosen client.
@@ -195,7 +288,9 @@ pub enum Frame {
     /// Operator -> server. Ask for the list of connected clients.
     ListClients,
     /// Server -> operator. Answers ListClients.
-    ClientsList { clients: Vec<ClientInfo> },
+    ClientsList {
+        clients: Vec<ClientInfo>,
+    },
     /// Operator -> server -> client. Run `command` on client `client_id`
     /// with the platform shell (`shell`: "auto", "sh", "cmd", "powershell").
     /// `timeout_secs` bounds the whole run (0 = server default).
@@ -253,10 +348,15 @@ pub enum Frame {
     },
     /// Either direction. One chunk of a file transfer (download:
     /// client -> operator; upload: operator -> client).
-    FileData { request_id: u32, data: Vec<u8> },
+    FileData {
+        request_id: u32,
+        data: Vec<u8>,
+    },
     /// Either direction. No more chunks for `request_id`; the receiver
     /// verifies size + hash and answers (upload: FileResult).
-    FileDataEnd { request_id: u32 },
+    FileDataEnd {
+        request_id: u32,
+    },
     /// Operator -> server -> client. Upload a file to `path` on the client.
     /// `size` and `sha256` describe the whole file.
     FilePut {
@@ -366,10 +466,113 @@ pub enum Frame {
     DesktopStop {
         session_id: u32,
     },
+    // --- tunnel breadth (frame range 0x40-0x4F) ---
+    //
+    // UDP: the client registers a public UDP port; the server maps
+    // each public sender address to a session id and relays
+    // datagrams as UdpPacket frames (session_id + remote_port +
+    // payload). The client keeps one connected UDP socket per
+    // session towards the local service and relays replies back
+    // with the same session id. Either side may end a session with
+    // UdpSessionClose (idle timeout / shutdown); unknown-session
+    // packets are dropped.
+    //
+    // Domains: the client registers an HTTP or HTTPS domain; the
+    // server gateway routes by Host header (HTTP) or TLS SNI
+    // (HTTPS, passthrough — never decrypted) and opens a normal
+    // stream with OpenDomainStream, after which StreamData /
+    // StreamCloseWrite / StreamClose carry the connection exactly
+    // like a TCP forward. First authenticated claimant wins a
+    // domain; a conflicting claim is rejected.
+    //
+    // UnregisterForward removes one of the client's own forwards
+    // (config hot reload). ForwardRemoved is the server telling
+    // the client a forward was torn down server-side (config
+    // reload tightened the rules); it is a notice, not an error,
+    // and must not kill the session.
+    /// Client -> server. Register a UDP forward (public UDP
+    /// `remote_port` -> local `local_host:local_port`).
+    RegisterUdpForward {
+        remote_port: u16,
+        local_host: String,
+        local_port: u16,
+    },
+    /// Server -> client. Answers RegisterUdpForward.
+    UdpForwardAck {
+        remote_port: u16,
+        ok: bool,
+        message: String,
+    },
+    /// Either direction. One UDP datagram for `session_id` on the
+    /// forward registered as `remote_port`.
+    UdpPacket {
+        session_id: u32,
+        remote_port: u16,
+        data: Vec<u8>,
+    },
+    /// Either direction. The UDP session is over; drop its state.
+    UdpSessionClose {
+        session_id: u32,
+    },
+    /// Client -> server. Claim `domain` for HTTP (kind HttpDomain)
+    /// or HTTPS (kind HttpsDomain) gateway routing to
+    /// `local_host:local_port`. Only domain kinds are valid here.
+    RegisterDomain {
+        kind: ForwardKind,
+        domain: String,
+        local_host: String,
+        local_port: u16,
+    },
+    /// Server -> client. Answers RegisterDomain.
+    DomainAck {
+        kind: ForwardKind,
+        domain: String,
+        ok: bool,
+        message: String,
+    },
+    /// Server -> client. A gateway connection for `domain`
+    /// arrived; dial the local service registered for it and serve
+    /// `stream_id` like a TCP-forward stream. The buffered request
+    /// head / ClientHello follows as StreamData, byte-for-byte.
+    OpenDomainStream {
+        stream_id: u32,
+        kind: ForwardKind,
+        domain: String,
+    },
+    /// Client -> server. Remove one of this client's forwards:
+    /// tcp/udp by `remote_port` (domain empty), http/https by
+    /// `domain` (remote_port 0).
+    UnregisterForward {
+        kind: ForwardKind,
+        remote_port: u16,
+        domain: String,
+    },
+    /// Server -> client. Answers UnregisterForward.
+    UnregisterAck {
+        kind: ForwardKind,
+        remote_port: u16,
+        domain: String,
+        ok: bool,
+        message: String,
+    },
+    /// Server -> client. Notice: this forward was removed
+    /// server-side (e.g. a config reload tightened the allowlist).
+    /// The session stays up; the client stops expecting traffic
+    /// for it. Re-registering happens on reconnect / reload if the
+    /// client's own configuration still asks for it.
+    ForwardRemoved {
+        kind: ForwardKind,
+        remote_port: u16,
+        domain: String,
+        message: String,
+    },
     /// Either direction. A frame type this build does not know yet.
     /// Kept (not an error) so newer peers can add message kinds without
     /// breaking older endpoints: the frame is ignored, the connection lives.
-    Unknown { ty: u8, payload: Vec<u8> },
+    Unknown {
+        ty: u8,
+        payload: Vec<u8>,
+    },
 }
 
 /// Redacted Debug: type name, ids and payload lengths only. Tokens,
@@ -540,6 +743,77 @@ impl std::fmt::Debug for Frame {
             Frame::DesktopStop { session_id } => {
                 write!(f, "DesktopStop {{ session_id: {} }}", session_id)
             }
+            Frame::RegisterUdpForward { remote_port, local_host, local_port } => write!(
+                f,
+                "RegisterUdpForward {{ remote_port: {}, local_host_len: {}, local_port: {} }}",
+                remote_port,
+                local_host.len(),
+                local_port
+            ),
+            Frame::UdpForwardAck { remote_port, ok, message } => write!(
+                f,
+                "UdpForwardAck {{ remote_port: {}, ok: {}, message_len: {} }}",
+                remote_port,
+                ok,
+                message.len()
+            ),
+            Frame::UdpPacket { session_id, remote_port, data } => write!(
+                f,
+                "UdpPacket {{ session_id: {}, remote_port: {}, data_len: {} }}",
+                session_id,
+                remote_port,
+                data.len()
+            ),
+            Frame::UdpSessionClose { session_id } => {
+                write!(f, "UdpSessionClose {{ session_id: {} }}", session_id)
+            }
+            Frame::RegisterDomain { kind, domain, local_host, local_port } => write!(
+                f,
+                "RegisterDomain {{ kind: {}, domain_len: {}, local_host_len: {}, local_port: {} }}",
+                kind.as_str(),
+                domain.len(),
+                local_host.len(),
+                local_port
+            ),
+            Frame::DomainAck { kind, domain, ok, message } => write!(
+                f,
+                "DomainAck {{ kind: {}, domain_len: {}, ok: {}, message_len: {} }}",
+                kind.as_str(),
+                domain.len(),
+                ok,
+                message.len()
+            ),
+            Frame::OpenDomainStream { stream_id, kind, domain } => write!(
+                f,
+                "OpenDomainStream {{ stream_id: {}, kind: {}, domain_len: {} }}",
+                stream_id,
+                kind.as_str(),
+                domain.len()
+            ),
+            Frame::UnregisterForward { kind, remote_port, domain } => write!(
+                f,
+                "UnregisterForward {{ kind: {}, remote_port: {}, domain_len: {} }}",
+                kind.as_str(),
+                remote_port,
+                domain.len()
+            ),
+            Frame::UnregisterAck { kind, remote_port, domain, ok, message } => write!(
+                f,
+                "UnregisterAck {{ kind: {}, remote_port: {}, domain_len: {}, ok: {}, message_len: {} }}",
+                kind.as_str(),
+                remote_port,
+                domain.len(),
+                ok,
+                message.len()
+            ),
+            Frame::ForwardRemoved { kind, remote_port, domain, message } => write!(
+                f,
+                "ForwardRemoved {{ kind: {}, remote_port: {}, domain_len: {}, message_len: {} }}",
+                kind.as_str(),
+                remote_port,
+                domain.len(),
+                message.len()
+            ),
             Frame::Unknown { ty, payload } => {
                 write!(f, "Unknown {{ ty: {:#04x}, payload_len: {} }}", ty, payload.len())
             }
@@ -654,8 +928,17 @@ fn get_bool(src: &[u8], pos: &mut usize) -> io::Result<bool> {
     match get_u8(src, pos)? {
         0 => Ok(false),
         1 => Ok(true),
-        _ => Err(io::Error::new(io::ErrorKind::InvalidData, "invalid bool byte")),
+        _ => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid bool byte",
+        )),
     }
+}
+
+/// Forward-kind byte: only the four allocated values are valid.
+fn get_forward_kind(src: &[u8], pos: &mut usize) -> io::Result<ForwardKind> {
+    ForwardKind::from_u8(get_u8(src, pos)?)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "invalid forward kind byte"))
 }
 
 /// Fixed-layout frames must consume the whole payload: trailing bytes
@@ -690,6 +973,7 @@ impl Frame {
                 | Frame::ShellOutput { .. }
                 | Frame::FileData { .. }
                 | Frame::DesktopFrame { .. }
+                | Frame::UdpPacket { .. }
         )
     }
 
@@ -728,6 +1012,16 @@ impl Frame {
             Frame::DesktopFrame { .. } => FRAME_DESKTOP_FRAME,
             Frame::DesktopInput { .. } => FRAME_DESKTOP_INPUT,
             Frame::DesktopStop { .. } => FRAME_DESKTOP_STOP,
+            Frame::RegisterUdpForward { .. } => FRAME_REGISTER_UDP_FORWARD,
+            Frame::UdpForwardAck { .. } => FRAME_UDP_FORWARD_ACK,
+            Frame::UdpPacket { .. } => FRAME_UDP_PACKET,
+            Frame::UdpSessionClose { .. } => FRAME_UDP_SESSION_CLOSE,
+            Frame::RegisterDomain { .. } => FRAME_REGISTER_DOMAIN,
+            Frame::DomainAck { .. } => FRAME_DOMAIN_ACK,
+            Frame::OpenDomainStream { .. } => FRAME_OPEN_DOMAIN_STREAM,
+            Frame::UnregisterForward { .. } => FRAME_UNREGISTER_FORWARD,
+            Frame::UnregisterAck { .. } => FRAME_UNREGISTER_ACK,
+            Frame::ForwardRemoved { .. } => FRAME_FORWARD_REMOVED,
             Frame::Unknown { ty, .. } => *ty,
         }
     }
@@ -813,9 +1107,12 @@ impl Frame {
             Frame::ListClients => buf.push(FRAME_LIST_CLIENTS),
             Frame::ClientsList { clients } => {
                 buf.push(FRAME_CLIENTS_LIST);
-                put_u32(&mut buf, u32::try_from(clients.len()).map_err(|_| {
-                    io::Error::new(io::ErrorKind::InvalidInput, "too many clients")
-                })?);
+                put_u32(
+                    &mut buf,
+                    u32::try_from(clients.len()).map_err(|_| {
+                        io::Error::new(io::ErrorKind::InvalidInput, "too many clients")
+                    })?,
+                );
                 for c in clients {
                     put_u32(&mut buf, c.id);
                     put_str(&mut buf, &c.name)?;
@@ -876,9 +1173,12 @@ impl Frame {
                 put_u32(&mut buf, *request_id);
                 buf.push(if *ok { 1 } else { 0 });
                 put_str(&mut buf, message)?;
-                put_u32(&mut buf, u32::try_from(entries.len()).map_err(|_| {
-                    io::Error::new(io::ErrorKind::InvalidInput, "too many entries")
-                })?);
+                put_u32(
+                    &mut buf,
+                    u32::try_from(entries.len()).map_err(|_| {
+                        io::Error::new(io::ErrorKind::InvalidInput, "too many entries")
+                    })?,
+                );
                 for e in entries {
                     put_str(&mut buf, &e.name)?;
                     buf.push(if e.is_dir { 1 } else { 0 });
@@ -1016,6 +1316,110 @@ impl Frame {
             Frame::DesktopStop { session_id } => {
                 buf.push(FRAME_DESKTOP_STOP);
                 put_u32(&mut buf, *session_id);
+            }
+            Frame::RegisterUdpForward {
+                remote_port,
+                local_host,
+                local_port,
+            } => {
+                buf.push(FRAME_REGISTER_UDP_FORWARD);
+                put_u16(&mut buf, *remote_port);
+                put_u16(&mut buf, *local_port);
+                put_bytes(&mut buf, local_host.as_bytes());
+            }
+            Frame::UdpForwardAck {
+                remote_port,
+                ok,
+                message,
+            } => {
+                buf.push(FRAME_UDP_FORWARD_ACK);
+                put_u16(&mut buf, *remote_port);
+                buf.push(if *ok { 1 } else { 0 });
+                put_bytes(&mut buf, message.as_bytes());
+            }
+            Frame::UdpPacket {
+                session_id,
+                remote_port,
+                data,
+            } => {
+                buf.push(FRAME_UDP_PACKET);
+                put_u32(&mut buf, *session_id);
+                put_u16(&mut buf, *remote_port);
+                put_bytes(&mut buf, data);
+            }
+            Frame::UdpSessionClose { session_id } => {
+                buf.push(FRAME_UDP_SESSION_CLOSE);
+                put_u32(&mut buf, *session_id);
+            }
+            Frame::RegisterDomain {
+                kind,
+                domain,
+                local_host,
+                local_port,
+            } => {
+                buf.push(FRAME_REGISTER_DOMAIN);
+                buf.push(kind.as_u8());
+                put_u16(&mut buf, *local_port);
+                put_str(&mut buf, domain)?;
+                put_bytes(&mut buf, local_host.as_bytes());
+            }
+            Frame::DomainAck {
+                kind,
+                domain,
+                ok,
+                message,
+            } => {
+                buf.push(FRAME_DOMAIN_ACK);
+                buf.push(kind.as_u8());
+                buf.push(if *ok { 1 } else { 0 });
+                put_str(&mut buf, domain)?;
+                put_bytes(&mut buf, message.as_bytes());
+            }
+            Frame::OpenDomainStream {
+                stream_id,
+                kind,
+                domain,
+            } => {
+                buf.push(FRAME_OPEN_DOMAIN_STREAM);
+                put_u32(&mut buf, *stream_id);
+                buf.push(kind.as_u8());
+                put_bytes(&mut buf, domain.as_bytes());
+            }
+            Frame::UnregisterForward {
+                kind,
+                remote_port,
+                domain,
+            } => {
+                buf.push(FRAME_UNREGISTER_FORWARD);
+                buf.push(kind.as_u8());
+                put_u16(&mut buf, *remote_port);
+                put_bytes(&mut buf, domain.as_bytes());
+            }
+            Frame::UnregisterAck {
+                kind,
+                remote_port,
+                domain,
+                ok,
+                message,
+            } => {
+                buf.push(FRAME_UNREGISTER_ACK);
+                buf.push(kind.as_u8());
+                put_u16(&mut buf, *remote_port);
+                buf.push(if *ok { 1 } else { 0 });
+                put_str(&mut buf, domain)?;
+                put_bytes(&mut buf, message.as_bytes());
+            }
+            Frame::ForwardRemoved {
+                kind,
+                remote_port,
+                domain,
+                message,
+            } => {
+                buf.push(FRAME_FORWARD_REMOVED);
+                buf.push(kind.as_u8());
+                put_u16(&mut buf, *remote_port);
+                put_str(&mut buf, domain)?;
+                put_bytes(&mut buf, message.as_bytes());
             }
             Frame::Unknown { ty, payload } => {
                 buf.push(*ty);
@@ -1367,6 +1771,117 @@ impl Frame {
                 ensure_end(payload, pos)?;
                 Frame::DesktopStop { session_id }
             }
+            FRAME_REGISTER_UDP_FORWARD => {
+                let remote_port = get_u16(payload, &mut pos)?;
+                let local_port = get_u16(payload, &mut pos)?;
+                let local_host = get_string(payload, &mut pos)?;
+                Frame::RegisterUdpForward {
+                    remote_port,
+                    local_host,
+                    local_port,
+                }
+            }
+            FRAME_UDP_FORWARD_ACK => {
+                let remote_port = get_u16(payload, &mut pos)?;
+                let ok = get_bool(payload, &mut pos)?;
+                let message = get_string(payload, &mut pos)?;
+                Frame::UdpForwardAck {
+                    remote_port,
+                    ok,
+                    message,
+                }
+            }
+            FRAME_UDP_PACKET => {
+                let session_id = get_u32(payload, &mut pos)?;
+                let remote_port = get_u16(payload, &mut pos)?;
+                let data = payload[pos..].to_vec();
+                if data.len() > MAX_UDP_PACKET_SIZE {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "udp packet exceeds size cap",
+                    ));
+                }
+                Frame::UdpPacket {
+                    session_id,
+                    remote_port,
+                    data,
+                }
+            }
+            FRAME_UDP_SESSION_CLOSE => {
+                let session_id = get_u32(payload, &mut pos)?;
+                ensure_end(payload, pos)?;
+                Frame::UdpSessionClose { session_id }
+            }
+            FRAME_REGISTER_DOMAIN => {
+                let kind = get_forward_kind(payload, &mut pos)?;
+                let local_port = get_u16(payload, &mut pos)?;
+                let domain = get_str(payload, &mut pos)?;
+                let local_host = get_string(payload, &mut pos)?;
+                Frame::RegisterDomain {
+                    kind,
+                    domain,
+                    local_host,
+                    local_port,
+                }
+            }
+            FRAME_DOMAIN_ACK => {
+                let kind = get_forward_kind(payload, &mut pos)?;
+                let ok = get_bool(payload, &mut pos)?;
+                let domain = get_str(payload, &mut pos)?;
+                let message = get_string(payload, &mut pos)?;
+                Frame::DomainAck {
+                    kind,
+                    domain,
+                    ok,
+                    message,
+                }
+            }
+            FRAME_OPEN_DOMAIN_STREAM => {
+                let stream_id = get_u32(payload, &mut pos)?;
+                let kind = get_forward_kind(payload, &mut pos)?;
+                let domain = get_string(payload, &mut pos)?;
+                Frame::OpenDomainStream {
+                    stream_id,
+                    kind,
+                    domain,
+                }
+            }
+            FRAME_UNREGISTER_FORWARD => {
+                let kind = get_forward_kind(payload, &mut pos)?;
+                let remote_port = get_u16(payload, &mut pos)?;
+                let domain = get_string(payload, &mut pos)?;
+                Frame::UnregisterForward {
+                    kind,
+                    remote_port,
+                    domain,
+                }
+            }
+            FRAME_UNREGISTER_ACK => {
+                let kind = get_forward_kind(payload, &mut pos)?;
+                let remote_port = get_u16(payload, &mut pos)?;
+                let ok = get_bool(payload, &mut pos)?;
+                let domain = get_str(payload, &mut pos)?;
+                let message = get_string(payload, &mut pos)?;
+                Frame::UnregisterAck {
+                    kind,
+                    remote_port,
+                    domain,
+                    ok,
+                    message,
+                }
+            }
+            FRAME_FORWARD_REMOVED => {
+                let kind = get_forward_kind(payload, &mut pos)?;
+                let remote_port = get_u16(payload, &mut pos)?;
+                let domain = get_str(payload, &mut pos)?;
+                let message = get_string(payload, &mut pos)?;
+                Frame::ForwardRemoved {
+                    kind,
+                    remote_port,
+                    domain,
+                    message,
+                }
+            }
             other => Frame::Unknown {
                 ty: other,
                 payload: payload[pos..].to_vec(),
@@ -1525,7 +2040,10 @@ mod tests {
                 quality,
                 format,
             } => {
-                assert_eq!((session_id, client_id, fps, quality, format), (7, 3, 5, 70, 1));
+                assert_eq!(
+                    (session_id, client_id, fps, quality, format),
+                    (7, 3, 5, 70, 1)
+                );
             }
             other => panic!("wrong frame: {:?}", other),
         }
@@ -1573,7 +2091,10 @@ mod tests {
                 format,
                 data: d2,
             } => {
-                assert_eq!((session_id, seq, width, height, format), (7, 42, 800, 600, 1));
+                assert_eq!(
+                    (session_id, seq, width, height, format),
+                    (7, 42, 800, 600, 1)
+                );
                 assert_eq!(d2, data);
             }
             other => panic!("wrong frame: {:?}", other),
@@ -1634,13 +2155,22 @@ mod tests {
             other => panic!("wrong frame: {:?}", other),
         }
         assert!(Frame::StreamCloseWrite { stream_id: 9 }.is_control());
-        assert!(!Frame::StreamData { stream_id: 9, data: vec![] }.is_control());
+        assert!(!Frame::StreamData {
+            stream_id: 9,
+            data: vec![]
+        }
+        .is_control());
         assert!(!Frame::DesktopFrame {
-            session_id: 1, seq: 0, width: 1, height: 1, format: 1, data: vec![]
-        }.is_control());
+            session_id: 1,
+            seq: 0,
+            width: 1,
+            height: 1,
+            format: 1,
+            data: vec![]
+        }
+        .is_control());
         assert!(Frame::Ping.is_control());
     }
-
 
     #[test]
     fn server_ready_round_trip_and_strict_decode() {
@@ -1713,16 +2243,22 @@ mod tests {
             timeout_secs: 60,
         };
         assert!(f.encode_payload().is_err());
-        let f = Frame::ClientHello { name: "n".repeat(65_536) };
+        let f = Frame::ClientHello {
+            name: "n".repeat(65_536),
+        };
         assert!(f.encode_payload().is_err());
         // Exactly at the limit still encodes.
-        let f = Frame::ClientHello { name: "n".repeat(65_535) };
+        let f = Frame::ClientHello {
+            name: "n".repeat(65_535),
+        };
         assert!(f.encode_payload().is_ok());
     }
 
     #[test]
     fn debug_is_redacted() {
-        let f = Frame::AuthRequest { token: "YOUR-SECRET-TOKEN-VALUE".to_string() };
+        let f = Frame::AuthRequest {
+            token: "YOUR-SECRET-TOKEN-VALUE".to_string(),
+        };
         let d = format!("{:?}", f);
         assert!(!d.contains("YOUR-SECRET"), "debug leaked token: {}", d);
         let f = Frame::ShellRun {
@@ -1734,7 +2270,10 @@ mod tests {
         };
         let d = format!("{:?}", f);
         assert!(!d.contains("hunter2"), "debug leaked command: {}", d);
-        let f = Frame::StreamData { stream_id: 3, data: b"secret-bytes".to_vec() };
+        let f = Frame::StreamData {
+            stream_id: 3,
+            data: b"secret-bytes".to_vec(),
+        };
         let d = format!("{:?}", f);
         assert!(!d.contains("secret"), "debug leaked data: {}", d);
         assert!(d.contains("data_len: 12"));
@@ -1779,11 +2318,149 @@ mod tests {
     #[tokio::test]
     async fn write_read_round_trip_async() {
         let mut buf: Vec<u8> = Vec::new();
-        write_frame(&mut buf, &Frame::StreamCloseWrite { stream_id: 42 }).await.unwrap();
+        write_frame(&mut buf, &Frame::StreamCloseWrite { stream_id: 42 })
+            .await
+            .unwrap();
         let mut cur = std::io::Cursor::new(buf);
         match read_frame(&mut cur).await.unwrap() {
             Some(Frame::StreamCloseWrite { stream_id }) => assert_eq!(stream_id, 42),
             other => panic!("wrong frame: {:?}", other),
         }
+    }
+
+    #[test]
+    fn tunnel_breadth_frames_round_trip() {
+        match round_trip(&Frame::RegisterUdpForward {
+            remote_port: 5353,
+            local_host: "127.0.0.1".to_string(),
+            local_port: 53,
+        }) {
+            Frame::RegisterUdpForward {
+                remote_port,
+                local_host,
+                local_port,
+            } => {
+                assert_eq!(
+                    (remote_port, local_host.as_str(), local_port),
+                    (5353, "127.0.0.1", 53)
+                );
+            }
+            other => panic!("wrong frame: {:?}", other),
+        }
+        match round_trip(&Frame::UdpPacket {
+            session_id: 9,
+            remote_port: 5353,
+            data: vec![1, 2, 3],
+        }) {
+            Frame::UdpPacket {
+                session_id,
+                remote_port,
+                data,
+            } => {
+                assert_eq!((session_id, remote_port, data), (9, 5353, vec![1, 2, 3]));
+            }
+            other => panic!("wrong frame: {:?}", other),
+        }
+        match round_trip(&Frame::RegisterDomain {
+            kind: ForwardKind::HttpsDomain,
+            domain: "app.example.com".to_string(),
+            local_host: "127.0.0.1".to_string(),
+            local_port: 8443,
+        }) {
+            Frame::RegisterDomain {
+                kind,
+                domain,
+                local_host,
+                local_port,
+            } => {
+                assert_eq!(kind, ForwardKind::HttpsDomain);
+                assert_eq!(domain, "app.example.com");
+                assert_eq!((local_host.as_str(), local_port), ("127.0.0.1", 8443));
+            }
+            other => panic!("wrong frame: {:?}", other),
+        }
+        match round_trip(&Frame::OpenDomainStream {
+            stream_id: 7,
+            kind: ForwardKind::HttpDomain,
+            domain: "app.example.com".to_string(),
+        }) {
+            Frame::OpenDomainStream {
+                stream_id,
+                kind,
+                domain,
+            } => {
+                assert_eq!(
+                    (stream_id, kind, domain.as_str()),
+                    (7, ForwardKind::HttpDomain, "app.example.com")
+                );
+            }
+            other => panic!("wrong frame: {:?}", other),
+        }
+        for frame in [
+            Frame::UdpForwardAck {
+                remote_port: 1,
+                ok: true,
+                message: "listening".into(),
+            },
+            Frame::UdpSessionClose { session_id: 3 },
+            Frame::DomainAck {
+                kind: ForwardKind::HttpDomain,
+                domain: "a.test".into(),
+                ok: false,
+                message: "taken".into(),
+            },
+            Frame::UnregisterForward {
+                kind: ForwardKind::Udp,
+                remote_port: 5353,
+                domain: String::new(),
+            },
+            Frame::UnregisterAck {
+                kind: ForwardKind::Tcp,
+                remote_port: 8080,
+                domain: String::new(),
+                ok: true,
+                message: "removed".into(),
+            },
+            Frame::ForwardRemoved {
+                kind: ForwardKind::HttpDomain,
+                remote_port: 0,
+                domain: "a.test".into(),
+                message: "rule changed".into(),
+            },
+        ] {
+            let ty = frame.frame_type();
+            assert_eq!(round_trip(&frame).frame_type(), ty);
+        }
+        // UdpPacket is bulk data, not control: it must not jump the
+        // queue ahead of keepalives, and keepalives must not wait
+        // behind it (sink priority handles the second half).
+        assert!(!Frame::UdpPacket {
+            session_id: 1,
+            remote_port: 1,
+            data: vec![]
+        }
+        .is_control());
+    }
+
+    #[test]
+    fn tunnel_breadth_strict_decode() {
+        // Bad forward-kind byte.
+        let mut payload = vec![FRAME_REGISTER_DOMAIN, 9];
+        payload.extend_from_slice(&80u16.to_be_bytes());
+        payload.extend_from_slice(&6u16.to_be_bytes());
+        payload.extend_from_slice(b"a.test");
+        payload.extend_from_slice(b"127.0.0.1");
+        assert!(Frame::decode_payload(&payload).is_err());
+        // Oversize UDP datagram.
+        let mut payload = vec![FRAME_UDP_PACKET];
+        payload.extend_from_slice(&1u32.to_be_bytes());
+        payload.extend_from_slice(&5353u16.to_be_bytes());
+        payload.extend_from_slice(&vec![0u8; MAX_UDP_PACKET_SIZE + 1]);
+        assert!(Frame::decode_payload(&payload).is_err());
+        // Trailing bytes on a fixed-layout frame.
+        let mut payload = vec![FRAME_UDP_SESSION_CLOSE];
+        payload.extend_from_slice(&1u32.to_be_bytes());
+        payload.push(0);
+        assert!(Frame::decode_payload(&payload).is_err());
     }
 }

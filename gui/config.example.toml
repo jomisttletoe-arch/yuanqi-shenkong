@@ -20,6 +20,14 @@ operator_token = "YOUR-OPERATOR-TOKEN-AT-LEAST-32-CHARACTERS"
 client_name = "gui-client"
 file_root = "."
 forwards = ["8080:127.0.0.1:80"]
+# UDP forwards, same "remote:local-host:local-port" shape.
+udp_forwards = []
+# Domain routes for the server HTTP/HTTPS gateway:
+# "domain:local-host:local-port" (server must enable the gateway).
+http_domains = []
+https_domains = []
+# Client self rate limit in bytes/second (empty or 0 = unlimited).
+rate_limit_bps = ""
 # What operators may do on this machine while it runs as a client.
 # All default off; enable only what you need.
 shell_enabled = false

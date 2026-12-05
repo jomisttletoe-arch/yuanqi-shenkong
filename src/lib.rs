@@ -8,11 +8,14 @@
 
 pub mod client;
 pub mod config;
+pub mod dashboard;
 pub mod desktop;
 pub mod operator;
 pub mod protocol;
+pub mod ratelimit;
 pub mod server;
 pub mod session;
 pub mod sink;
 pub mod stats;
 pub mod tls;
+pub mod vhost;

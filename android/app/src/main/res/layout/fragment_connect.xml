@@ -295,6 +295,42 @@
             android:minLines="2" />
 
         <TextView
+            style="@style/YsHint"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="10dp"
+            android:text="UDP转发一行一条：远程端口:本机地址:本机端口（DNS、游戏等UDP服务用）。" />
+
+        <EditText
+            android:id="@+id/edit_udp_forwards"
+            style="@style/YsInput"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="6dp"
+            android:gravity="top"
+            android:hint="5353:127.0.0.1:53"
+            android:inputType="textMultiLine"
+            android:minLines="1" />
+
+        <TextView
+            style="@style/YsHint"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="10dp"
+            android:text="域名路由一行一条：http 域名:本机地址:本机端口，或 https 域名:本机地址:本机端口。服务器需先开启对应网关端口；HTTPS只按SNI透传，本机服务自己终止TLS。" />
+
+        <EditText
+            android:id="@+id/edit_domains"
+            style="@style/YsInput"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="6dp"
+            android:gravity="top"
+            android:hint="http app.example.com:127.0.0.1:8080"
+            android:inputType="textMultiLine"
+            android:minLines="1" />
+
+        <TextView
             style="@style/YsSection"
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"

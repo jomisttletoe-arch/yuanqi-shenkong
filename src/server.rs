@@ -30,32 +30,56 @@
 //! stream/transfer. Public-socket writes go through per-stream
 //! bounded queues with dedicated writer tasks.
 
-use crate::config::{sanitize_for_log, validate_token, Forward};
-use crate::protocol::{read_frame, read_frame_limited, ClientInfo, Frame, DATA_CHUNK_SIZE};
+use crate::config::{sanitize_for_log, validate_token, FileConfig, Forward};
+use crate::dashboard::{
+    serve_dashboard, DashboardClient, DashboardForward, DashboardOptions, DashboardSnapshot,
+    SnapshotFn,
+};
+use crate::protocol::{
+    read_frame, read_frame_limited, ClientInfo, ForwardKind, Frame, DATA_CHUNK_SIZE,
+    MAX_UDP_PACKET_SIZE,
+};
+use crate::ratelimit::DirectionLimiters;
 use crate::sink::{spawn_writer, FrameSink, SinkError, RELAY_WAIT};
-use crate::tls::{accept_tls, load_server_identity, ServerReadHalf, ServerTlsOptions};
 use crate::stats::{format_bytes, TrafficCounters};
+use crate::tls::{accept_tls, load_server_identity, ServerReadHalf, ServerTlsOptions};
 use anyhow::Result;
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::{Arc, Mutex as StdMutex};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex as StdMutex, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::tcp::OwnedReadHalf;
-use tokio::net::{TcpListener, TcpStream};
-use tokio_rustls::TlsAcceptor;
-use tokio::sync::{mpsc, Mutex, Notify};
+use tokio::net::{TcpListener, TcpStream, UdpSocket};
+use tokio::sync::{mpsc, Mutex, Notify, RwLock};
 use tokio::task::{AbortHandle, JoinSet};
 use tokio::time::timeout;
+use tokio_rustls::TlsAcceptor;
 
 /// Global concurrent control-connection cap.
 pub const MAX_CONNECTIONS: usize = 1024;
 /// Per-source-IP concurrent control-connection cap.
 pub const MAX_CONNECTIONS_PER_IP: usize = 32;
-/// Per-client registered forwards cap.
+/// Per-client registered forwards cap (TCP + UDP + domains combined).
 pub const MAX_FORWARDS_PER_CLIENT: usize = 64;
+/// Per-UDP-forward live session (sender address) cap.
+pub const MAX_UDP_SESSIONS_PER_FORWARD: usize = 256;
+/// Per-client live UDP session cap across all its UDP forwards.
+pub const MAX_UDP_SESSIONS_PER_CLIENT: usize = 1024;
+/// A UDP session with no datagram in either direction for this
+/// long is reaped and the client is told (UdpSessionClose).
+pub const UDP_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+/// Per-UDP-session datagram rate cap (both directions combined):
+/// an anti-amplification / anti-flood bound on top of the byte
+/// rate limits. Excess datagrams are dropped and counted.
+pub const MAX_UDP_PPS_PER_SESSION: u32 = 1000;
+/// Gateway head read cap (HTTP request head / TLS ClientHello).
+const GATEWAY_HEAD_CAP: usize = 16 * 1024;
+/// Gateway head read deadline.
+const GATEWAY_HEAD_TIMEOUT: Duration = Duration::from_secs(10);
 /// Per-client open proxied streams cap.
 pub const MAX_STREAMS_PER_CLIENT: usize = 512;
 /// Per-client concurrent shell runs cap.
@@ -99,19 +123,60 @@ pub struct ServerOptions {
     /// TLS identity: supplied cert/key, or generated self-signed
     /// identity in a cert directory. There is no plaintext mode.
     pub tls: ServerTlsOptions,
+    /// Per-client domain allowlist, name -> domains (an entry
+    /// allows itself and its subdomains). Clients without an
+    /// entry are unrestricted, mirroring `client_ports`.
+    pub client_domains: HashMap<String, Vec<String>>,
+    /// HTTP domain gateway port (Host-header routing). `None` = off.
+    pub http_port: Option<u16>,
+    /// HTTPS domain gateway port (SNI passthrough, never
+    /// decrypted). `None` = off.
+    pub https_port: Option<u16>,
+    /// Per-client bandwidth limit, bytes/second per direction,
+    /// tunnel data only (control frames are never limited).
+    /// 0 = unlimited (the default).
+    pub rate_limit_bps: u64,
+    /// Per-forward/domain bandwidth limit, bytes/second per
+    /// direction. 0 = unlimited (the default).
+    pub tunnel_rate_limit_bps: u64,
+    /// Per-client rate-limit overrides, name -> bytes/second.
+    pub client_rates: HashMap<String, u64>,
+    /// Read-only status dashboard. `None` = off (the default).
+    pub dashboard: Option<DashboardOptions>,
+    /// Config file to watch for hot reload of the forwarding
+    /// rules (allowlists, privileged ports, gateway ports, rate
+    /// limits, dashboard). `None` = no reload watching.
+    pub config_path: Option<PathBuf>,
 }
 
 impl std::fmt::Debug for ServerOptions {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ServerOptions")
             .field("listen", &self.listen)
-            .field("client_token", &self.client_token.as_ref().map(|_| "<redacted>"))
-            .field("operator_token", &self.operator_token.as_ref().map(|_| "<redacted>"))
+            .field(
+                "client_token",
+                &self.client_token.as_ref().map(|_| "<redacted>"),
+            )
+            .field(
+                "operator_token",
+                &self.operator_token.as_ref().map(|_| "<redacted>"),
+            )
             .field("bind_host", &self.bind_host)
             .field("allow_privileged_ports", &self.allow_privileged_ports)
-            .field("client_tokens", &format_args!("<{} entries>", self.client_tokens.len()))
+            .field(
+                "client_tokens",
+                &format_args!("<{} entries>", self.client_tokens.len()),
+            )
             .field("client_ports", &self.client_ports)
             .field("tls", &self.tls)
+            .field("client_domains", &self.client_domains)
+            .field("http_port", &self.http_port)
+            .field("https_port", &self.https_port)
+            .field("rate_limit_bps", &self.rate_limit_bps)
+            .field("tunnel_rate_limit_bps", &self.tunnel_rate_limit_bps)
+            .field("client_rates", &self.client_rates)
+            .field("dashboard", &self.dashboard)
+            .field("config_path", &self.config_path)
             .finish()
     }
 }
@@ -127,8 +192,175 @@ impl Default for ServerOptions {
             client_tokens: HashMap::new(),
             client_ports: HashMap::new(),
             tls: ServerTlsOptions::default(),
+            client_domains: HashMap::new(),
+            http_port: None,
+            https_port: None,
+            rate_limit_bps: 0,
+            tunnel_rate_limit_bps: 0,
+            client_rates: HashMap::new(),
+            dashboard: None,
+            config_path: None,
         }
     }
+}
+
+/// The reloadable slice of the server configuration: everything a
+/// config-file hot reload may change without restarting. Tokens,
+/// listen/bind addresses and TLS material are *not* in here; a
+/// reload that tries to change them is rejected whole and the old
+/// configuration keeps running (never half-applied).
+#[derive(Clone)]
+struct LiveConfig {
+    allow_privileged_ports: bool,
+    client_ports: HashMap<String, Vec<u16>>,
+    client_domains: HashMap<String, Vec<String>>,
+    client_rates: HashMap<String, u64>,
+    rate_limit_bps: u64,
+    tunnel_rate_limit_bps: u64,
+    http_port: Option<u16>,
+    https_port: Option<u16>,
+    dashboard: Option<DashboardOptions>,
+}
+
+impl LiveConfig {
+    fn from_options(opts: &ServerOptions) -> LiveConfig {
+        LiveConfig {
+            allow_privileged_ports: opts.allow_privileged_ports,
+            client_ports: opts.client_ports.clone(),
+            client_domains: opts.client_domains.clone(),
+            client_rates: opts.client_rates.clone(),
+            rate_limit_bps: opts.rate_limit_bps,
+            tunnel_rate_limit_bps: opts.tunnel_rate_limit_bps,
+            http_port: opts.http_port,
+            https_port: opts.https_port,
+            dashboard: opts.dashboard.clone(),
+        }
+    }
+
+    /// Build the candidate live config from a parsed config file.
+    /// Full-file semantics: a forwarding-rule key that is absent
+    /// means its default (gateway off, unlimited, no allowlist),
+    /// exactly as at startup.
+    fn from_file(cfg: &FileConfig) -> Result<LiveConfig> {
+        let srv = cfg
+            .server
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("config file has no [server] section"))?;
+        let dashboard = dashboard_from_parts(
+            srv.dashboard,
+            srv.dashboard_listen.as_deref(),
+            srv.dashboard_token.clone(),
+        )?;
+        Ok(LiveConfig {
+            allow_privileged_ports: srv.allow_privileged_ports.unwrap_or(false),
+            client_ports: srv.client_ports.clone(),
+            client_domains: srv.client_domains.clone(),
+            client_rates: srv.client_rates.clone(),
+            rate_limit_bps: srv.rate_limit_bps.unwrap_or(0),
+            tunnel_rate_limit_bps: srv.tunnel_rate_limit_bps.unwrap_or(0),
+            http_port: srv.http_port,
+            https_port: srv.https_port,
+            dashboard,
+        })
+    }
+
+    fn validate(&self) -> Result<()> {
+        for (name, ports) in &self.client_ports {
+            validate_client_name(name)
+                .map_err(|e| anyhow::anyhow!("bad client_ports name: {}", e))?;
+            if ports.contains(&0) {
+                anyhow::bail!(
+                    "client_ports for {:?} contains port 0",
+                    sanitize_for_log(name)
+                );
+            }
+        }
+        for (name, domains) in &self.client_domains {
+            validate_client_name(name)
+                .map_err(|e| anyhow::anyhow!("bad client_domains name: {}", e))?;
+            for domain in domains {
+                if crate::vhost::normalize_domain(domain).is_none() {
+                    anyhow::bail!(
+                        "client_domains for {:?} contains invalid domain {:?}",
+                        sanitize_for_log(name),
+                        sanitize_for_log(domain)
+                    );
+                }
+            }
+        }
+        for name in self.client_rates.keys() {
+            validate_client_name(name)
+                .map_err(|e| anyhow::anyhow!("bad client_rates name: {}", e))?;
+        }
+        if self.http_port == Some(0) || self.https_port == Some(0) {
+            anyhow::bail!("gateway port 0 is not allowed");
+        }
+        if self.http_port.is_some() && self.http_port == self.https_port {
+            anyhow::bail!("http_port and https_port must differ");
+        }
+        if let Some(dashboard) = &self.dashboard {
+            dashboard.validate()?;
+        }
+        Ok(())
+    }
+
+    /// Effective per-client rate limit (override wins).
+    fn client_rate(&self, name: &str) -> u64 {
+        self.client_rates
+            .get(name)
+            .copied()
+            .unwrap_or(self.rate_limit_bps)
+    }
+
+    /// Port allowlist check: no entry for the client means
+    /// unrestricted (the long-standing client_ports rule).
+    fn port_allowed(&self, name: &str, port: u16) -> bool {
+        match self.client_ports.get(name) {
+            Some(ports) => ports.contains(&port),
+            None => true,
+        }
+    }
+
+    /// Domain allowlist check, same no-entry rule.
+    fn domain_allowed(&self, name: &str, domain: &str) -> bool {
+        match self.client_domains.get(name) {
+            Some(domains) => crate::vhost::domain_allowed(domain, domains),
+            None => true,
+        }
+    }
+
+    fn gateway_enabled(&self, kind: ForwardKind) -> bool {
+        match kind {
+            ForwardKind::HttpDomain => self.http_port.is_some(),
+            ForwardKind::HttpsDomain => self.https_port.is_some(),
+            _ => false,
+        }
+    }
+}
+
+/// Dashboard options from the three config/CLI parts. Any part
+/// present enables the dashboard; the bind defaults to loopback.
+pub fn dashboard_from_parts(
+    enabled: Option<bool>,
+    listen: Option<&str>,
+    token: Option<String>,
+) -> Result<Option<DashboardOptions>> {
+    if enabled == Some(false) && listen.is_none() && token.is_none() {
+        return Ok(None);
+    }
+    if enabled != Some(true) && listen.is_none() && token.is_none() {
+        return Ok(None);
+    }
+    let listen = match listen {
+        Some(text) => crate::config::parse_socket_addr(text)
+            .map_err(|e| anyhow::anyhow!("bad dashboard_listen: {}", e))?,
+        None => crate::dashboard::DEFAULT_DASHBOARD_ADDR
+            .parse()
+            .expect("default dashboard addr parses"),
+    };
+    let opts = DashboardOptions { listen, token };
+    opts.validate()?;
+    Ok(Some(opts))
 }
 
 /// Which credential a peer presented; determines its role.
@@ -213,7 +445,10 @@ impl Credentials {
             validate_client_name(name)
                 .map_err(|e| anyhow::anyhow!("bad client_ports name: {}", e))?;
             if ports.contains(&0) {
-                anyhow::bail!("client_ports for {:?} contains port 0", sanitize_for_log(name));
+                anyhow::bail!(
+                    "client_ports for {:?} contains port 0",
+                    sanitize_for_log(name)
+                );
             }
         }
         Ok(Credentials { entries })
@@ -299,7 +534,9 @@ impl AuthLimiter {
         if map.len() > 10_000 {
             map.retain(|_, e| {
                 e.banned_until.map(|u| u > now).unwrap_or(false)
-                    || e.failures.iter().any(|t| now.duration_since(*t) < AUTH_BAN_WINDOW)
+                    || e.failures
+                        .iter()
+                        .any(|t| now.duration_since(*t) < AUTH_BAN_WINDOW)
             });
         }
         let entry = map.entry(ip).or_default();
@@ -337,7 +574,9 @@ impl AuthLimiter {
         let mut map = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         map.retain(|_, e| {
             e.banned_until.map(|u| u > now).unwrap_or(false)
-                || e.failures.iter().any(|t| now.duration_since(*t) < AUTH_BAN_WINDOW)
+                || e.failures
+                    .iter()
+                    .any(|t| now.duration_since(*t) < AUTH_BAN_WINDOW)
         });
     }
 }
@@ -417,7 +656,10 @@ enum PendingKind {
 
 impl PendingKind {
     fn is_file(self) -> bool {
-        matches!(self, PendingKind::FileList | PendingKind::FileGet | PendingKind::FilePut)
+        matches!(
+            self,
+            PendingKind::FileList | PendingKind::FileGet | PendingKind::FilePut
+        )
     }
     /// Wire-id namespace on the client: shell, file and desktop ids
     /// live in separate client-side maps.
@@ -487,15 +729,29 @@ struct StreamHandle {
     state: StdMutex<StreamState>,
     pump: StdMutex<Option<AbortHandle>>,
     writer: StdMutex<Option<AbortHandle>>,
+    /// Per-tunnel rate limiters for this stream's forward/domain.
+    tunnel_limiters: DirectionLimiters,
+    /// Per-client rate limiters of the owning session.
+    client_limiters: DirectionLimiters,
+    /// Dashboard label: "tcp:<port>", "http:<domain>", ...
+    label: String,
 }
 
 impl StreamHandle {
-    fn new(queue: mpsc::Sender<StreamMsg>) -> Self {
+    fn new(
+        queue: mpsc::Sender<StreamMsg>,
+        tunnel_limiters: DirectionLimiters,
+        client_limiters: DirectionLimiters,
+        label: String,
+    ) -> Self {
         StreamHandle {
             queue,
             state: StdMutex::new(StreamState::default()),
             pump: StdMutex::new(None),
             writer: StdMutex::new(None),
+            tunnel_limiters,
+            client_limiters,
+            label,
         }
     }
 
@@ -509,6 +765,114 @@ impl StreamHandle {
     }
 }
 
+/// One registered TCP forward: its accept-loop task plus the
+/// declared local target (kept for the dashboard and for
+/// re-registration updates; the client dials by remote port).
+struct TcpForwardEntry {
+    fwd: StdMutex<Forward>,
+    abort: StdMutex<Option<AbortHandle>>,
+    limiters: DirectionLimiters,
+}
+
+/// One live UDP session: a public sender address mapped to a
+/// session id on one UDP forward. Replies are sent from the
+/// forward's public socket, so they leave from the exact
+/// address/port the sender addressed.
+struct UdpSessionState {
+    id: u32,
+    peer: SocketAddr,
+    last_seen: StdMutex<Instant>,
+    /// Datagram-rate window (anti-amplification cap).
+    window_start: StdMutex<Instant>,
+    window_packets: StdMutex<u32>,
+}
+
+impl UdpSessionState {
+    fn new(id: u32, peer: SocketAddr) -> UdpSessionState {
+        UdpSessionState {
+            id,
+            peer,
+            last_seen: StdMutex::new(Instant::now()),
+            window_start: StdMutex::new(Instant::now()),
+            window_packets: StdMutex::new(0),
+        }
+    }
+
+    fn touch(&self) {
+        *self.last_seen.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();
+    }
+
+    fn idle_for(&self) -> Duration {
+        self.last_seen
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .elapsed()
+    }
+
+    /// Count one datagram against the per-session pps cap.
+    fn allow_packet(&self) -> bool {
+        let mut start = self.window_start.lock().unwrap_or_else(|e| e.into_inner());
+        let mut count = self
+            .window_packets
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if start.elapsed() >= Duration::from_secs(1) {
+            *start = Instant::now();
+            *count = 0;
+        }
+        if *count >= MAX_UDP_PPS_PER_SESSION {
+            return false;
+        }
+        *count += 1;
+        true
+    }
+}
+
+/// One registered UDP forward: the bound public socket, its
+/// receive loop, and the session map in both directions.
+struct UdpForwardEntry {
+    fwd: StdMutex<Forward>,
+    socket: Arc<UdpSocket>,
+    abort: StdMutex<Option<AbortHandle>>,
+    limiters: DirectionLimiters,
+    sessions: StdMutex<HashMap<SocketAddr, Arc<UdpSessionState>>>,
+    by_id: StdMutex<HashMap<u32, Arc<UdpSessionState>>>,
+    /// Datagrams dropped by size/session/pps/rate caps.
+    dropped: AtomicU64,
+}
+
+impl UdpForwardEntry {
+    fn session_count(&self) -> usize {
+        self.by_id.lock().unwrap_or_else(|e| e.into_inner()).len()
+    }
+
+    fn remove_session(&self, session_id: u32) -> Option<Arc<UdpSessionState>> {
+        let removed = self
+            .by_id
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&session_id);
+        if let Some(session) = &removed {
+            self.sessions
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&session.peer);
+        }
+        removed
+    }
+}
+
+/// One claimed domain route. Held by the hub registry and by the
+/// owning session; the session reference is weak so the registry
+/// never keeps a dead session alive.
+struct DomainEntry {
+    local_host: StdMutex<String>,
+    local_port: StdMutex<u16>,
+    limiters: DirectionLimiters,
+    session_id: u32,
+    session: Weak<Session>,
+}
+
 /// Per-client session state, shared by the tasks serving one client.
 struct Session {
     id: u32,
@@ -516,14 +880,21 @@ struct Session {
     tx: FrameSink,
     peer: SocketAddr,
     registry: Mutex<HashMap<u32, Arc<StreamHandle>>>,
-    forwards: Mutex<HashMap<u16, AbortHandle>>,
+    forwards: Mutex<HashMap<u16, Arc<TcpForwardEntry>>>,
+    udp_forwards: Mutex<HashMap<u16, Arc<UdpForwardEntry>>>,
+    domains: Mutex<HashMap<(ForwardKind, String), Arc<DomainEntry>>>,
     pending: Mutex<HashMap<PendingKey, PendingEntry>>,
     next_stream_id: AtomicU32,
     next_wire_id: AtomicU32,
+    next_udp_session_id: AtomicU32,
     tasks: Mutex<JoinSet<()>>,
     closed: AtomicBool,
     shutdown_notify: Notify,
-    allowed_ports: Option<Vec<u16>>,
+    /// Per-client bandwidth limiters (both directions). Rate 0 =
+    /// unlimited; hot reload retunes in place.
+    limiters: DirectionLimiters,
+    /// Per-connection traffic counters (dashboard).
+    stats: Arc<TrafficCounters>,
 }
 
 impl Session {
@@ -532,7 +903,8 @@ impl Session {
         name: String,
         tx: FrameSink,
         peer: SocketAddr,
-        allowed_ports: Option<Vec<u16>>,
+        client_rate_bps: u64,
+        stats: Arc<TrafficCounters>,
     ) -> Self {
         Session {
             id,
@@ -541,14 +913,34 @@ impl Session {
             peer,
             registry: Mutex::new(HashMap::new()),
             forwards: Mutex::new(HashMap::new()),
+            udp_forwards: Mutex::new(HashMap::new()),
+            domains: Mutex::new(HashMap::new()),
             pending: Mutex::new(HashMap::new()),
             next_stream_id: AtomicU32::new(random_u32()),
             next_wire_id: AtomicU32::new(random_u32()),
+            next_udp_session_id: AtomicU32::new(random_u32()),
             tasks: Mutex::new(JoinSet::new()),
             closed: AtomicBool::new(false),
             shutdown_notify: Notify::new(),
-            allowed_ports,
+            limiters: DirectionLimiters::new(client_rate_bps),
+            stats,
         }
+    }
+
+    /// Combined forward count against MAX_FORWARDS_PER_CLIENT.
+    async fn forward_count(&self) -> usize {
+        self.forwards.lock().await.len()
+            + self.udp_forwards.lock().await.len()
+            + self.domains.lock().await.len()
+    }
+
+    async fn udp_session_count(&self) -> usize {
+        self.udp_forwards
+            .lock()
+            .await
+            .values()
+            .map(|e| e.session_count())
+            .sum()
     }
 
     fn is_closed(&self) -> bool {
@@ -567,11 +959,7 @@ impl Session {
 
     /// Allocate a wire id unique within its namespace on this client,
     /// skipping 0 on wrap. Caller holds the pending lock.
-    fn alloc_wire_id(
-        &self,
-        pending: &HashMap<PendingKey, PendingEntry>,
-        kind: PendingKind,
-    ) -> u32 {
+    fn alloc_wire_id(&self, pending: &HashMap<PendingKey, PendingEntry>, kind: PendingKind) -> u32 {
         loop {
             let candidate = self.next_wire_id.fetch_add(1, Ordering::Relaxed);
             if candidate == 0 {
@@ -586,9 +974,10 @@ impl Session {
         }
     }
 
-    /// Full teardown: stop listeners and streams, notify operators
-    /// with pending requests, abort every session task. Idempotent.
-    async fn shutdown(&self) {
+    /// Full teardown: stop listeners and streams, release domain
+    /// claims, notify operators with pending requests, abort
+    /// every session task. Idempotent.
+    async fn shutdown(&self, hub: &Hub) {
         if self.closed.swap(true, Ordering::SeqCst) {
             return;
         }
@@ -596,14 +985,47 @@ impl Session {
         self.tx.close();
         {
             let mut forwards = self.forwards.lock().await;
-            for (_, handle) in forwards.drain() {
-                handle.abort();
+            for (_, entry) in forwards.drain() {
+                if let Some(handle) = entry.abort.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                    handle.abort();
+                }
+            }
+        }
+        {
+            let mut udp_forwards = self.udp_forwards.lock().await;
+            for (_, entry) in udp_forwards.drain() {
+                if let Some(handle) = entry.abort.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                    handle.abort();
+                }
+            }
+        }
+        {
+            // Release domain claims, but only entries still owned
+            // by this session (a same-name reconnect may already
+            // have re-claimed them under a new session id).
+            let domains: Vec<(ForwardKind, String)> =
+                self.domains.lock().await.drain().map(|(k, _)| k).collect();
+            if !domains.is_empty() {
+                let mut registry = hub.domains.lock().await;
+                for key in domains {
+                    if registry
+                        .get(&key)
+                        .map(|e| e.session_id == self.id)
+                        .unwrap_or(false)
+                    {
+                        registry.remove(&key);
+                    }
+                }
             }
         }
         {
             let mut registry = self.registry.lock().await;
             for (_, handle) in registry.drain() {
-                handle.state.lock().unwrap_or_else(|e| e.into_inner()).closed = true;
+                handle
+                    .state
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .closed = true;
                 let _ = handle.queue.try_send(StreamMsg::Close);
                 handle.abort_tasks();
             }
@@ -616,7 +1038,12 @@ impl Session {
         };
         for ((_, kind, _), entry) in pending {
             cleanup_operator_routing(kind, &entry);
-            let frame = pending_error_frame(kind, entry.original_id, entry.established, "client disconnected");
+            let frame = pending_error_frame(
+                kind,
+                entry.original_id,
+                entry.established,
+                "client disconnected",
+            );
             let tx = entry.operator_tx.clone();
             tokio::spawn(async move {
                 let _ = timeout(Duration::from_secs(2), tx.send_control(frame)).await;
@@ -689,9 +1116,13 @@ fn pending_error_frame(
     }
 }
 
-/// Registry of connected tunnel clients.
+/// Registry of connected tunnel clients and claimed domains.
 struct Hub {
     clients: Mutex<HashMap<u32, Arc<Session>>>,
+    /// (kind, normalized domain) -> route. First authenticated
+    /// claimant wins; conflicts are rejected, never stolen. An
+    /// entry is released when its owning session ends.
+    domains: Mutex<HashMap<(ForwardKind, String), Arc<DomainEntry>>>,
     next_client_id: AtomicU32,
     next_operator_id: AtomicU32,
 }
@@ -700,6 +1131,7 @@ impl Hub {
     fn new() -> Self {
         Hub {
             clients: Mutex::new(HashMap::new()),
+            domains: Mutex::new(HashMap::new()),
             next_client_id: AtomicU32::new(1),
             next_operator_id: AtomicU32::new(1),
         }
@@ -763,8 +1195,7 @@ impl Hub {
     /// Drop every pending entry owned by `operator_id`, stopping its
     /// desktop sessions on the clients.
     async fn sweep_operator(&self, operator_id: u32) {
-        let clients: Vec<Arc<Session>> =
-            self.clients.lock().await.values().cloned().collect();
+        let clients: Vec<Arc<Session>> = self.clients.lock().await.values().cloned().collect();
         for session in clients {
             let desktop_wire_ids: Vec<u32> = {
                 let mut pending = session.pending.lock().await;
@@ -786,7 +1217,9 @@ impl Hub {
                 tokio::spawn(async move {
                     let _ = timeout(
                         Duration::from_secs(2),
-                        tx.send_control(Frame::DesktopStop { session_id: wire_id }),
+                        tx.send_control(Frame::DesktopStop {
+                            session_id: wire_id,
+                        }),
                     )
                     .await;
                 });
@@ -801,8 +1234,7 @@ impl Hub {
 
     /// Expire pending requests idle longer than the TTL.
     async fn sweep_pending_ttl(&self) {
-        let clients: Vec<Arc<Session>> =
-            self.clients.lock().await.values().cloned().collect();
+        let clients: Vec<Arc<Session>> = self.clients.lock().await.values().cloned().collect();
         for session in clients {
             let expired: Vec<(PendingKey, PendingEntry)> = {
                 let mut pending = session.pending.lock().await;
@@ -823,7 +1255,9 @@ impl Hub {
                     tokio::spawn(async move {
                         let _ = timeout(
                             Duration::from_secs(2),
-                            tx.send_control(Frame::DesktopStop { session_id: wire_id }),
+                            tx.send_control(Frame::DesktopStop {
+                                session_id: wire_id,
+                            }),
                         )
                         .await;
                     });
@@ -852,8 +1286,9 @@ impl Hub {
 struct ServerState {
     credentials: Credentials,
     bind_host: IpAddr,
-    allow_privileged_ports: bool,
-    client_ports: HashMap<String, Vec<u16>>,
+    listen: SocketAddr,
+    /// Reloadable forwarding rules (see [`LiveConfig`]).
+    live: RwLock<LiveConfig>,
     auth_limiter: Arc<AuthLimiter>,
     conn_limiter: Arc<ConnLimiter>,
     hub: Arc<Hub>,
@@ -865,11 +1300,131 @@ struct ServerState {
     /// mTLS required (`--tls-client-ca` configured): the acceptor
     /// verifies a client certificate during the handshake.
     mtls_required: bool,
+    started: Instant,
+    /// Running gateway listeners by kind: (port, accept task).
+    gateways: Mutex<HashMap<ForwardKind, (u16, AbortHandle)>>,
+    /// Running dashboard: (options, serve task).
+    dashboard_task: Mutex<Option<(DashboardOptions, AbortHandle)>>,
+    /// Non-reloadable startup values a reload must not contradict.
+    baseline: ReloadBaseline,
+}
+
+/// Startup values that hot reload may not change. Token digests
+/// only — the tokens themselves are not retained.
+struct ReloadBaseline {
+    listen: SocketAddr,
+    bind_host: IpAddr,
+    client_token_digest: Option<[u8; 32]>,
+    operator_token_digest: Option<[u8; 32]>,
+    client_token_digests: HashMap<String, [u8; 32]>,
+    tls_cert: Option<PathBuf>,
+    tls_key: Option<PathBuf>,
+    tls_cert_dir: Option<PathBuf>,
+    tls_names: Vec<String>,
+    tls_client_ca: Option<PathBuf>,
+}
+
+impl ReloadBaseline {
+    fn from_options(opts: &ServerOptions) -> ReloadBaseline {
+        ReloadBaseline {
+            listen: opts.listen,
+            bind_host: opts.bind_host,
+            client_token_digest: opts.client_token.as_deref().map(token_digest),
+            operator_token_digest: opts.operator_token.as_deref().map(token_digest),
+            client_token_digests: opts
+                .client_tokens
+                .iter()
+                .map(|(name, token)| (name.clone(), token_digest(token)))
+                .collect(),
+            tls_cert: opts.tls.cert_path.clone(),
+            tls_key: opts.tls.key_path.clone(),
+            tls_cert_dir: opts.tls.cert_dir.clone(),
+            tls_names: opts.tls.names.clone(),
+            tls_client_ca: opts.tls.client_ca.clone(),
+        }
+    }
+
+    /// Reject a reload whose file contradicts a non-reloadable
+    /// startup value. A key the file does not specify is treated
+    /// as unchanged (so CLI/env-supplied tokens keep working);
+    /// a key it specifies differently rejects the whole reload.
+    fn check_file(&self, cfg: &FileConfig) -> Result<()> {
+        let srv = cfg
+            .server
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("config file has no [server] section"))?;
+        if let Some(listen) = &srv.listen {
+            let addr = crate::config::parse_socket_addr(listen)
+                .map_err(|e| anyhow::anyhow!("bad listen in config: {}", e))?;
+            if addr != self.listen {
+                anyhow::bail!(
+                    "listen changed ({} -> {}): restart required, reload rejected",
+                    self.listen,
+                    addr
+                );
+            }
+        }
+        if let Some(bind) = &srv.bind {
+            let ip: IpAddr = bind
+                .parse()
+                .map_err(|_| anyhow::anyhow!("bad bind in config: {:?}", bind))?;
+            if ip != self.bind_host {
+                anyhow::bail!("bind changed: restart required, reload rejected");
+            }
+        }
+        if let Some(token) = &srv.token {
+            if self.client_token_digest != Some(token_digest(token)) {
+                anyhow::bail!("client token changed: restart required, reload rejected");
+            }
+        }
+        if let Some(token) = &srv.operator_token {
+            if self.operator_token_digest != Some(token_digest(token)) {
+                anyhow::bail!("operator token changed: restart required, reload rejected");
+            }
+        }
+        if !srv.client_tokens.is_empty() {
+            let digests: HashMap<String, [u8; 32]> = srv
+                .client_tokens
+                .iter()
+                .map(|(name, token)| (name.clone(), token_digest(token)))
+                .collect();
+            if digests != self.client_token_digests {
+                anyhow::bail!("per-client tokens changed: restart required, reload rejected");
+            }
+        }
+        let tls_checks: [(&str, &Option<String>, &Option<PathBuf>); 4] = [
+            ("tls_cert", &srv.tls_cert, &self.tls_cert),
+            ("tls_key", &srv.tls_key, &self.tls_key),
+            ("tls_cert_dir", &srv.tls_cert_dir, &self.tls_cert_dir),
+            ("tls_client_ca", &srv.tls_client_ca, &self.tls_client_ca),
+        ];
+        for (what, file_value, baseline) in tls_checks {
+            if let Some(value) = file_value {
+                if baseline.as_deref() != Some(std::path::Path::new(value)) {
+                    anyhow::bail!("{} changed: restart required, reload rejected", what);
+                }
+            }
+        }
+        if let Some(names) = &srv.tls_names {
+            if *names != self.tls_names {
+                anyhow::bail!("tls_names changed: restart required, reload rejected");
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Run the server until the process is stopped.
 pub async fn run_server(opts: ServerOptions) -> Result<()> {
     let credentials = Credentials::build(&opts)?;
+    let live = LiveConfig::from_options(&opts);
+    live.validate()?;
+    if opts.http_port == Some(opts.listen.port()) && opts.bind_host == opts.listen.ip() {
+        anyhow::bail!("http_port collides with the control listen address");
+    }
+    if opts.https_port == Some(opts.listen.port()) && opts.bind_host == opts.listen.ip() {
+        anyhow::bail!("https_port collides with the control listen address");
+    }
     // Identity before listening: a bad cert/key or a half-present
     // generated pair fails startup, never a half-open server.
     let identity = load_server_identity(&opts.tls, opts.listen)?;
@@ -904,26 +1459,49 @@ pub async fn run_server(opts: ServerOptions) -> Result<()> {
         );
     }
     let listener = TcpListener::bind(opts.listen).await?;
+    let baseline = ReloadBaseline::from_options(&opts);
     let state = Arc::new(ServerState {
         credentials,
         bind_host: opts.bind_host,
-        allow_privileged_ports: opts.allow_privileged_ports,
-        client_ports: opts.client_ports.clone(),
+        listen: opts.listen,
+        live: RwLock::new(live),
         auth_limiter: Arc::new(AuthLimiter::default()),
         conn_limiter: Arc::new(ConnLimiter::default()),
         hub: Arc::new(Hub::new()),
         traffic_total: TrafficCounters::new(),
         mtls_required: identity.client_auth_required,
         tls_acceptor: identity.acceptor,
+        started: Instant::now(),
+        gateways: Mutex::new(HashMap::new()),
+        dashboard_task: Mutex::new(None),
+        baseline,
     });
+    // Gateways + dashboard bind before the accept loop: a bad
+    // gateway/dashboard address fails startup, never a half-open
+    // server that silently lacks the configured surface.
+    {
+        let live = state.live.read().await.clone();
+        apply_gateways_and_dashboard(&state, &live).await?;
+    }
     tracing::info!("server listening for TLS clients on {}", opts.listen);
     tracing::info!("forwarded ports will bind on {}", opts.bind_host);
     if state.credentials.has_operator() {
         tracing::info!("operator connections enabled (operator token configured)");
     } else {
-        tracing::warn!(
-            "no operator token configured: operator connections will be rejected"
+        tracing::warn!("no operator token configured: operator connections will be rejected");
+    }
+
+    // Config hot-reload watcher (forwarding rules only).
+    if let Some(config_path) = &opts.config_path {
+        tracing::info!(
+            "watching {} for forwarding-rule changes (hot reload, 1s poll)",
+            config_path.display()
         );
+        let state = state.clone();
+        let config_path = config_path.clone();
+        tokio::spawn(async move {
+            watch_config(state, config_path).await;
+        });
     }
 
     // Pending-request TTL sweep + auth limiter pruning.
@@ -976,7 +1554,10 @@ pub async fn run_server(opts: ServerOptions) -> Result<()> {
 /// must already be closed so queued frames flush first.
 async fn finish_writer(sink: &FrameSink, writer_task: &mut tokio::task::JoinHandle<()>) {
     sink.close();
-    if timeout(Duration::from_secs(5), &mut *writer_task).await.is_err() {
+    if timeout(Duration::from_secs(5), &mut *writer_task)
+        .await
+        .is_err()
+    {
         writer_task.abort();
         let _ = writer_task.await;
     }
@@ -1124,14 +1705,7 @@ async fn handle_connection(stream: TcpStream, peer: SocketAddr, state: Arc<Serve
             let operator_id = state.hub.alloc_operator_id();
             tracing::info!("operator {} connected from {}", operator_id, peer);
             let ping_task = spawn_ping(sink.clone());
-            run_operator_loop(
-                &mut reader,
-                sink.clone(),
-                state.clone(),
-                operator_id,
-                peer,
-            )
-            .await;
+            run_operator_loop(&mut reader, sink.clone(), state.clone(), operator_id, peer).await;
             ping_task.abort();
             state.hub.sweep_operator(operator_id).await;
             tracing::info!("operator {} disconnected", peer);
@@ -1177,8 +1751,15 @@ async fn run_client_session(
     stats: Arc<TrafficCounters>,
 ) {
     let id = state.hub.alloc_client_id();
-    let allowed_ports = state.client_ports.get(&name).cloned();
-    let session = Arc::new(Session::new(id, name, sink.clone(), peer, allowed_ports));
+    let client_rate = state.live.read().await.client_rate(&name);
+    let session = Arc::new(Session::new(
+        id,
+        name,
+        sink.clone(),
+        peer,
+        client_rate,
+        stats.clone(),
+    ));
     tracing::info!(
         "client {} registered as id {} ({})",
         peer,
@@ -1193,13 +1774,13 @@ async fn run_client_session(
             old.id,
             old.peer
         );
-        old.shutdown().await;
+        old.shutdown(&state.hub).await;
     }
     let ping_task = spawn_ping(sink.clone());
     run_tunnel_loop(&mut reader, session.clone(), state.clone()).await;
     ping_task.abort();
     state.hub.unregister(id).await;
-    session.shutdown().await;
+    session.shutdown(&state.hub).await;
     finish_writer(&sink, &mut writer_task).await;
     let snap = stats.snapshot();
     let total = state.traffic_total.snapshot();
@@ -1305,11 +1886,7 @@ async fn relay_to_operator(
             // wait for capacity; on Full (operator stuck past
             // RELAY_WAIT) close the transfer and notify via the
             // control channel.
-            match entry
-                .operator_tx
-                .send_data_timeout(frame, RELAY_WAIT)
-                .await
-            {
+            match entry.operator_tx.send_data_timeout(frame, RELAY_WAIT).await {
                 Ok(()) => {}
                 Err(SinkError::Full) => {
                     tracing::warn!(
@@ -1349,10 +1926,13 @@ async fn relay_to_operator(
             }
         }
         _ => {
-            if timeout(Duration::from_secs(5), entry.operator_tx.send_control(frame))
-                .await
-                .map(|r| r.is_err())
-                .unwrap_or(true)
+            if timeout(
+                Duration::from_secs(5),
+                entry.operator_tx.send_control(frame),
+            )
+            .await
+            .map(|r| r.is_err())
+            .unwrap_or(true)
             {
                 tracing::warn!(
                     "operator {} unreachable; dropping {:?} reply {}",
@@ -1373,7 +1953,11 @@ async fn relay_to_operator(
 async fn close_stream(session: &Arc<Session>, stream_id: u32, notify_client: bool) {
     let handle = session.registry.lock().await.remove(&stream_id);
     if let Some(handle) = handle {
-        handle.state.lock().unwrap_or_else(|e| e.into_inner()).closed = true;
+        handle
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .closed = true;
         // Let the writer drain queued data before closing: aborting
         // it here would discard a half-close reply still in queue.
         // Only abort the writer when the queue is full (slow public
@@ -1388,12 +1972,7 @@ async fn close_stream(session: &Arc<Session>, stream_id: u32, notify_client: boo
                 h.abort();
             }
         }
-        if let Some(h) = handle
-            .pump
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .take()
-        {
+        if let Some(h) = handle.pump.lock().unwrap_or_else(|e| e.into_inner()).take() {
             h.abort();
         }
     }
@@ -1480,6 +2059,120 @@ async fn run_tunnel_loop(
                     break;
                 }
             }
+            Frame::RegisterUdpForward {
+                remote_port,
+                local_host,
+                local_port,
+            } => {
+                let fwd = Forward {
+                    remote_port,
+                    local_host,
+                    local_port,
+                };
+                let result = start_udp_forward(&session, &state, fwd).await;
+                let ack = match result {
+                    Ok(()) => Frame::UdpForwardAck {
+                        remote_port,
+                        ok: true,
+                        message: "listening".to_string(),
+                    },
+                    Err(e) => {
+                        tracing::info!("client {} udp forward {} failed: {}", peer, remote_port, e);
+                        Frame::UdpForwardAck {
+                            remote_port,
+                            ok: false,
+                            message: trunc_msg(&e.to_string()),
+                        }
+                    }
+                };
+                if timeout(Duration::from_secs(5), session.tx.send_control(ack))
+                    .await
+                    .map(|r| r.is_err())
+                    .unwrap_or(true)
+                {
+                    break;
+                }
+            }
+            Frame::RegisterDomain {
+                kind,
+                domain,
+                local_host,
+                local_port,
+            } => {
+                let result =
+                    register_domain(&session, &state, kind, &domain, local_host, local_port).await;
+                let ack = match result {
+                    Ok(normalized) => Frame::DomainAck {
+                        kind,
+                        domain: normalized,
+                        ok: true,
+                        message: "registered".to_string(),
+                    },
+                    Err(e) => {
+                        tracing::info!(
+                            "client {} domain {} ({}) failed: {}",
+                            peer,
+                            sanitize_for_log(&domain),
+                            kind.as_str(),
+                            e
+                        );
+                        Frame::DomainAck {
+                            kind,
+                            domain: domain.clone(),
+                            ok: false,
+                            message: trunc_msg(&e.to_string()),
+                        }
+                    }
+                };
+                if timeout(Duration::from_secs(5), session.tx.send_control(ack))
+                    .await
+                    .map(|r| r.is_err())
+                    .unwrap_or(true)
+                {
+                    break;
+                }
+            }
+            Frame::UnregisterForward {
+                kind,
+                remote_port,
+                domain,
+            } => {
+                let (ok, message) =
+                    unregister_forward(&session, &state, kind, remote_port, &domain).await;
+                let ack = Frame::UnregisterAck {
+                    kind,
+                    remote_port,
+                    domain,
+                    ok,
+                    message,
+                };
+                if timeout(Duration::from_secs(5), session.tx.send_control(ack))
+                    .await
+                    .map(|r| r.is_err())
+                    .unwrap_or(true)
+                {
+                    break;
+                }
+            }
+            Frame::UdpPacket {
+                session_id,
+                remote_port,
+                data,
+            } => {
+                relay_udp_reply(&session, session_id, remote_port, data).await;
+            }
+            Frame::UdpSessionClose { session_id } => {
+                let entries: Vec<Arc<UdpForwardEntry>> = session
+                    .udp_forwards
+                    .lock()
+                    .await
+                    .values()
+                    .cloned()
+                    .collect();
+                for entry in entries {
+                    entry.remove_session(session_id);
+                }
+            }
             Frame::StreamData { stream_id, data } => {
                 let handle = session.registry.lock().await.get(&stream_id).cloned();
                 if let Some(handle) = handle {
@@ -1487,12 +2180,30 @@ async fn run_tunnel_loop(
                     // client (this dispatch loop pauses reading its
                     // control channel) instead of killing a healthy
                     // bulk stream; only a public consumer stuck past
-                    // RELAY_WAIT loses the stream.
-                    if timeout(RELAY_WAIT, handle.queue.send(StreamMsg::Data(data)))
+                    // RELAY_WAIT loses the stream. When the stream
+                    // is rate limited the writer paces per queue
+                    // message, so split into 8 KiB messages: a queue
+                    // slot then frees every 8 KiB/rate seconds and
+                    // even a very low rate cannot look like a stuck
+                    // consumer.
+                    let limited = handle.tunnel_limiters.from_client.is_limited()
+                        || handle.client_limiters.from_client.is_limited();
+                    let chunk_size = if limited { 8192 } else { usize::MAX };
+                    let mut failed = false;
+                    for chunk in data.chunks(chunk_size) {
+                        if timeout(
+                            RELAY_WAIT,
+                            handle.queue.send(StreamMsg::Data(chunk.to_vec())),
+                        )
                         .await
                         .map(|r| r.is_err())
                         .unwrap_or(true)
-                    {
+                        {
+                            failed = true;
+                            break;
+                        }
+                    }
+                    if failed {
                         tracing::warn!(
                             "client {} stream {} public side too slow; closing stream",
                             peer,
@@ -1521,11 +2232,8 @@ async fn run_tunnel_loop(
                         // stream; the writer drains CloseWrite+Close.
                         session.registry.lock().await.remove(&stream_id);
                         let _ = handle.queue.try_send(StreamMsg::Close);
-                        if let Some(h) = handle
-                            .pump
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .take()
+                        if let Some(h) =
+                            handle.pump.lock().unwrap_or_else(|e| e.into_inner()).take()
                         {
                             h.abort();
                         }
@@ -1536,27 +2244,48 @@ async fn run_tunnel_loop(
                 close_stream(&session, stream_id, false).await;
             }
             // --- operator-request responses ---
-            Frame::ShellOutput { session_id, stream, data } => {
+            Frame::ShellOutput {
+                session_id,
+                stream,
+                data,
+            } => {
                 relay_to_operator(
                     &session,
                     &[PendingKind::Shell],
                     session_id,
-                    Frame::ShellOutput { session_id, stream, data },
+                    Frame::ShellOutput {
+                        session_id,
+                        stream,
+                        data,
+                    },
                     false,
                 )
                 .await;
             }
-            Frame::ShellExit { session_id, code, message } => {
+            Frame::ShellExit {
+                session_id,
+                code,
+                message,
+            } => {
                 relay_to_operator(
                     &session,
                     &[PendingKind::Shell],
                     session_id,
-                    Frame::ShellExit { session_id, code, message: trunc_msg(&message) },
+                    Frame::ShellExit {
+                        session_id,
+                        code,
+                        message: trunc_msg(&message),
+                    },
                     true,
                 )
                 .await;
             }
-            Frame::FileListResult { request_id, ok, message, entries } => {
+            Frame::FileListResult {
+                request_id,
+                ok,
+                message,
+                entries,
+            } => {
                 relay_to_operator(
                     &session,
                     &[PendingKind::FileList],
@@ -1571,7 +2300,13 @@ async fn run_tunnel_loop(
                 )
                 .await;
             }
-            Frame::FileGetMeta { request_id, ok, message, size, sha256 } => {
+            Frame::FileGetMeta {
+                request_id,
+                ok,
+                message,
+                size,
+                sha256,
+            } => {
                 relay_to_operator(
                     &session,
                     &[PendingKind::FileGet],
@@ -1607,27 +2342,49 @@ async fn run_tunnel_loop(
                 )
                 .await;
             }
-            Frame::FilePutAck { request_id, ok, message } => {
+            Frame::FilePutAck {
+                request_id,
+                ok,
+                message,
+            } => {
                 relay_to_operator(
                     &session,
                     &[PendingKind::FilePut],
                     request_id,
-                    Frame::FilePutAck { request_id, ok, message: trunc_msg(&message) },
+                    Frame::FilePutAck {
+                        request_id,
+                        ok,
+                        message: trunc_msg(&message),
+                    },
                     !ok,
                 )
                 .await;
             }
-            Frame::FileResult { request_id, ok, message } => {
+            Frame::FileResult {
+                request_id,
+                ok,
+                message,
+            } => {
                 relay_to_operator(
                     &session,
                     &[PendingKind::FilePut],
                     request_id,
-                    Frame::FileResult { request_id, ok, message: trunc_msg(&message) },
+                    Frame::FileResult {
+                        request_id,
+                        ok,
+                        message: trunc_msg(&message),
+                    },
                     true,
                 )
                 .await;
             }
-            Frame::DesktopStartAck { session_id, ok, message, width, height } => {
+            Frame::DesktopStartAck {
+                session_id,
+                ok,
+                message,
+                width,
+                height,
+            } => {
                 relay_to_operator(
                     &session,
                     &[PendingKind::Desktop],
@@ -1643,12 +2400,26 @@ async fn run_tunnel_loop(
                 )
                 .await;
             }
-            Frame::DesktopFrame { session_id, seq, width, height, format, data } => {
+            Frame::DesktopFrame {
+                session_id,
+                seq,
+                width,
+                height,
+                format,
+                data,
+            } => {
                 relay_to_operator(
                     &session,
                     &[PendingKind::Desktop],
                     session_id,
-                    Frame::DesktopFrame { session_id, seq, width, height, format, data },
+                    Frame::DesktopFrame {
+                        session_id,
+                        seq,
+                        width,
+                        height,
+                        format,
+                        data,
+                    },
                     false,
                 )
                 .await;
@@ -1684,12 +2455,14 @@ async fn run_tunnel_loop(
     }
 }
 
-/// Validate and bind one forward; spawn its accept loop.
-async fn start_forward_listener(
+/// Validate a port forward (TCP or UDP) against the live rules:
+/// port sanity, privileged-port rule, per-client allowlist. The
+/// same rules govern both transports.
+async fn validate_port_forward(
     session: &Arc<Session>,
     state: &Arc<ServerState>,
-    fwd: Forward,
-) -> Result<()> {
+    fwd: &Forward,
+) -> Result<LiveConfig> {
     if fwd.remote_port == 0 {
         anyhow::bail!("remote port 0 is not allowed");
     }
@@ -1699,29 +2472,49 @@ async fn start_forward_listener(
     if fwd.local_host.is_empty() || fwd.local_host.len() > 255 {
         anyhow::bail!("bad local host");
     }
-    if fwd.remote_port < 1024 && !state.allow_privileged_ports {
+    let live = state.live.read().await.clone();
+    if fwd.remote_port < 1024 && !live.allow_privileged_ports {
         anyhow::bail!(
             "remote port {} is privileged (<1024) and not allowed on this server",
             fwd.remote_port
         );
     }
-    if let Some(allowed) = &session.allowed_ports {
-        if !allowed.contains(&fwd.remote_port) {
-            anyhow::bail!(
-                "remote port {} is not in the allowlist for client {:?}",
-                fwd.remote_port,
-                sanitize_for_log(&session.name)
-            );
-        }
+    if !live.port_allowed(&session.name, fwd.remote_port) {
+        anyhow::bail!(
+            "remote port {} is not in the allowlist for client {:?}",
+            fwd.remote_port,
+            sanitize_for_log(&session.name)
+        );
     }
+    Ok(live)
+}
+
+/// Validate and bind one TCP forward; spawn its accept loop.
+/// Re-registering a port this session already holds updates the
+/// declared local target (config hot reload) instead of failing.
+async fn start_forward_listener(
+    session: &Arc<Session>,
+    state: &Arc<ServerState>,
+    fwd: Forward,
+) -> Result<()> {
+    let live = validate_port_forward(session, state, &fwd).await?;
     {
         let forwards = session.forwards.lock().await;
-        if forwards.contains_key(&fwd.remote_port) {
-            anyhow::bail!("remote port {} already registered by this client", fwd.remote_port);
+        if let Some(entry) = forwards.get(&fwd.remote_port) {
+            *entry.fwd.lock().unwrap_or_else(|e| e.into_inner()) = fwd.clone();
+            tracing::info!(
+                "client {} ({}) tcp forward :{} updated -> {}:{}",
+                session.peer,
+                sanitize_for_log(&session.name),
+                fwd.remote_port,
+                sanitize_for_log(&fwd.local_host),
+                fwd.local_port
+            );
+            return Ok(());
         }
-        if forwards.len() >= MAX_FORWARDS_PER_CLIENT {
-            anyhow::bail!("too many forwards (max {})", MAX_FORWARDS_PER_CLIENT);
-        }
+    }
+    if session.forward_count().await >= MAX_FORWARDS_PER_CLIENT {
+        anyhow::bail!("too many forwards (max {})", MAX_FORWARDS_PER_CLIENT);
     }
     let addr = SocketAddr::new(state.bind_host, fwd.remote_port);
     let listener = TcpListener::bind(addr).await?;
@@ -1733,21 +2526,537 @@ async fn start_forward_listener(
         sanitize_for_log(&fwd.local_host),
         fwd.local_port
     );
-    let remote_port = fwd.remote_port;
+    let entry = Arc::new(TcpForwardEntry {
+        fwd: StdMutex::new(fwd.clone()),
+        abort: StdMutex::new(None),
+        limiters: DirectionLimiters::new(live.tunnel_rate_limit_bps),
+    });
     let handle = session
-        .spawn(accept_loop(session.clone(), listener, fwd))
+        .spawn(accept_loop(session.clone(), listener, entry.clone()))
         .await;
+    *entry.abort.lock().unwrap_or_else(|e| e.into_inner()) = Some(handle);
     let mut forwards = session.forwards.lock().await;
     if session.is_closed() {
-        handle.abort();
+        if let Some(h) = entry.abort.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            h.abort();
+        }
         anyhow::bail!("client session closed");
     }
-    forwards.insert(remote_port, handle);
+    forwards.insert(fwd.remote_port, entry);
     Ok(())
 }
 
-/// Accept loop for one forwarded public port.
-async fn accept_loop(session: Arc<Session>, listener: TcpListener, fwd: Forward) {
+/// Validate and bind one UDP forward; spawn its receive loop.
+/// Same privileged/allowlist rules as TCP. Re-registering updates
+/// the declared local target.
+async fn start_udp_forward(
+    session: &Arc<Session>,
+    state: &Arc<ServerState>,
+    fwd: Forward,
+) -> Result<()> {
+    let live = validate_port_forward(session, state, &fwd).await?;
+    {
+        let udp_forwards = session.udp_forwards.lock().await;
+        if let Some(entry) = udp_forwards.get(&fwd.remote_port) {
+            *entry.fwd.lock().unwrap_or_else(|e| e.into_inner()) = fwd.clone();
+            tracing::info!(
+                "client {} ({}) udp forward :{} updated -> {}:{}",
+                session.peer,
+                sanitize_for_log(&session.name),
+                fwd.remote_port,
+                sanitize_for_log(&fwd.local_host),
+                fwd.local_port
+            );
+            return Ok(());
+        }
+    }
+    if session.forward_count().await >= MAX_FORWARDS_PER_CLIENT {
+        anyhow::bail!("too many forwards (max {})", MAX_FORWARDS_PER_CLIENT);
+    }
+    let addr = SocketAddr::new(state.bind_host, fwd.remote_port);
+    let socket = Arc::new(UdpSocket::bind(addr).await?);
+    tracing::info!(
+        "client {} ({}) forwarding public udp {} -> {}:{}",
+        session.peer,
+        sanitize_for_log(&session.name),
+        addr,
+        sanitize_for_log(&fwd.local_host),
+        fwd.local_port
+    );
+    let entry = Arc::new(UdpForwardEntry {
+        fwd: StdMutex::new(fwd.clone()),
+        socket,
+        abort: StdMutex::new(None),
+        limiters: DirectionLimiters::new(live.tunnel_rate_limit_bps),
+        sessions: StdMutex::new(HashMap::new()),
+        by_id: StdMutex::new(HashMap::new()),
+        dropped: AtomicU64::new(0),
+    });
+    let handle = session
+        .spawn(udp_recv_loop(session.clone(), entry.clone()))
+        .await;
+    *entry.abort.lock().unwrap_or_else(|e| e.into_inner()) = Some(handle);
+    let mut udp_forwards = session.udp_forwards.lock().await;
+    if session.is_closed() {
+        if let Some(h) = entry.abort.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            h.abort();
+        }
+        anyhow::bail!("client session closed");
+    }
+    udp_forwards.insert(fwd.remote_port, entry);
+    Ok(())
+}
+
+/// Receive loop for one UDP forward: map sender addresses to
+/// session ids, enforce size/session/pps/rate caps (drop + count,
+/// never queue), relay datagrams to the client, and reap idle
+/// sessions.
+async fn udp_recv_loop(session: Arc<Session>, entry: Arc<UdpForwardEntry>) {
+    let remote_port = entry
+        .fwd
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remote_port;
+    let mut buf = vec![0u8; 65536];
+    loop {
+        if session.is_closed() {
+            return;
+        }
+        let received = timeout(Duration::from_secs(5), entry.socket.recv_from(&mut buf)).await;
+        // Idle-session reaping on every wakeup.
+        let idle: Vec<u32> = entry
+            .by_id
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .filter(|s| s.idle_for() > UDP_IDLE_TIMEOUT)
+            .map(|s| s.id)
+            .collect();
+        for session_id in idle {
+            if entry.remove_session(session_id).is_some() {
+                tracing::debug!(
+                    "client {} udp session {} on :{} reaped (idle)",
+                    session.peer,
+                    session_id,
+                    remote_port
+                );
+                let tx = session.tx.clone();
+                tokio::spawn(async move {
+                    let _ = timeout(
+                        Duration::from_secs(2),
+                        tx.send_control(Frame::UdpSessionClose { session_id }),
+                    )
+                    .await;
+                });
+            }
+        }
+        let (n, peer) = match received {
+            Ok(Ok(v)) => v,
+            Ok(Err(e)) => {
+                tracing::warn!(
+                    "client {} udp forward :{} recv error: {}",
+                    session.peer,
+                    remote_port,
+                    e
+                );
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                continue;
+            }
+            Err(_) => continue, // tick: reaping above was the point
+        };
+        if n > MAX_UDP_PACKET_SIZE {
+            entry.dropped.fetch_add(1, Ordering::Relaxed);
+            continue;
+        }
+        // Find or create the session for this sender.
+        let existing = entry
+            .sessions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&peer)
+            .cloned();
+        let udp_session = match existing {
+            Some(existing) => existing,
+            None => {
+                if entry.session_count() >= MAX_UDP_SESSIONS_PER_FORWARD
+                    || session.udp_session_count().await >= MAX_UDP_SESSIONS_PER_CLIENT
+                {
+                    entry.dropped.fetch_add(1, Ordering::Relaxed);
+                    continue;
+                }
+                let mut id = session.next_udp_session_id.fetch_add(1, Ordering::Relaxed);
+                let created = {
+                    let mut sessions = entry.sessions.lock().unwrap_or_else(|e| e.into_inner());
+                    let mut by_id = entry.by_id.lock().unwrap_or_else(|e| e.into_inner());
+                    while id == 0 || by_id.contains_key(&id) {
+                        id = session.next_udp_session_id.fetch_add(1, Ordering::Relaxed);
+                    }
+                    let created = Arc::new(UdpSessionState::new(id, peer));
+                    sessions.insert(peer, created.clone());
+                    by_id.insert(id, created.clone());
+                    created
+                };
+                created
+            }
+        };
+        forward_udp_datagram(&session, &entry, &udp_session, remote_port, &buf[..n]);
+    }
+}
+
+/// Apply pps/rate caps and relay one public datagram to the
+/// client. Datagram semantics throughout: drop + count, never
+/// queue.
+fn forward_udp_datagram(
+    session: &Arc<Session>,
+    entry: &Arc<UdpForwardEntry>,
+    udp_session: &Arc<UdpSessionState>,
+    remote_port: u16,
+    data: &[u8],
+) {
+    if !udp_session.allow_packet()
+        || !entry.limiters.to_client.try_acquire(data.len())
+        || !session.limiters.to_client.try_acquire(data.len())
+    {
+        entry.dropped.fetch_add(1, Ordering::Relaxed);
+        return;
+    }
+    udp_session.touch();
+    let frame = Frame::UdpPacket {
+        session_id: udp_session.id,
+        remote_port,
+        data: data.to_vec(),
+    };
+    if session.tx.try_send_data(frame).is_err() {
+        entry.dropped.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// Relay one client UDP reply to its public sender. Unknown
+/// forward/session, oversize, pps or rate excess: drop + count.
+async fn relay_udp_reply(session: &Arc<Session>, session_id: u32, remote_port: u16, data: Vec<u8>) {
+    let entry = session.udp_forwards.lock().await.get(&remote_port).cloned();
+    let Some(entry) = entry else {
+        return;
+    };
+    let udp_session = entry
+        .by_id
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&session_id)
+        .cloned();
+    let Some(udp_session) = udp_session else {
+        entry.dropped.fetch_add(1, Ordering::Relaxed);
+        return;
+    };
+    if data.len() > MAX_UDP_PACKET_SIZE
+        || !udp_session.allow_packet()
+        || !entry.limiters.from_client.try_acquire(data.len())
+        || !session.limiters.from_client.try_acquire(data.len())
+    {
+        entry.dropped.fetch_add(1, Ordering::Relaxed);
+        return;
+    }
+    udp_session.touch();
+    if entry.socket.send_to(&data, udp_session.peer).await.is_err() {
+        entry.dropped.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// Claim a domain route for this session. First authenticated
+/// claimant wins; a conflicting claim by another session is
+/// rejected (the owner's identity is not revealed). Re-claiming
+/// by the same session updates the local target. Returns the
+/// normalized domain.
+async fn register_domain(
+    session: &Arc<Session>,
+    state: &Arc<ServerState>,
+    kind: ForwardKind,
+    domain_raw: &str,
+    local_host: String,
+    local_port: u16,
+) -> Result<String> {
+    if !kind.is_domain() {
+        anyhow::bail!("register-domain kind must be http or https");
+    }
+    let domain = crate::vhost::normalize_domain(domain_raw)
+        .ok_or_else(|| anyhow::anyhow!("invalid domain name"))?;
+    if local_port == 0 {
+        anyhow::bail!("local port 0 is not allowed");
+    }
+    if local_host.is_empty() || local_host.len() > 255 {
+        anyhow::bail!("bad local host");
+    }
+    let live = state.live.read().await.clone();
+    if !live.gateway_enabled(kind) {
+        anyhow::bail!(
+            "{} gateway is not enabled on this server (set {}_port in the server config)",
+            kind.as_str(),
+            kind.as_str()
+        );
+    }
+    if !live.domain_allowed(&session.name, &domain) {
+        anyhow::bail!(
+            "domain {} is not in the allowlist for client {:?}",
+            domain,
+            sanitize_for_log(&session.name)
+        );
+    }
+    let key = (kind, domain.clone());
+    let mut registry = state.hub.domains.lock().await;
+    if let Some(existing) = registry.get(&key) {
+        if existing.session_id != session.id {
+            anyhow::bail!("domain {} is already registered", domain);
+        }
+        *existing
+            .local_host
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = local_host;
+        *existing
+            .local_port
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = local_port;
+        tracing::info!(
+            "client {} ({}) {} domain {} updated",
+            session.peer,
+            sanitize_for_log(&session.name),
+            kind.as_str(),
+            domain
+        );
+        return Ok(domain);
+    }
+    if session.forward_count().await >= MAX_FORWARDS_PER_CLIENT {
+        anyhow::bail!("too many forwards (max {})", MAX_FORWARDS_PER_CLIENT);
+    }
+    let entry = Arc::new(DomainEntry {
+        local_host: StdMutex::new(local_host),
+        local_port: StdMutex::new(local_port),
+        limiters: DirectionLimiters::new(live.tunnel_rate_limit_bps),
+        session_id: session.id,
+        session: Arc::downgrade(session),
+    });
+    registry.insert(key.clone(), entry.clone());
+    drop(registry);
+    session.domains.lock().await.insert(key, entry);
+    if session.is_closed() {
+        // Session died mid-registration: release the claim.
+        let mut registry = state.hub.domains.lock().await;
+        if registry
+            .get(&(kind, domain.clone()))
+            .map(|e| e.session_id == session.id)
+            .unwrap_or(false)
+        {
+            registry.remove(&(kind, domain.clone()));
+        }
+        anyhow::bail!("client session closed");
+    }
+    tracing::info!(
+        "client {} ({}) claimed {} domain {}",
+        session.peer,
+        sanitize_for_log(&session.name),
+        kind.as_str(),
+        domain
+    );
+    Ok(domain)
+}
+
+/// Remove one of the session's forwards. Idempotent: removing a
+/// forward that is already gone succeeds ("already removed"), so
+/// config-reload diffs never fail on a race with server-side
+/// removal. `notify` sends the client a ForwardRemoved notice
+/// (server-initiated removal; not used for client-initiated
+/// unregister, which gets an UnregisterAck instead).
+async fn remove_forward(
+    session: &Arc<Session>,
+    state: &Arc<ServerState>,
+    kind: ForwardKind,
+    remote_port: u16,
+    domain: &str,
+    notify: bool,
+    reason: &str,
+) -> bool {
+    let removed = match kind {
+        ForwardKind::Tcp => {
+            let entry = session.forwards.lock().await.remove(&remote_port);
+            if let Some(entry) = entry {
+                if let Some(handle) = entry.abort.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                    handle.abort();
+                }
+                true
+            } else {
+                false
+            }
+        }
+        ForwardKind::Udp => {
+            let entry = session.udp_forwards.lock().await.remove(&remote_port);
+            if let Some(entry) = entry {
+                if let Some(handle) = entry.abort.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                    handle.abort();
+                }
+                true
+            } else {
+                false
+            }
+        }
+        ForwardKind::HttpDomain | ForwardKind::HttpsDomain => {
+            let normalized = crate::vhost::normalize_domain(domain)
+                .unwrap_or_else(|| domain.to_ascii_lowercase());
+            let key = (kind, normalized);
+            let owned = session.domains.lock().await.remove(&key).is_some();
+            if owned {
+                let mut registry = state.hub.domains.lock().await;
+                if registry
+                    .get(&key)
+                    .map(|e| e.session_id == session.id)
+                    .unwrap_or(false)
+                {
+                    registry.remove(&key);
+                }
+            }
+            owned
+        }
+    };
+    if removed {
+        tracing::info!(
+            "client {} ({}) {} forward {} removed ({})",
+            session.peer,
+            sanitize_for_log(&session.name),
+            kind.as_str(),
+            if kind.is_domain() {
+                domain.to_string()
+            } else {
+                remote_port.to_string()
+            },
+            reason
+        );
+        if notify {
+            let tx = session.tx.clone();
+            let frame = Frame::ForwardRemoved {
+                kind,
+                remote_port,
+                domain: domain.to_string(),
+                message: trunc_msg(reason),
+            };
+            tokio::spawn(async move {
+                let _ = timeout(Duration::from_secs(2), tx.send_control(frame)).await;
+            });
+        }
+    }
+    removed
+}
+
+/// Client-initiated unregister (config hot reload on the client).
+async fn unregister_forward(
+    session: &Arc<Session>,
+    state: &Arc<ServerState>,
+    kind: ForwardKind,
+    remote_port: u16,
+    domain: &str,
+) -> (bool, String) {
+    let removed = remove_forward(
+        session,
+        state,
+        kind,
+        remote_port,
+        domain,
+        false,
+        "unregistered by client",
+    )
+    .await;
+    if removed {
+        (true, "removed".to_string())
+    } else {
+        (true, "already removed".to_string())
+    }
+}
+
+/// Open one public connection as a stream on `session`: allocate
+/// the stream id (per-client cap), spawn writer + pump, tell the
+/// client to dial (`open_frame`), and relay `initial` bytes
+/// (gateway head) ahead of the socket pump. Returns false when
+/// the connection was refused (cap / client unreachable).
+#[allow(clippy::too_many_arguments)]
+async fn open_public_stream(
+    session: &Arc<Session>,
+    conn: TcpStream,
+    peer: SocketAddr,
+    tunnel_limiters: DirectionLimiters,
+    label: String,
+    open_frame: impl FnOnce(u32) -> Frame,
+    initial: Vec<u8>,
+) -> bool {
+    let (stream_id, handle, queue_rx) = {
+        let mut registry = session.registry.lock().await;
+        if registry.len() >= MAX_STREAMS_PER_CLIENT {
+            tracing::warn!(
+                "client {} stream cap reached; refusing public connection from {}",
+                session.peer,
+                peer
+            );
+            return false;
+        }
+        let mut id = session.next_stream_id.fetch_add(1, Ordering::Relaxed);
+        while id == 0 || registry.contains_key(&id) {
+            id = session.next_stream_id.fetch_add(1, Ordering::Relaxed);
+        }
+        let (queue_tx, queue_rx) = mpsc::channel(STREAM_QUEUE_CAPACITY);
+        let handle = Arc::new(StreamHandle::new(
+            queue_tx,
+            tunnel_limiters,
+            session.limiters.clone(),
+            label,
+        ));
+        registry.insert(id, handle.clone());
+        (id, handle, queue_rx)
+    };
+    tracing::info!(
+        "client {} stream {} opened: {} -> {}",
+        session.peer,
+        stream_id,
+        peer,
+        handle.label
+    );
+    let (conn_reader, conn_writer) = conn.into_split();
+    let writer_handle = session
+        .spawn(stream_writer(
+            session.clone(),
+            stream_id,
+            handle.clone(),
+            conn_writer,
+            queue_rx,
+        ))
+        .await;
+    *handle.writer.lock().unwrap_or_else(|e| e.into_inner()) = Some(writer_handle);
+    if timeout(
+        Duration::from_secs(5),
+        session.tx.send_control(open_frame(stream_id)),
+    )
+    .await
+    .map(|r| r.is_err())
+    .unwrap_or(true)
+    {
+        close_stream(session, stream_id, false).await;
+        return false;
+    }
+    let pump_handle = session
+        .spawn(stream_pump(
+            session.clone(),
+            stream_id,
+            handle.clone(),
+            conn_reader,
+            initial,
+        ))
+        .await;
+    *handle.pump.lock().unwrap_or_else(|e| e.into_inner()) = Some(pump_handle);
+    true
+}
+
+/// Accept loop for one forwarded public TCP port.
+async fn accept_loop(session: Arc<Session>, listener: TcpListener, entry: Arc<TcpForwardEntry>) {
+    let remote_port = entry
+        .fwd
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remote_port;
     let mut consecutive_errors = 0u32;
     let mut backoff = Duration::from_millis(100);
     loop {
@@ -1765,22 +3074,31 @@ async fn accept_loop(session: Arc<Session>, listener: TcpListener, fwd: Forward)
                 tracing::warn!(
                     "client {} forward {} accept error ({}): {}",
                     session.peer,
-                    fwd.remote_port,
+                    remote_port,
                     consecutive_errors,
                     e
                 );
                 if consecutive_errors >= 10 {
                     // Listener is dead: clean up and tell the client
                     // so it does not believe the forward still works.
-                    session.forwards.lock().await.remove(&fwd.remote_port);
+                    {
+                        let mut forwards = session.forwards.lock().await;
+                        if forwards
+                            .get(&remote_port)
+                            .map(|e| Arc::ptr_eq(e, &entry))
+                            .unwrap_or(false)
+                        {
+                            forwards.remove(&remote_port);
+                        }
+                    }
                     let tx = session.tx.clone();
-                    let remote_port = fwd.remote_port;
                     tokio::spawn(async move {
                         let _ = timeout(
                             Duration::from_secs(2),
-                            tx.send_control(Frame::ForwardAck {
+                            tx.send_control(Frame::ForwardRemoved {
+                                kind: ForwardKind::Tcp,
                                 remote_port,
-                                ok: false,
+                                domain: String::new(),
                                 message: "forward listener died".to_string(),
                             }),
                         )
@@ -1794,78 +3112,52 @@ async fn accept_loop(session: Arc<Session>, listener: TcpListener, fwd: Forward)
             }
         };
         set_keepalive(&conn);
-        // Allocate a stream id (skip 0 on wrap, avoid collisions)
-        // and enforce the per-client stream cap.
-        let (stream_id, handle, queue_rx) = {
-            let mut registry = session.registry.lock().await;
-            if registry.len() >= MAX_STREAMS_PER_CLIENT {
-                tracing::warn!(
-                    "client {} stream cap reached; refusing public connection from {}",
-                    session.peer,
-                    peer
-                );
-                drop(conn);
-                continue;
-            }
-            let mut id = session.next_stream_id.fetch_add(1, Ordering::Relaxed);
-            while id == 0 || registry.contains_key(&id) {
-                id = session.next_stream_id.fetch_add(1, Ordering::Relaxed);
-            }
-            let (queue_tx, queue_rx) = mpsc::channel(STREAM_QUEUE_CAPACITY);
-            let handle = Arc::new(StreamHandle::new(queue_tx));
-            registry.insert(id, handle.clone());
-            (id, handle, queue_rx)
-        };
-        tracing::info!(
-            "client {} stream {} opened: {} -> public :{}",
-            session.peer,
-            stream_id,
+        open_public_stream(
+            &session,
+            conn,
             peer,
-            fwd.remote_port
-        );
-        let (conn_reader, conn_writer) = conn.into_split();
-        // Per-stream writer task: dispatch never writes inline.
-        let writer_handle = session
-            .spawn(stream_writer(
-                session.clone(),
+            entry.limiters.clone(),
+            format!("tcp:{}", remote_port),
+            |stream_id| Frame::OpenStream {
                 stream_id,
-                handle.clone(),
-                conn_writer,
-                queue_rx,
-            ))
-            .await;
-        *handle.writer.lock().unwrap_or_else(|e| e.into_inner()) = Some(writer_handle);
-        // Tell the client to dial the local service.
-        let open = Frame::OpenStream {
-            stream_id,
-            remote_port: fwd.remote_port,
-        };
-        if timeout(Duration::from_secs(5), session.tx.send_control(open))
-            .await
-            .map(|r| r.is_err())
-            .unwrap_or(true)
-        {
-            close_stream(&session, stream_id, false).await;
-            if session.tx.is_closed() {
-                return;
-            }
-            continue;
+                remote_port,
+            },
+            Vec::new(),
+        )
+        .await;
+        if session.tx.is_closed() {
+            return;
         }
-        let pump_handle = session
-            .spawn(stream_pump(session.clone(), stream_id, handle.clone(), conn_reader))
-            .await;
-        *handle.pump.lock().unwrap_or_else(|e| e.into_inner()) = Some(pump_handle);
     }
 }
 
-/// Pump public-socket bytes into the control channel. Awaits sink
+/// Pump public-socket bytes into the control channel, `initial`
+/// (gateway head) first. Rate limiting is paid here, before the
+/// frame enters the sink, so pacing backpressures the public
+/// socket; control frames never wait behind it. Awaits sink
 /// capacity, so a slow client pauses reading the public socket.
 async fn stream_pump(
     session: Arc<Session>,
     stream_id: u32,
     handle: Arc<StreamHandle>,
     mut conn_reader: OwnedReadHalf,
+    initial: Vec<u8>,
 ) {
+    for chunk in initial.chunks(DATA_CHUNK_SIZE) {
+        handle.tunnel_limiters.to_client.acquire(chunk.len()).await;
+        handle.client_limiters.to_client.acquire(chunk.len()).await;
+        if session
+            .tx
+            .send_data(Frame::StreamData {
+                stream_id,
+                data: chunk.to_vec(),
+            })
+            .await
+            .is_err()
+        {
+            return;
+        }
+    }
     let mut buf = vec![0u8; DATA_CHUNK_SIZE];
     loop {
         match conn_reader.read(&mut buf).await {
@@ -1888,6 +3180,8 @@ async fn stream_pump(
                 break;
             }
             Ok(n) => {
+                handle.tunnel_limiters.to_client.acquire(n).await;
+                handle.client_limiters.to_client.acquire(n).await;
                 let data = buf[..n].to_vec();
                 if session
                     .tx
@@ -1907,7 +3201,9 @@ async fn stream_pump(
     tracing::debug!("client {} stream {} pump ended", session.peer, stream_id);
 }
 
-/// Write queued stream bytes to the public socket.
+/// Write queued stream bytes to the public socket, pacing the
+/// client -> public direction through the rate limiters (the
+/// enforcement point for a client that does not pace itself).
 async fn stream_writer(
     session: Arc<Session>,
     stream_id: u32,
@@ -1922,17 +3218,18 @@ async fn stream_writer(
                 if write_closed {
                     continue;
                 }
+                handle.tunnel_limiters.from_client.acquire(data.len()).await;
+                handle.client_limiters.from_client.acquire(data.len()).await;
                 if conn_writer.write_all(&data).await.is_err() {
                     // Public socket gone: close the stream and tell
                     // the client. Do not abort ourselves.
                     session.registry.lock().await.remove(&stream_id);
-                    handle.state.lock().unwrap_or_else(|e| e.into_inner()).closed = true;
-                    if let Some(h) = handle
-                        .pump
+                    handle
+                        .state
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
-                        .take()
-                    {
+                        .closed = true;
+                    if let Some(h) = handle.pump.lock().unwrap_or_else(|e| e.into_inner()).take() {
                         h.abort();
                     }
                     let tx = session.tx.clone();
@@ -1954,6 +3251,574 @@ async fn stream_writer(
         }
     }
     let _ = conn_writer.shutdown().await;
+}
+
+/// Gateway accept loop for one kind (HTTP Host / HTTPS SNI).
+async fn gateway_loop(state: Arc<ServerState>, listener: TcpListener, kind: ForwardKind) {
+    let mut backoff = Duration::from_millis(100);
+    loop {
+        match listener.accept().await {
+            Ok((conn, peer)) => {
+                backoff = Duration::from_millis(100);
+                set_keepalive(&conn);
+                let state = state.clone();
+                tokio::spawn(async move {
+                    handle_gateway_conn(state, conn, peer, kind).await;
+                });
+            }
+            Err(e) => {
+                tracing::warn!(
+                    "{} gateway accept error: {}; retrying in {:?}",
+                    kind.as_str(),
+                    e,
+                    backoff
+                );
+                tokio::time::sleep(backoff).await;
+                backoff = (backoff * 2).min(Duration::from_secs(5));
+            }
+        }
+    }
+}
+
+async fn gateway_reject(mut conn: TcpStream, kind: ForwardKind, status: &str, body: &str) {
+    if kind == ForwardKind::HttpDomain {
+        let response = format!(
+            "HTTP/1.1 {}\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            status,
+            body.len(),
+            body
+        );
+        let _ = timeout(Duration::from_secs(2), conn.write_all(response.as_bytes())).await;
+    }
+    // HTTPS: no certificate to present for an unknown SNI, so the
+    // only honest answer is to close.
+    let _ = conn.shutdown().await;
+}
+
+/// Serve one gateway connection: peek at the head (HTTP Host or
+/// TLS SNI), route to the claiming session, relay byte-for-byte.
+/// Unknown domain: HTTP 404 / HTTPS close. Malformed head:
+/// HTTP 400 / HTTPS close. Nothing is decrypted or rewritten.
+async fn handle_gateway_conn(
+    state: Arc<ServerState>,
+    mut conn: TcpStream,
+    peer: SocketAddr,
+    kind: ForwardKind,
+) {
+    let deadline = Instant::now() + GATEWAY_HEAD_TIMEOUT;
+    let mut buf: Vec<u8> = Vec::with_capacity(4096);
+    let mut chunk = [0u8; 4096];
+    let domain = loop {
+        let peek = match kind {
+            ForwardKind::HttpDomain => crate::vhost::peek_http_domain(&buf),
+            _ => crate::vhost::peek_tls_sni(&buf),
+        };
+        match peek {
+            crate::vhost::Peek::Domain(domain) => break domain,
+            crate::vhost::Peek::Invalid => {
+                gateway_reject(conn, kind, "400 Bad Request", "bad request\n").await;
+                return;
+            }
+            crate::vhost::Peek::NeedMore => {
+                if buf.len() >= GATEWAY_HEAD_CAP {
+                    gateway_reject(
+                        conn,
+                        kind,
+                        "431 Request Header Fields Too Large",
+                        "head too large\n",
+                    )
+                    .await;
+                    return;
+                }
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    return;
+                }
+                match timeout(remaining, conn.read(&mut chunk)).await {
+                    Ok(Ok(0)) => return,
+                    Ok(Ok(n)) => buf.extend_from_slice(&chunk[..n]),
+                    _ => return,
+                }
+            }
+        }
+    };
+    let entry = state
+        .hub
+        .domains
+        .lock()
+        .await
+        .get(&(kind, domain.clone()))
+        .cloned();
+    let Some(entry) = entry else {
+        tracing::info!(
+            "{} gateway: unknown domain {} from {} rejected",
+            kind.as_str(),
+            domain,
+            peer
+        );
+        gateway_reject(conn, kind, "404 Not Found", "unknown domain\n").await;
+        return;
+    };
+    let Some(session) = entry.session.upgrade() else {
+        // Owning session is gone but the claim was not yet reaped.
+        let mut registry = state.hub.domains.lock().await;
+        if registry
+            .get(&(kind, domain.clone()))
+            .map(|e| e.session_id == entry.session_id)
+            .unwrap_or(false)
+        {
+            registry.remove(&(kind, domain.clone()));
+        }
+        gateway_reject(conn, kind, "404 Not Found", "unknown domain\n").await;
+        return;
+    };
+    if session.is_closed() {
+        gateway_reject(conn, kind, "502 Bad Gateway", "client offline\n").await;
+        return;
+    }
+    let label = format!("{}:{}", kind.as_str(), domain);
+    open_public_stream(
+        &session,
+        conn,
+        peer,
+        entry.limiters.clone(),
+        label,
+        |stream_id| Frame::OpenDomainStream {
+            stream_id,
+            kind,
+            domain: domain.clone(),
+        },
+        buf,
+    )
+    .await;
+}
+
+/// Listeners pre-bound for a gateway/dashboard change, so a bind
+/// failure aborts the reload with the old configuration intact.
+/// `None` listener = bind deferred to install time (the address
+/// is currently held by the task being replaced: port swap or a
+/// dashboard token-only change).
+struct Prebound {
+    gateways: HashMap<ForwardKind, Option<TcpListener>>,
+    dashboard: Option<Option<TcpListener>>,
+}
+
+async fn prebind_gateways_and_dashboard(
+    state: &Arc<ServerState>,
+    live: &LiveConfig,
+) -> Result<Prebound> {
+    let mut prebound = Prebound {
+        gateways: HashMap::new(),
+        dashboard: None,
+    };
+    let current_gateways: HashMap<ForwardKind, u16> = state
+        .gateways
+        .lock()
+        .await
+        .iter()
+        .map(|(kind, (port, _))| (*kind, *port))
+        .collect();
+    for (kind, desired) in [
+        (ForwardKind::HttpDomain, live.http_port),
+        (ForwardKind::HttpsDomain, live.https_port),
+    ] {
+        if current_gateways.get(&kind).copied() == desired {
+            continue; // unchanged (including both off)
+        }
+        if let Some(port) = desired {
+            let held_by_sibling = current_gateways
+                .iter()
+                .any(|(other, held)| *other != kind && *held == port);
+            if held_by_sibling {
+                prebound.gateways.insert(kind, None);
+            } else {
+                let addr = SocketAddr::new(state.bind_host, port);
+                let listener = TcpListener::bind(addr).await.map_err(|e| {
+                    anyhow::anyhow!("cannot bind {} gateway {}: {}", kind.as_str(), addr, e)
+                })?;
+                prebound.gateways.insert(kind, Some(listener));
+            }
+        } else {
+            prebound.gateways.insert(kind, None);
+        }
+    }
+    let current_dashboard = state
+        .dashboard_task
+        .lock()
+        .await
+        .as_ref()
+        .map(|(opts, _)| opts.clone());
+    let dashboard_changed = match (&current_dashboard, &live.dashboard) {
+        (None, None) => false,
+        (Some(current), Some(desired)) => {
+            current.listen != desired.listen || current.token != desired.token
+        }
+        _ => true,
+    };
+    if dashboard_changed {
+        match &live.dashboard {
+            None => prebound.dashboard = Some(None),
+            Some(desired) => {
+                if current_dashboard
+                    .as_ref()
+                    .map(|c| c.listen == desired.listen)
+                    .unwrap_or(false)
+                {
+                    // Token-only change: rebind after aborting.
+                    prebound.dashboard = Some(None);
+                } else {
+                    let listener = TcpListener::bind(desired.listen).await.map_err(|e| {
+                        anyhow::anyhow!("cannot bind dashboard {}: {}", desired.listen, e)
+                    })?;
+                    prebound.dashboard = Some(Some(listener));
+                }
+            }
+        }
+    }
+    Ok(prebound)
+}
+
+/// Install pre-bound gateway/dashboard listeners, aborting the
+/// tasks they replace. Deferred binds retry briefly (the old
+/// listener has just been aborted).
+async fn install_gateways_and_dashboard(
+    state: &Arc<ServerState>,
+    live: &LiveConfig,
+    prebound: Prebound,
+) {
+    for (kind, listener) in prebound.gateways {
+        let desired = match kind {
+            ForwardKind::HttpDomain => live.http_port,
+            _ => live.https_port,
+        };
+        if let Some((_, handle)) = state.gateways.lock().await.remove(&kind) {
+            handle.abort();
+        }
+        let Some(port) = desired else {
+            tracing::info!("{} gateway off", kind.as_str());
+            continue;
+        };
+        let listener = match listener {
+            Some(listener) => Some(listener),
+            None => bind_with_retry(SocketAddr::new(state.bind_host, port)).await,
+        };
+        match listener {
+            Some(listener) => {
+                tracing::info!(
+                    "{} gateway listening on {}:{}",
+                    kind.as_str(),
+                    state.bind_host,
+                    port
+                );
+                let handle = tokio::spawn(gateway_loop(state.clone(), listener, kind));
+                state
+                    .gateways
+                    .lock()
+                    .await
+                    .insert(kind, (port, handle.abort_handle()));
+            }
+            None => {
+                tracing::error!(
+                    "{} gateway port {} could not be bound after reload; gateway is off until the next reload",
+                    kind.as_str(),
+                    port
+                );
+            }
+        }
+    }
+    if let Some(listener) = prebound.dashboard {
+        if let Some((_, handle)) = state.dashboard_task.lock().await.take() {
+            handle.abort();
+        }
+        if let Some(desired) = &live.dashboard {
+            let listener = match listener {
+                Some(listener) => Some(listener),
+                None => bind_with_retry(desired.listen).await,
+            };
+            match listener {
+                Some(listener) => {
+                    tracing::info!(
+                        "dashboard listening on http://{} ({})",
+                        desired.listen,
+                        if desired.token.is_some() {
+                            "token required"
+                        } else {
+                            "loopback, no token"
+                        }
+                    );
+                    let snapshot_state = state.clone();
+                    let snapshot: SnapshotFn = Arc::new(move || {
+                        let state = snapshot_state.clone();
+                        Box::pin(async move { dashboard_snapshot(&state).await })
+                    });
+                    let handle =
+                        tokio::spawn(serve_dashboard(listener, desired.token.clone(), snapshot));
+                    *state.dashboard_task.lock().await =
+                        Some((desired.clone(), handle.abort_handle()));
+                }
+                None => {
+                    tracing::error!(
+                        "dashboard {} could not be bound after reload; dashboard is off until the next reload",
+                        desired.listen
+                    );
+                }
+            }
+        } else {
+            tracing::info!("dashboard off");
+        }
+    }
+}
+
+async fn bind_with_retry(addr: SocketAddr) -> Option<TcpListener> {
+    for _ in 0..20 {
+        match TcpListener::bind(addr).await {
+            Ok(listener) => return Some(listener),
+            Err(_) => tokio::time::sleep(Duration::from_millis(100)).await,
+        }
+    }
+    None
+}
+
+/// Startup path: pre-bind + install (bind failure fails startup).
+async fn apply_gateways_and_dashboard(state: &Arc<ServerState>, live: &LiveConfig) -> Result<()> {
+    let prebound = prebind_gateways_and_dashboard(state, live).await?;
+    install_gateways_and_dashboard(state, live, prebound).await;
+    Ok(())
+}
+
+/// Build the dashboard snapshot: no tokens, no paths, no key
+/// material — connections, forwards, traffic, version.
+async fn dashboard_snapshot(state: &Arc<ServerState>) -> DashboardSnapshot {
+    let live = state.live.read().await.clone();
+    let sessions: Vec<Arc<Session>> = state.hub.clients.lock().await.values().cloned().collect();
+    let mut clients = Vec::new();
+    for session in sessions {
+        // Active streams per label.
+        let mut active_by_label: HashMap<String, usize> = HashMap::new();
+        let open_streams = {
+            let registry = session.registry.lock().await;
+            for handle in registry.values() {
+                *active_by_label.entry(handle.label.clone()).or_insert(0) += 1;
+            }
+            registry.len()
+        };
+        let mut forwards = Vec::new();
+        for (port, entry) in session.forwards.lock().await.iter() {
+            let fwd = entry.fwd.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            forwards.push(DashboardForward {
+                kind: "tcp".to_string(),
+                remote_port: *port,
+                domain: String::new(),
+                local: format!("{}:{}", fwd.local_host, fwd.local_port),
+                active: active_by_label
+                    .get(&format!("tcp:{}", port))
+                    .copied()
+                    .unwrap_or(0),
+                dropped: 0,
+            });
+        }
+        let mut udp_sessions = 0usize;
+        for (port, entry) in session.udp_forwards.lock().await.iter() {
+            let fwd = entry.fwd.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            udp_sessions += entry.session_count();
+            forwards.push(DashboardForward {
+                kind: "udp".to_string(),
+                remote_port: *port,
+                domain: String::new(),
+                local: format!("{}:{}", fwd.local_host, fwd.local_port),
+                active: entry.session_count(),
+                dropped: entry.dropped.load(Ordering::Relaxed),
+            });
+        }
+        for ((kind, domain), entry) in session.domains.lock().await.iter() {
+            let local_host = entry
+                .local_host
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            let local_port = *entry.local_port.lock().unwrap_or_else(|e| e.into_inner());
+            forwards.push(DashboardForward {
+                kind: kind.as_str().to_string(),
+                remote_port: 0,
+                domain: domain.clone(),
+                local: format!("{}:{}", local_host, local_port),
+                active: active_by_label
+                    .get(&format!("{}:{}", kind.as_str(), domain))
+                    .copied()
+                    .unwrap_or(0),
+                dropped: 0,
+            });
+        }
+        forwards.sort_by(|a, b| {
+            a.kind
+                .cmp(&b.kind)
+                .then(a.remote_port.cmp(&b.remote_port))
+                .then(a.domain.cmp(&b.domain))
+        });
+        let snap = session.stats.snapshot();
+        clients.push(DashboardClient {
+            id: session.id,
+            name: session.name.clone(),
+            peer: session.peer.to_string(),
+            forwards,
+            open_streams,
+            udp_sessions,
+            rate_limit_bps: session.limiters.rate_bps(),
+            traffic_up_bytes: snap.up_bytes,
+            traffic_down_bytes: snap.down_bytes,
+        });
+    }
+    clients.sort_by_key(|c| c.id);
+    let total = state.traffic_total.snapshot();
+    DashboardSnapshot {
+        version: env!("CARGO_PKG_VERSION").to_string(),
+        uptime_secs: state.started.elapsed().as_secs(),
+        listen: state.listen.to_string(),
+        bind_host: state.bind_host.to_string(),
+        http_port: live.http_port,
+        https_port: live.https_port,
+        mtls_required: state.mtls_required,
+        clients,
+        traffic_up_bytes: total.up_bytes,
+        traffic_down_bytes: total.down_bytes,
+    }
+}
+
+/// After a reload: retune every live limiter and tear down
+/// forwards/domains the new rules no longer allow (with a
+/// ForwardRemoved notice; the session stays up).
+async fn reconcile_sessions(state: &Arc<ServerState>, live: &LiveConfig) {
+    let sessions: Vec<Arc<Session>> = state.hub.clients.lock().await.values().cloned().collect();
+    for session in sessions {
+        session.limiters.set_rate(live.client_rate(&session.name));
+        let tcp_ports: Vec<u16> = session.forwards.lock().await.keys().copied().collect();
+        for port in tcp_ports {
+            if let Some(entry) = session.forwards.lock().await.get(&port).cloned() {
+                entry.limiters.set_rate(live.tunnel_rate_limit_bps);
+            }
+            let privileged_blocked = port < 1024 && !live.allow_privileged_ports;
+            if privileged_blocked || !live.port_allowed(&session.name, port) {
+                remove_forward(
+                    &session,
+                    state,
+                    ForwardKind::Tcp,
+                    port,
+                    "",
+                    true,
+                    "removed by server config reload (rule no longer allows it)",
+                )
+                .await;
+            }
+        }
+        let udp_ports: Vec<u16> = session.udp_forwards.lock().await.keys().copied().collect();
+        for port in udp_ports {
+            if let Some(entry) = session.udp_forwards.lock().await.get(&port).cloned() {
+                entry.limiters.set_rate(live.tunnel_rate_limit_bps);
+            }
+            let privileged_blocked = port < 1024 && !live.allow_privileged_ports;
+            if privileged_blocked || !live.port_allowed(&session.name, port) {
+                remove_forward(
+                    &session,
+                    state,
+                    ForwardKind::Udp,
+                    port,
+                    "",
+                    true,
+                    "removed by server config reload (rule no longer allows it)",
+                )
+                .await;
+            }
+        }
+        let domain_keys: Vec<(ForwardKind, String)> =
+            session.domains.lock().await.keys().cloned().collect();
+        for (kind, domain) in domain_keys {
+            if let Some(entry) = session
+                .domains
+                .lock()
+                .await
+                .get(&(kind, domain.clone()))
+                .cloned()
+            {
+                entry.limiters.set_rate(live.tunnel_rate_limit_bps);
+            }
+            if !live.gateway_enabled(kind) || !live.domain_allowed(&session.name, &domain) {
+                remove_forward(
+                    &session,
+                    state,
+                    kind,
+                    0,
+                    &domain,
+                    true,
+                    "removed by server config reload (rule no longer allows it)",
+                )
+                .await;
+            }
+        }
+    }
+}
+
+/// One hot-reload attempt. All-or-nothing: parse, baseline check,
+/// validation and pre-binding all happen before the live config
+/// is swapped; any failure leaves the old configuration running.
+async fn reload_config(state: &Arc<ServerState>, path: &std::path::Path) -> Result<()> {
+    let cfg = FileConfig::load(path)?;
+    state.baseline.check_file(&cfg)?;
+    let candidate = LiveConfig::from_file(&cfg)?;
+    candidate.validate()?;
+    let prebound = prebind_gateways_and_dashboard(state, &candidate).await?;
+    // Point of no return: swap, install, reconcile.
+    *state.live.write().await = candidate.clone();
+    install_gateways_and_dashboard(state, &candidate, prebound).await;
+    reconcile_sessions(state, &candidate).await;
+    tracing::info!(
+        "config reloaded from {}: http_port={:?} https_port={:?} rate_limit_bps={} tunnel_rate_limit_bps={} dashboard={}",
+        path.display(),
+        candidate.http_port,
+        candidate.https_port,
+        candidate.rate_limit_bps,
+        candidate.tunnel_rate_limit_bps,
+        candidate.dashboard.is_some()
+    );
+    Ok(())
+}
+
+/// Poll the config file once a second (content hash, so mtime
+/// granularity and touch-without-change do not matter) and reload
+/// on change. A failed reload is logged and not retried until the
+/// file changes again; the old configuration keeps running.
+async fn watch_config(state: Arc<ServerState>, path: PathBuf) {
+    fn file_hash(path: &std::path::Path) -> Option<[u8; 32]> {
+        std::fs::read(path).ok().map(|bytes| {
+            let mut h = Sha256::new();
+            h.update(&bytes);
+            h.finalize().into()
+        })
+    }
+    let mut last = file_hash(&path);
+    loop {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let current = file_hash(&path);
+        if current != last {
+            last = current;
+            if current.is_none() {
+                tracing::warn!(
+                    "config file {} disappeared; keeping current configuration",
+                    path.display()
+                );
+                continue;
+            }
+            match reload_config(&state, &path).await {
+                Ok(()) => {}
+                Err(e) => {
+                    tracing::error!(
+                        "config reload from {} failed, keeping previous configuration: {}",
+                        path.display(),
+                        e
+                    );
+                }
+            }
+        }
+    }
 }
 
 /// Send an error/ack frame to an operator without blocking forever.
@@ -1990,7 +3855,10 @@ async fn start_pending(
             _ => MAX_FILE_PER_CLIENT,
         };
         if count >= cap {
-            return Err(format!("too many concurrent {:?} requests on that client (max {})", kind, cap));
+            return Err(format!(
+                "too many concurrent {:?} requests on that client (max {})",
+                kind, cap
+            ));
         }
         if pending
             .iter()
@@ -2066,173 +3934,217 @@ async fn run_operator_loop(
                 let clients = hub.snapshot().await;
                 send_operator(&tx, Frame::ClientsList { clients }).await;
             }
-            Frame::ShellRun { session_id, client_id, shell, command, timeout_secs } => {
-                match hub.get(client_id).await {
-                    None => {
-                        send_operator(&tx, Frame::ShellExit {
+            Frame::ShellRun {
+                session_id,
+                client_id,
+                shell,
+                command,
+                timeout_secs,
+            } => match hub.get(client_id).await {
+                None => {
+                    send_operator(
+                        &tx,
+                        Frame::ShellExit {
                             session_id,
                             code: -1,
                             message: format!("no connected client with id {}", client_id),
-                        })
-                        .await;
-                    }
-                    Some(session) => {
-                        tracing::info!(
-                            "operator {} runs shell on client {} (session {})",
-                            peer,
+                        },
+                    )
+                    .await;
+                }
+                Some(session) => {
+                    tracing::info!(
+                        "operator {} runs shell on client {} (session {})",
+                        peer,
+                        client_id,
+                        session_id
+                    );
+                    let result = start_pending(
+                        &session,
+                        PendingKind::Shell,
+                        operator_id,
+                        &tx,
+                        &op_state,
+                        session_id,
+                        |wire_id| Frame::ShellRun {
+                            session_id: wire_id,
                             client_id,
-                            session_id
-                        );
-                        let result = start_pending(
-                            &session,
-                            PendingKind::Shell,
-                            operator_id,
+                            shell,
+                            command,
+                            timeout_secs,
+                        },
+                    )
+                    .await;
+                    if let Err(message) = result {
+                        send_operator(
                             &tx,
-                            &op_state,
-                            session_id,
-                            |wire_id| Frame::ShellRun {
-                                session_id: wire_id,
-                                client_id,
-                                shell,
-                                command,
-                                timeout_secs,
-                            },
-                        )
-                        .await;
-                        if let Err(message) = result {
-                            send_operator(&tx, Frame::ShellExit {
+                            Frame::ShellExit {
                                 session_id,
                                 code: -1,
                                 message: trunc_msg(&message),
-                            })
-                            .await;
-                        }
+                            },
+                        )
+                        .await;
                     }
                 }
-            }
-            Frame::FileList { request_id, client_id, path } => {
-                match hub.get(client_id).await {
-                    None => {
-                        send_operator(&tx, Frame::FileListResult {
+            },
+            Frame::FileList {
+                request_id,
+                client_id,
+                path,
+            } => match hub.get(client_id).await {
+                None => {
+                    send_operator(
+                        &tx,
+                        Frame::FileListResult {
                             request_id,
                             ok: false,
                             message: format!("no connected client with id {}", client_id),
                             entries: Vec::new(),
-                        })
-                        .await;
-                    }
-                    Some(session) => {
-                        let result = start_pending(
-                            &session,
-                            PendingKind::FileList,
-                            operator_id,
+                        },
+                    )
+                    .await;
+                }
+                Some(session) => {
+                    let result = start_pending(
+                        &session,
+                        PendingKind::FileList,
+                        operator_id,
+                        &tx,
+                        &op_state,
+                        request_id,
+                        |wire_id| Frame::FileList {
+                            request_id: wire_id,
+                            client_id,
+                            path,
+                        },
+                    )
+                    .await;
+                    if let Err(message) = result {
+                        send_operator(
                             &tx,
-                            &op_state,
-                            request_id,
-                            |wire_id| Frame::FileList { request_id: wire_id, client_id, path },
-                        )
-                        .await;
-                        if let Err(message) = result {
-                            send_operator(&tx, Frame::FileListResult {
+                            Frame::FileListResult {
                                 request_id,
                                 ok: false,
                                 message: trunc_msg(&message),
                                 entries: Vec::new(),
-                            })
-                            .await;
-                        }
+                            },
+                        )
+                        .await;
                     }
                 }
-            }
-            Frame::FileGet { request_id, client_id, path } => {
-                match hub.get(client_id).await {
-                    None => {
-                        send_operator(&tx, Frame::FileGetMeta {
+            },
+            Frame::FileGet {
+                request_id,
+                client_id,
+                path,
+            } => match hub.get(client_id).await {
+                None => {
+                    send_operator(
+                        &tx,
+                        Frame::FileGetMeta {
                             request_id,
                             ok: false,
                             message: format!("no connected client with id {}", client_id),
                             size: 0,
                             sha256: [0u8; 32],
-                        })
-                        .await;
-                    }
-                    Some(session) => {
-                        let result = start_pending(
-                            &session,
-                            PendingKind::FileGet,
-                            operator_id,
+                        },
+                    )
+                    .await;
+                }
+                Some(session) => {
+                    let result = start_pending(
+                        &session,
+                        PendingKind::FileGet,
+                        operator_id,
+                        &tx,
+                        &op_state,
+                        request_id,
+                        |wire_id| Frame::FileGet {
+                            request_id: wire_id,
+                            client_id,
+                            path,
+                        },
+                    )
+                    .await;
+                    if let Err(message) = result {
+                        send_operator(
                             &tx,
-                            &op_state,
-                            request_id,
-                            |wire_id| Frame::FileGet { request_id: wire_id, client_id, path },
-                        )
-                        .await;
-                        if let Err(message) = result {
-                            send_operator(&tx, Frame::FileGetMeta {
+                            Frame::FileGetMeta {
                                 request_id,
                                 ok: false,
                                 message: trunc_msg(&message),
                                 size: 0,
                                 sha256: [0u8; 32],
-                            })
+                            },
+                        )
+                        .await;
+                    }
+                }
+            },
+            Frame::FilePut {
+                request_id,
+                client_id,
+                path,
+                size,
+                sha256,
+            } => match hub.get(client_id).await {
+                None => {
+                    send_operator(
+                        &tx,
+                        Frame::FilePutAck {
+                            request_id,
+                            ok: false,
+                            message: format!("no connected client with id {}", client_id),
+                        },
+                    )
+                    .await;
+                }
+                Some(session) => {
+                    tracing::info!(
+                        "operator {} uploads {} bytes to client {}",
+                        peer,
+                        size,
+                        client_id
+                    );
+                    let result = start_pending(
+                        &session,
+                        PendingKind::FilePut,
+                        operator_id,
+                        &tx,
+                        &op_state,
+                        request_id,
+                        |wire_id| Frame::FilePut {
+                            request_id: wire_id,
+                            client_id,
+                            path,
+                            size,
+                            sha256,
+                        },
+                    )
+                    .await;
+                    match result {
+                        Ok(wire_id) => {
+                            op_state
+                                .uploads
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .insert(request_id, (session, wire_id));
+                        }
+                        Err(message) => {
+                            send_operator(
+                                &tx,
+                                Frame::FilePutAck {
+                                    request_id,
+                                    ok: false,
+                                    message: trunc_msg(&message),
+                                },
+                            )
                             .await;
                         }
                     }
                 }
-            }
-            Frame::FilePut { request_id, client_id, path, size, sha256 } => {
-                match hub.get(client_id).await {
-                    None => {
-                        send_operator(&tx, Frame::FilePutAck {
-                            request_id,
-                            ok: false,
-                            message: format!("no connected client with id {}", client_id),
-                        })
-                        .await;
-                    }
-                    Some(session) => {
-                        tracing::info!(
-                            "operator {} uploads {} bytes to client {}",
-                            peer,
-                            size,
-                            client_id
-                        );
-                        let result = start_pending(
-                            &session,
-                            PendingKind::FilePut,
-                            operator_id,
-                            &tx,
-                            &op_state,
-                            request_id,
-                            |wire_id| Frame::FilePut {
-                                request_id: wire_id,
-                                client_id,
-                                path,
-                                size,
-                                sha256,
-                            },
-                        )
-                        .await;
-                        match result {
-                            Ok(wire_id) => {
-                                op_state
-                                    .uploads
-                                    .lock()
-                                    .unwrap_or_else(|e| e.into_inner())
-                                    .insert(request_id, (session, wire_id));
-                            }
-                            Err(message) => {
-                                send_operator(&tx, Frame::FilePutAck {
-                                    request_id,
-                                    ok: false,
-                                    message: trunc_msg(&message),
-                                })
-                                .await;
-                            }
-                        }
-                    }
-                }
-            }
+            },
             Frame::FileData { request_id, data } => {
                 let target = op_state
                     .uploads
@@ -2264,11 +4176,9 @@ async fn run_operator_loop(
                                 session.id
                             );
                             op_state.remove_upload(request_id);
-                            session
-                                .pending
-                                .lock()
-                                .await
-                                .retain(|(_, k, wire), _| !(*k == PendingKind::FilePut && *wire == wire_id));
+                            session.pending.lock().await.retain(|(_, k, wire), _| {
+                                !(*k == PendingKind::FilePut && *wire == wire_id)
+                            });
                             let client_tx = session.tx.clone();
                             tokio::spawn(async move {
                                 let _ = timeout(
@@ -2279,11 +4189,14 @@ async fn run_operator_loop(
                                 )
                                 .await;
                             });
-                            send_operator(&tx, Frame::FileResult {
-                                request_id,
-                                ok: false,
-                                message: "upload closed: client too slow".to_string(),
-                            })
+                            send_operator(
+                                &tx,
+                                Frame::FileResult {
+                                    request_id,
+                                    ok: false,
+                                    message: "upload closed: client too slow".to_string(),
+                                },
+                            )
                             .await;
                         }
                     }
@@ -2304,7 +4217,9 @@ async fn run_operator_loop(
                     if session
                         .tx
                         .send_data_timeout(
-                            Frame::FileDataEnd { request_id: wire_id },
+                            Frame::FileDataEnd {
+                                request_id: wire_id,
+                            },
                             RELAY_WAIT,
                         )
                         .await
@@ -2323,65 +4238,82 @@ async fn run_operator_loop(
                     }
                 }
             }
-            Frame::DesktopStart { session_id, client_id, fps, quality, format } => {
-                match hub.get(client_id).await {
-                    None => {
-                        send_operator(&tx, Frame::DesktopStartAck {
+            Frame::DesktopStart {
+                session_id,
+                client_id,
+                fps,
+                quality,
+                format,
+            } => match hub.get(client_id).await {
+                None => {
+                    send_operator(
+                        &tx,
+                        Frame::DesktopStartAck {
                             session_id,
                             ok: false,
                             message: format!("no connected client with id {}", client_id),
                             width: 0,
                             height: 0,
-                        })
-                        .await;
-                    }
-                    Some(session) => {
-                        tracing::info!(
-                            "operator {} starts desktop on client {} (session {}, {} fps)",
-                            peer,
+                        },
+                    )
+                    .await;
+                }
+                Some(session) => {
+                    tracing::info!(
+                        "operator {} starts desktop on client {} (session {}, {} fps)",
+                        peer,
+                        client_id,
+                        session_id,
+                        fps
+                    );
+                    let result = start_pending(
+                        &session,
+                        PendingKind::Desktop,
+                        operator_id,
+                        &tx,
+                        &op_state,
+                        session_id,
+                        |wire_id| Frame::DesktopStart {
+                            session_id: wire_id,
                             client_id,
-                            session_id,
-                            fps
-                        );
-                        let result = start_pending(
-                            &session,
-                            PendingKind::Desktop,
-                            operator_id,
-                            &tx,
-                            &op_state,
-                            session_id,
-                            |wire_id| Frame::DesktopStart {
-                                session_id: wire_id,
-                                client_id,
-                                fps,
-                                quality,
-                                format,
-                            },
-                        )
-                        .await;
-                        match result {
-                            Ok(wire_id) => {
-                                op_state
-                                    .desktop_sessions
-                                    .lock()
-                                    .unwrap_or_else(|e| e.into_inner())
-                                    .insert(session_id, (session, wire_id));
-                            }
-                            Err(message) => {
-                                send_operator(&tx, Frame::DesktopStartAck {
+                            fps,
+                            quality,
+                            format,
+                        },
+                    )
+                    .await;
+                    match result {
+                        Ok(wire_id) => {
+                            op_state
+                                .desktop_sessions
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .insert(session_id, (session, wire_id));
+                        }
+                        Err(message) => {
+                            send_operator(
+                                &tx,
+                                Frame::DesktopStartAck {
                                     session_id,
                                     ok: false,
                                     message: trunc_msg(&message),
                                     width: 0,
                                     height: 0,
-                                })
-                                .await;
-                            }
+                                },
+                            )
+                            .await;
                         }
                     }
                 }
-            }
-            Frame::DesktopInput { session_id, kind, x, y, key, pressed } => {
+            },
+            Frame::DesktopInput {
+                session_id,
+                kind,
+                x,
+                y,
+                key,
+                pressed,
+            } => {
                 let target = op_state
                     .desktop_sessions
                     .lock()
@@ -2409,11 +4341,9 @@ async fn run_operator_loop(
                     .unwrap_or_else(|e| e.into_inner())
                     .remove(&session_id);
                 if let Some((session, wire_id)) = target {
-                    session
-                        .pending
-                        .lock()
-                        .await
-                        .retain(|(_, k, wire), _| !(*k == PendingKind::Desktop && *wire == wire_id));
+                    session.pending.lock().await.retain(|(_, k, wire), _| {
+                        !(*k == PendingKind::Desktop && *wire == wire_id)
+                    });
                     let client_tx = session.tx.clone();
                     tokio::spawn(async move {
                         let _ = timeout(
@@ -2440,7 +4370,11 @@ async fn run_operator_loop(
             }
             Frame::Pong => {}
             Frame::Unknown { ty, .. } => {
-                tracing::info!("operator {} sent unknown frame type {:#04x}; ignored", peer, ty);
+                tracing::info!(
+                    "operator {} sent unknown frame type {:#04x}; ignored",
+                    peer,
+                    ty
+                );
             }
             other => {
                 tracing::info!("operator {} sent unexpected frame: {:?}", peer, other);
@@ -2477,6 +4411,7 @@ mod tests {
                 cert_dir: Some(cert_dir),
                 ..Default::default()
             },
+            ..Default::default()
         }
     }
 
@@ -2484,9 +4419,18 @@ mod tests {
     fn credentials_split_and_distinct() {
         let mut opts = test_options("127.0.0.1:0".parse().unwrap());
         let creds = Credentials::build(&opts).unwrap();
-        assert_eq!(creds.match_token(CLIENT_TOKEN), Some(Credential::ClientShared));
-        assert_eq!(creds.match_token(OPERATOR_TOKEN), Some(Credential::Operator));
-        assert_eq!(creds.match_token("wrong-token-that-is-long-enough-123456"), None);
+        assert_eq!(
+            creds.match_token(CLIENT_TOKEN),
+            Some(Credential::ClientShared)
+        );
+        assert_eq!(
+            creds.match_token(OPERATOR_TOKEN),
+            Some(Credential::Operator)
+        );
+        assert_eq!(
+            creds.match_token("wrong-token-that-is-long-enough-123456"),
+            None
+        );
         // Equal tokens refused.
         opts.operator_token = Some(CLIENT_TOKEN.to_string());
         assert!(Credentials::build(&opts).is_err());
@@ -2495,8 +4439,10 @@ mod tests {
         assert!(Credentials::build(&opts).is_err());
         // Per-client token binds the name.
         opts.operator_token = None;
-        opts.client_tokens
-            .insert("office".to_string(), "per-client-token-for-tests-012345678".to_string());
+        opts.client_tokens.insert(
+            "office".to_string(),
+            "per-client-token-for-tests-012345678".to_string(),
+        );
         let creds = Credentials::build(&opts).unwrap();
         assert_eq!(
             creds.match_token("per-client-token-for-tests-012345678"),
@@ -2558,14 +4504,18 @@ mod tests {
             })),
             ..Default::default()
         };
-        let (stream, _peer, _info) =
-            crate::tls::connect_tls(&addr.to_string(), &options, None)
-                .await
-                .unwrap();
-        let (mut r, mut w) = tokio::io::split(stream);
-        write_frame(&mut w, &Frame::AuthRequest { token: token.to_string() })
+        let (stream, _peer, _info) = crate::tls::connect_tls(&addr.to_string(), &options, None)
             .await
             .unwrap();
+        let (mut r, mut w) = tokio::io::split(stream);
+        write_frame(
+            &mut w,
+            &Frame::AuthRequest {
+                token: token.to_string(),
+            },
+        )
+        .await
+        .unwrap();
         let ok = match timeout(Duration::from_secs(5), read_frame(&mut r)).await {
             Ok(Ok(Some(Frame::AuthResponse { ok, .. }))) => ok,
             _ => false,
@@ -2595,7 +4545,9 @@ mod tests {
         let (mut r, _w, ok) = auth_and_hello(
             addr,
             OPERATOR_TOKEN,
-            Frame::ClientHello { name: "sneaky".to_string() },
+            Frame::ClientHello {
+                name: "sneaky".to_string(),
+            },
         )
         .await;
         assert!(ok);
@@ -2607,20 +4559,27 @@ mod tests {
         let (mut r, mut w, ok) = auth_and_hello(
             addr,
             CLIENT_TOKEN,
-            Frame::ClientHello { name: "office".to_string() },
+            Frame::ClientHello {
+                name: "office".to_string(),
+            },
         )
         .await;
         assert!(ok);
         for (port, expect_ok) in [(80u16, false), (0u16, false)] {
-            write_frame(&mut w, &Frame::RegisterForward {
-                remote_port: port,
-                local_host: "127.0.0.1".to_string(),
-                local_port: 9,
-            })
+            write_frame(
+                &mut w,
+                &Frame::RegisterForward {
+                    remote_port: port,
+                    local_host: "127.0.0.1".to_string(),
+                    local_port: 9,
+                },
+            )
             .await
             .unwrap();
             match timeout(Duration::from_secs(5), read_frame(&mut r)).await {
-                Ok(Ok(Some(Frame::ForwardAck { remote_port, ok, .. }))) => {
+                Ok(Ok(Some(Frame::ForwardAck {
+                    remote_port, ok, ..
+                }))) => {
                     assert_eq!(remote_port, port);
                     assert_eq!(ok, expect_ok);
                 }

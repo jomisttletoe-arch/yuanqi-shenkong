@@ -34,8 +34,12 @@ refused cleanly with the protocol's own error frame. Desktop sharing
 from this phone is not available on Android and is shown as such.
 
 - **Connect** — status card first, then server `host:port`, the TLS
-  card (see below), the two token fields, client name, forwards
-  (`remote-port:local-host:local-port`, one per line), the opt-in
+  card (see below), the two token fields, client name, TCP forwards
+  (`remote-port:local-host:local-port`, one per line), UDP forwards
+  (same format), domain routes (`http domain:local-host:local-port`
+  or `https domain:local-host:local-port`, one per line; the server
+  gateway must be enabled, HTTPS is SNI passthrough and the local
+  service terminates TLS), the opt-in
   serving switches, one big Connect/Disconnect button, one-tap
   shortcuts to the operator tabs, visible error banner, status log.
 

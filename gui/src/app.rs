@@ -28,9 +28,9 @@ use std::path::PathBuf;
 use std::sync::mpsc as std_mpsc;
 use std::time::{Duration, Instant};
 use yuanqi_shenkong::client::ClientEvent;
-use yuanqi_shenkong::config::{validate_token, Forward};
+use yuanqi_shenkong::config::{validate_token, DomainForward, Forward};
 use yuanqi_shenkong::desktop::{DesktopConfig, DesktopFormat};
-use yuanqi_shenkong::protocol::{ClientInfo, FileEntry};
+use yuanqi_shenkong::protocol::{ClientInfo, FileEntry, ForwardKind};
 use yuanqi_shenkong::session::SessionEvent;
 use yuanqi_shenkong::tls::{Fingerprint, TlsConnectionInfo};
 
@@ -188,6 +188,9 @@ pub struct GuiApp {
     focus_cleared_modal: String,
 
     new_forward: String,
+    new_udp_forward: String,
+    new_http_domain: String,
+    new_https_domain: String,
     clients: Vec<ClientInfo>,
     selected_client: Option<u32>,
     last_refresh: Option<Instant>,
@@ -286,6 +289,9 @@ impl GuiApp {
             tls_status_error: false,
             focus_cleared_modal: String::new(),
             new_forward: String::new(),
+            new_udp_forward: String::new(),
+            new_http_domain: String::new(),
+            new_https_domain: String::new(),
             clients: Vec::new(),
             selected_client: None,
             last_refresh: None,
@@ -567,7 +573,10 @@ impl GuiApp {
     }
 
     fn start_client(&mut self) {
-        if !matches!(self.client_state, ClientState::Stopped | ClientState::Failed) {
+        if !matches!(
+            self.client_state,
+            ClientState::Stopped | ClientState::Failed
+        ) {
             return;
         }
         if let Err(e) = validate_server_addr(self.cfg.server.trim()) {
@@ -601,6 +610,51 @@ impl GuiApp {
                 }
             }
         }
+        let mut udp_forwards = Vec::new();
+        for spec in &self.cfg.udp_forwards {
+            match Forward::parse(spec) {
+                Ok(f) => udp_forwards.push(f),
+                Err(e) => {
+                    self.client_status = format!("bad udp forward {:?}: {}", spec, e);
+                    return;
+                }
+            }
+        }
+        let mut domains = Vec::new();
+        for spec in &self.cfg.http_domains {
+            match DomainForward::parse(spec, ForwardKind::HttpDomain) {
+                Ok(d) => domains.push(d),
+                Err(e) => {
+                    self.client_status = format!("bad http domain {:?}: {}", spec, e);
+                    return;
+                }
+            }
+        }
+        for spec in &self.cfg.https_domains {
+            match DomainForward::parse(spec, ForwardKind::HttpsDomain) {
+                Ok(d) => domains.push(d),
+                Err(e) => {
+                    self.client_status = format!("bad https domain {:?}: {}", spec, e);
+                    return;
+                }
+            }
+        }
+        let rate_limit_bps = {
+            let text = self.cfg.rate_limit_bps.trim();
+            if text.is_empty() {
+                0
+            } else {
+                match text.parse::<u64>() {
+                    Ok(v) => v,
+                    Err(_) => {
+                        self.client_status =
+                            "限速必须是字节/秒的整数（留空或0=不限） rate limit must be bytes/second (empty or 0 = unlimited)"
+                                .to_string();
+                        return;
+                    }
+                }
+            }
+        };
         let desktop = if self.cfg.desktop_enabled {
             match DesktopFormat::parse(self.cfg.desktop_format.trim()) {
                 Some(fmt) => Some(DesktopConfig::new(
@@ -634,6 +688,9 @@ impl GuiApp {
             server: self.cfg.server.trim().to_string(),
             token,
             forwards,
+            udp_forwards,
+            domains,
+            rate_limit_bps,
             name: self.cfg.client_name.trim().to_string(),
             file_root,
             desktop,
@@ -648,7 +705,10 @@ impl GuiApp {
     }
 
     fn stop_client(&mut self) {
-        if matches!(self.client_state, ClientState::Stopped | ClientState::Failed) {
+        if matches!(
+            self.client_state,
+            ClientState::Stopped | ClientState::Failed
+        ) {
             return;
         }
         self.drop_role_from_prompt(Role::Client);
@@ -670,8 +730,7 @@ impl GuiApp {
             if info.roles.contains(&role) {
                 info.roles.retain(|r| *r != role);
                 if info.roles.is_empty() {
-                    self.trust_prompt_closed_max =
-                        self.trust_prompt_closed_max.max(info.id);
+                    self.trust_prompt_closed_max = self.trust_prompt_closed_max.max(info.id);
                     self.trust_prompt = None;
                     self.trust_prompt_shown_at = None;
                 }
@@ -685,10 +744,7 @@ impl GuiApp {
         let Some(info) = self.trust_prompt.clone() else {
             return;
         };
-        if self.send(BackendCmd::TrustDecision {
-            id: info.id,
-            trust,
-        }) {
+        if self.send(BackendCmd::TrustDecision { id: info.id, trust }) {
             self.trust_prompt_closed_max = self.trust_prompt_closed_max.max(info.id);
             self.trust_prompt = None;
             self.trust_prompt_shown_at = None;
@@ -1020,9 +1076,7 @@ impl GuiApp {
             match picked {
                 Some(path) => {
                     match kind {
-                        TlsFileKind::CaCert => {
-                            self.cfg.tls_ca_cert = path.display().to_string()
-                        }
+                        TlsFileKind::CaCert => self.cfg.tls_ca_cert = path.display().to_string(),
                         TlsFileKind::ClientCert => {
                             self.cfg.tls_client_cert = path.display().to_string()
                         }
@@ -1330,12 +1384,10 @@ impl GuiApp {
                 for role in &info.roles {
                     match role {
                         Role::Operator => {
-                            self.operator_status =
-                                "等待确认服务器 TLS 指纹…（见弹窗）".to_string();
+                            self.operator_status = "等待确认服务器 TLS 指纹…（见弹窗）".to_string();
                         }
                         Role::Client => {
-                            self.client_status =
-                                "等待确认服务器 TLS 指纹…（见弹窗）".to_string();
+                            self.client_status = "等待确认服务器 TLS 指纹…（见弹窗）".to_string();
                         }
                     }
                 }
@@ -1393,8 +1445,7 @@ impl GuiApp {
                 self.client_tls = None;
                 self.saved_pin_key = None;
                 self.client_status = if parse_mismatch(&msg).is_some() {
-                    "客户端已停止：TLS 指纹不一致，连接被拒绝，不会自动重连（见弹窗）"
-                        .to_string()
+                    "客户端已停止：TLS 指纹不一致，连接被拒绝，不会自动重连（见弹窗）".to_string()
                 } else {
                     format!("client failed: {}", sanitize(&msg, 512))
                 };
@@ -1881,6 +1932,36 @@ impl GuiApp {
                     format!("authentication rejected: {}", sanitize(&message, 512));
                 self.push_log(self.client_status.clone());
             }
+            ClientEvent::ConfigReloaded { ok, message } => {
+                self.client_status = format!(
+                    "config reload {}: {}",
+                    if ok {
+                        "applied"
+                    } else {
+                        "rejected, previous rules kept"
+                    },
+                    sanitize(&message, 512)
+                );
+                self.push_log(self.client_status.clone());
+            }
+            ClientEvent::ForwardRemoved {
+                kind,
+                remote_port,
+                domain,
+                message,
+            } => {
+                self.client_status = format!(
+                    "server removed {} forward {}: {}",
+                    kind.as_str(),
+                    if kind.is_domain() {
+                        sanitize(&domain, 256)
+                    } else {
+                        remote_port.to_string()
+                    },
+                    sanitize(&message, 512)
+                );
+                self.push_log(self.client_status.clone());
+            }
             ClientEvent::ForwardFailed {
                 remote_port,
                 message,
@@ -2103,7 +2184,8 @@ impl eframe::App for GuiApp {
         // slower cadence above.
         if self.window_focused {
             if let Some(anim) = &self.logo_anim {
-                repaint_after = repaint_after.min(anim.next_frame_in().max(Duration::from_millis(5)));
+                repaint_after =
+                    repaint_after.min(anim.next_frame_in().max(Duration::from_millis(5)));
             }
         }
         ctx.request_repaint_after(repaint_after);
@@ -2260,11 +2342,7 @@ impl eframe::App for GuiApp {
                         .show_rows(ui, row_height, self.log.len(), |ui, range| {
                             for i in range {
                                 if let Some(line) = self.log.get(i) {
-                                    ui.label(
-                                        egui::RichText::new(line)
-                                            .small()
-                                            .color(theme::MUTED),
-                                    );
+                                    ui.label(egui::RichText::new(line).small().color(theme::MUTED));
                                 }
                             }
                         });
@@ -2302,21 +2380,26 @@ impl eframe::App for GuiApp {
                     if theme::nav_button(ui, "Files 文件", self.tab == Tab::Files).clicked() {
                         self.tab = Tab::Files;
                     }
-                    if theme::nav_button(ui, "Desktop 远程桌面", self.tab == Tab::Desktop)
-                        .clicked()
+                    if theme::nav_button(ui, "Desktop 远程桌面", self.tab == Tab::Desktop).clicked()
                     {
                         self.tab = Tab::Desktop;
                     }
                     ui.label(
-                        egui::RichText::new(format!("目标 target: {}", self.selected_client_name()))
-                            .color(theme::MUTED),
+                        egui::RichText::new(format!(
+                            "目标 target: {}",
+                            self.selected_client_name()
+                        ))
+                        .color(theme::MUTED),
                     );
                 });
                 ui.add_space(8.0);
                 // Live traffic graph: always rendered, prominent
                 // while either role is connected.
                 let connected = self.operator_connected()
-                    || matches!(self.client_state, ClientState::Running | ClientState::Starting);
+                    || matches!(
+                        self.client_state,
+                        ClientState::Running | ClientState::Starting
+                    );
                 self.traffic.show(ui, connected);
                 ui.add_space(10.0);
                 match self.tab {
@@ -2490,8 +2573,7 @@ impl GuiApp {
             theme::section_title(ui, "本机客户端 This machine");
             ui.label(egui::RichText::new("名字 Name").small().color(theme::MUTED));
             ui.add(
-                egui::TextEdit::singleline(&mut self.cfg.client_name)
-                    .desired_width(f32::INFINITY),
+                egui::TextEdit::singleline(&mut self.cfg.client_name).desired_width(f32::INFINITY),
             );
             ui.label(
                 egui::RichText::new("文件根目录 File root（远程文件只能访问这里面）")
@@ -2499,8 +2581,7 @@ impl GuiApp {
                     .color(theme::MUTED),
             );
             ui.add(
-                egui::TextEdit::singleline(&mut self.cfg.file_root)
-                    .desired_width(f32::INFINITY),
+                egui::TextEdit::singleline(&mut self.cfg.file_root).desired_width(f32::INFINITY),
             );
             let root_abs = absolute_display(&PathBuf::from(self.cfg.file_root.trim()));
             theme::hint(ui, &format!("绝对路径：{}", root_abs));
@@ -2575,53 +2656,77 @@ impl GuiApp {
 
         // ---- Forwards card ----
         theme::card().show(ui, |ui| {
-            theme::section_title(ui, "端口转发 Forwards");
+            theme::section_title(ui, "端口转发与域名 Forwards & Domains");
             theme::hint(
                 ui,
-                "把本机服务暴露到服务器端口。格式 remote:local 或 remote:host:local，如 8080:127.0.0.1:80。",
+                "把本机服务暴露到服务器。TCP/UDP 格式 remote:host:local，如 8080:127.0.0.1:80；域名格式 domain:host:local，如 app.example.com:127.0.0.1:3000（服务端须开启 --http-port / --https-port 网关）。",
             );
-            let mut remove: Option<usize> = None;
-            for (i, spec) in self.cfg.forwards.iter().enumerate() {
-                ui.horizontal(|ui| {
-                    ui.label(
-                        egui::RichText::new(sanitize(spec, 128))
-                            .monospace()
-                            .color(theme::CYAN),
-                    );
-                    if ui.small_button("删除").clicked() {
-                        remove = Some(i);
-                    }
-                });
+            let mut error: Option<String> = None;
+            ui.label(egui::RichText::new("TCP 转发").strong());
+            spec_list_editor(
+                ui,
+                &mut self.cfg.forwards,
+                &mut self.new_forward,
+                "8080:127.0.0.1:80",
+                &mut error,
+                |spec| Forward::parse(spec).map(|_| ()).map_err(|e| e.to_string()),
+            );
+            ui.add_space(6.0);
+            ui.label(egui::RichText::new("UDP 转发").strong());
+            spec_list_editor(
+                ui,
+                &mut self.cfg.udp_forwards,
+                &mut self.new_udp_forward,
+                "5353:127.0.0.1:53",
+                &mut error,
+                |spec| Forward::parse(spec).map(|_| ()).map_err(|e| e.to_string()),
+            );
+            ui.add_space(6.0);
+            ui.label(egui::RichText::new("HTTP 域名（Host 路由）").strong());
+            spec_list_editor(
+                ui,
+                &mut self.cfg.http_domains,
+                &mut self.new_http_domain,
+                "app.example.com:127.0.0.1:3000",
+                &mut error,
+                |spec| {
+                    DomainForward::parse(spec, ForwardKind::HttpDomain)
+                        .map(|_| ())
+                        .map_err(|e| e.to_string())
+                },
+            );
+            ui.add_space(6.0);
+            ui.label(egui::RichText::new("HTTPS 域名（SNI 透传，本机服务自己终止 TLS）").strong());
+            spec_list_editor(
+                ui,
+                &mut self.cfg.https_domains,
+                &mut self.new_https_domain,
+                "app.example.com:127.0.0.1:8443",
+                &mut error,
+                |spec| {
+                    DomainForward::parse(spec, ForwardKind::HttpsDomain)
+                        .map(|_| ())
+                        .map_err(|e| e.to_string())
+                },
+            );
+            if let Some(error) = error {
+                self.client_status = error;
             }
-            if let Some(i) = remove {
-                self.cfg.forwards.remove(i);
-            }
+            ui.add_space(8.0);
             ui.horizontal(|ui| {
+                ui.label("限速 Rate limit（字节/秒/方向，留空或0=不限）");
                 ui.add(
-                    egui::TextEdit::singleline(&mut self.new_forward)
-                        .hint_text("8080:127.0.0.1:80")
-                        .desired_width(200.0),
+                    egui::TextEdit::singleline(&mut self.cfg.rate_limit_bps)
+                        .hint_text("1048576")
+                        .desired_width(120.0),
                 );
-                if theme::primary_button(ui, "添加 Add").clicked() {
-                    let spec = self.new_forward.trim().to_string();
-                    if !spec.is_empty() {
-                        match Forward::parse(&spec) {
-                            Ok(_) => {
-                                self.cfg.forwards.push(spec);
-                                self.new_forward.clear();
-                            }
-                            Err(e) => {
-                                self.client_status =
-                                    format!("转发格式不对 bad forward {:?}: {}", spec, e);
-                            }
-                        }
-                    }
-                }
             });
-            theme::hint(ui, "改完转发后重启本机客户端生效。");
+            theme::hint(
+                ui,
+                "改完后重启本机客户端生效。服务端状态仪表盘在服务端开启（--dashboard，默认 http://127.0.0.1:7500，只读）。",
+            );
         });
     }
-
 
     /// TLS settings + live TLS status, inside the connection card
     /// where the server/token fields are — surfaced, not buried
@@ -2684,7 +2789,10 @@ impl GuiApp {
                     .desired_width(218.0),
             );
             if ui
-                .add_enabled(!connecting && self.dialog.is_none(), egui::Button::new("浏览…"))
+                .add_enabled(
+                    !connecting && self.dialog.is_none(),
+                    egui::Button::new("浏览…"),
+                )
                 .clicked()
             {
                 self.pick_tls_file(TlsFileKind::CaCert);
@@ -2706,7 +2814,10 @@ impl GuiApp {
                     .desired_width(218.0),
             );
             if ui
-                .add_enabled(!connecting && self.dialog.is_none(), egui::Button::new("浏览…"))
+                .add_enabled(
+                    !connecting && self.dialog.is_none(),
+                    egui::Button::new("浏览…"),
+                )
                 .clicked()
             {
                 self.pick_tls_file(TlsFileKind::ClientCert);
@@ -2726,7 +2837,10 @@ impl GuiApp {
                     .desired_width(218.0),
             );
             if ui
-                .add_enabled(!connecting && self.dialog.is_none(), egui::Button::new("浏览…"))
+                .add_enabled(
+                    !connecting && self.dialog.is_none(),
+                    egui::Button::new("浏览…"),
+                )
                 .clicked()
             {
                 self.pick_tls_file(TlsFileKind::ClientKey);
@@ -2805,7 +2919,10 @@ impl GuiApp {
         match &self.saved_pin {
             Some(Ok(Some(fp))) => {
                 fingerprint_label(ui, fp);
-                if ui.button("忘记已保存指纹 Forget saved fingerprint").clicked() {
+                if ui
+                    .button("忘记已保存指纹 Forget saved fingerprint")
+                    .clicked()
+                {
                     forget_clicked = true;
                 }
                 theme::hint(
@@ -2832,15 +2949,13 @@ impl GuiApp {
         }
         if !self.tls_status.is_empty() {
             ui.add_space(4.0);
-            ui.label(
-                egui::RichText::new(&self.tls_status).small().color(
-                    if self.tls_status_error {
-                        theme::RED
-                    } else {
-                        theme::MUTED
-                    },
-                ),
-            );
+            ui.label(egui::RichText::new(&self.tls_status).small().color(
+                if self.tls_status_error {
+                    theme::RED
+                } else {
+                    theme::MUTED
+                },
+            ));
         }
         theme::hint(ui, "以上 TLS 设置在下次连接/启动客户端时生效。");
     }
@@ -2997,13 +3112,11 @@ impl GuiApp {
     }
 
     fn show_mismatch_modal(&mut self, ctx: &egui::Context) {
-        let Some(modal) = self.mismatch_modal.as_ref().map(|m| {
-            (
-                m.role,
-                m.server.clone(),
-                m.info,
-            )
-        }) else {
+        let Some(modal) = self
+            .mismatch_modal
+            .as_ref()
+            .map(|m| (m.role, m.server.clone(), m.info))
+        else {
             return;
         };
         let (role, server, info) = modal;
@@ -3490,20 +3603,21 @@ impl GuiApp {
                     }
                 }
                 egui::Event::MouseWheel { unit, delta, .. }
-                    if focused && resp.hovered() && delta.y != 0.0 => {
-                        let button = if delta.y > 0.0 { 4 } else { 5 };
-                        let notches = match unit {
-                            egui::MouseWheelUnit::Line => delta.y.abs().round(),
-                            egui::MouseWheelUnit::Point => (delta.y.abs() / 50.0).ceil(),
-                            egui::MouseWheelUnit::Page => delta.y.abs() * 10.0,
-                        }
-                        .clamp(1.0, 10.0) as u32;
-                        let (x, y) = self.desktop_last_pos.unwrap_or((0, 0));
-                        for _ in 0..notches {
-                            self.send_desktop_input(1, x, y, button, 1);
-                            self.send_desktop_input(1, x, y, button, 0);
-                        }
+                    if focused && resp.hovered() && delta.y != 0.0 =>
+                {
+                    let button = if delta.y > 0.0 { 4 } else { 5 };
+                    let notches = match unit {
+                        egui::MouseWheelUnit::Line => delta.y.abs().round(),
+                        egui::MouseWheelUnit::Point => (delta.y.abs() / 50.0).ceil(),
+                        egui::MouseWheelUnit::Page => delta.y.abs() * 10.0,
                     }
+                    .clamp(1.0, 10.0) as u32;
+                    let (x, y) = self.desktop_last_pos.unwrap_or((0, 0));
+                    for _ in 0..notches {
+                        self.send_desktop_input(1, x, y, button, 1);
+                        self.send_desktop_input(1, x, y, button, 0);
+                    }
+                }
                 _ => {}
             }
         }
@@ -3613,7 +3727,6 @@ impl GuiApp {
         }
     }
 }
-
 
 /// Full fingerprint, selectable and wrapped, in monospace.
 fn fingerprint_label(ui: &mut egui::Ui, fp: &Fingerprint) {
@@ -3958,6 +4071,55 @@ fn char_to_keysym(c: char) -> Option<(u32, bool)> {
         _ => return None,
     };
     Some((base as u32, shift))
+}
+
+/// One spec list (TCP/UDP/domain) with add/remove, validating new
+/// entries with `parse` before they land in the config.
+fn spec_list_editor(
+    ui: &mut egui::Ui,
+    specs: &mut Vec<String>,
+    new_spec: &mut String,
+    hint: &str,
+    error: &mut Option<String>,
+    parse: impl Fn(&str) -> Result<(), String>,
+) {
+    let mut remove: Option<usize> = None;
+    for (i, spec) in specs.iter().enumerate() {
+        ui.horizontal(|ui| {
+            ui.label(
+                egui::RichText::new(sanitize(spec, 128))
+                    .monospace()
+                    .color(theme::CYAN),
+            );
+            if ui.small_button("删除").clicked() {
+                remove = Some(i);
+            }
+        });
+    }
+    if let Some(i) = remove {
+        specs.remove(i);
+    }
+    ui.horizontal(|ui| {
+        ui.add(
+            egui::TextEdit::singleline(new_spec)
+                .hint_text(hint)
+                .desired_width(240.0),
+        );
+        if theme::primary_button(ui, "添加 Add").clicked() {
+            let spec = new_spec.trim().to_string();
+            if !spec.is_empty() {
+                match parse(&spec) {
+                    Ok(()) => {
+                        specs.push(spec);
+                        new_spec.clear();
+                    }
+                    Err(e) => {
+                        *error = Some(format!("格式不对 bad spec {:?}: {}", spec, e));
+                    }
+                }
+            }
+        }
+    });
 }
 
 /// Strip control characters (including ESC, so ANSI sequences in
@@ -4417,7 +4579,11 @@ mod tests {
         for (img, _) in &frames {
             assert_eq!(img.dimensions(), (92, 92));
         }
-        assert_eq!(frames[0].0.get_pixel(0, 0).0[3], 0, "corner stays transparent");
+        assert_eq!(
+            frames[0].0.get_pixel(0, 0).0[3],
+            0,
+            "corner stays transparent"
+        );
     }
 
     #[test]

@@ -45,6 +45,19 @@ pub struct GuiConfig {
     /// Forward specs, `remote:local-host:local-port` (or `remote:local`).
     #[serde(default)]
     pub forwards: Vec<String>,
+    /// UDP forward specs, same syntax as `forwards`.
+    #[serde(default)]
+    pub udp_forwards: Vec<String>,
+    /// HTTP domain specs, `domain:local-host:local-port`.
+    #[serde(default)]
+    pub http_domains: Vec<String>,
+    /// HTTPS domain specs (SNI passthrough), same syntax.
+    #[serde(default)]
+    pub https_domains: Vec<String>,
+    /// Self-imposed bandwidth limit, bytes/second per direction.
+    /// Empty or "0" means unlimited.
+    #[serde(default)]
+    pub rate_limit_bps: String,
     /// Allow operators to run shell commands on this machine while
     /// it runs as a client. Default off.
     #[serde(default)]
@@ -110,6 +123,10 @@ impl std::fmt::Debug for GuiConfig {
             .field("client_name", &self.client_name)
             .field("file_root", &self.file_root)
             .field("forwards", &self.forwards)
+            .field("udp_forwards", &self.udp_forwards)
+            .field("http_domains", &self.http_domains)
+            .field("https_domains", &self.https_domains)
+            .field("rate_limit_bps", &self.rate_limit_bps)
             .field("shell_enabled", &self.shell_enabled)
             .field("files_enabled", &self.files_enabled)
             .field("desktop_enabled", &self.desktop_enabled)
@@ -166,6 +183,10 @@ impl Default for GuiConfig {
             client_name: default_client_name(),
             file_root: default_file_root(),
             forwards: Vec::new(),
+            udp_forwards: Vec::new(),
+            http_domains: Vec::new(),
+            https_domains: Vec::new(),
+            rate_limit_bps: String::new(),
             shell_enabled: false,
             files_enabled: false,
             desktop_enabled: false,
@@ -192,6 +213,10 @@ const KNOWN_KEYS: &[&str] = &[
     "client_name",
     "file_root",
     "forwards",
+    "udp_forwards",
+    "http_domains",
+    "https_domains",
+    "rate_limit_bps",
     "shell_enabled",
     "files_enabled",
     "desktop_enabled",
@@ -340,11 +365,9 @@ impl GuiConfig {
             }
             (None, None) => {}
             _ => {
-                return Err(
-                    "mTLS 客户端证书和私钥必须一起填（或都留空）\
+                return Err("mTLS 客户端证书和私钥必须一起填（或都留空）\
                      client certificate and key must be set together (or both empty)"
-                        .to_string(),
-                )
+                    .to_string())
             }
         }
         Ok(TlsSettings {
@@ -832,7 +855,6 @@ mod tests {
         assert_eq!(cfg.tls_settings().unwrap().ca_cert, Some(ca));
         let _ = std::fs::remove_dir_all(&dir);
     }
-
 
     #[test]
     fn mtls_fields_default_empty_and_validate_together() {

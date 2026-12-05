@@ -41,6 +41,8 @@ import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.io.IOException
+import java.net.DatagramPacket
+import java.net.DatagramSocket
 import java.net.InetSocketAddress
 import java.net.Socket
 import java.net.SocketTimeoutException
@@ -55,6 +57,16 @@ import java.util.concurrent.atomic.AtomicLong
 /** One forward: the server listens on [remotePort] and sends the traffic
  *  to [localHost]:[localPort] on this device. */
 data class ForwardSpec(val remotePort: Int, val localHost: String, val localPort: Int)
+
+/** One domain route: the server's HTTP/HTTPS gateway sends traffic
+ *  for [domain] to [localHost]:[localPort] on this device. HTTPS is
+ *  SNI passthrough; the local service terminates TLS itself. */
+data class DomainSpec(
+    val kind: ForwardKind,
+    val domain: String,
+    val localHost: String,
+    val localPort: Int
+)
 
 /**
  * What this client agrees to serve to operators. All default off.
@@ -88,6 +100,8 @@ class TunnelClient(
     private val token: String,
     private val clientName: String,
     private val forwards: List<ForwardSpec>,
+    private val udpForwards: List<ForwardSpec> = emptyList(),
+    private val domains: List<DomainSpec> = emptyList(),
     private val serve: ServeOptions = ServeOptions(),
     private val tlsOptions: TlsOptions = TlsOptions(),
     private val listener: Listener
@@ -97,6 +111,8 @@ class TunnelClient(
         fun onStatus(text: String)
         /** The server answered a RegisterForward. */
         fun onForwardAck(remotePort: Int, ok: Boolean, message: String)
+        /** The server answered a RegisterDomain. */
+        fun onDomainAck(kind: ForwardKind, domain: String, ok: Boolean, message: String) {}
         /** Coarse state changed (for a prominent status indicator). */
         fun onState(next: ConnState) {}
         /**
@@ -129,6 +145,12 @@ class TunnelClient(
     /** Streams whose local side hit EOF (we half-closed towards server). */
     private val localEof = ConcurrentHashMap.newKeySet<Int>()
 
+    /** Live UDP sessions (connected local sockets), by session id. */
+    private val udpSessions = ConcurrentHashMap<Int, DatagramSocket>()
+
+    /** Last-activity millis per UDP session, for idle reaping. */
+    private val udpLastSeen = ConcurrentHashMap<Int, Long>()
+
     /** In-flight uploads, by request id: bounded chunk queues. */
     private val uploads = ConcurrentHashMap<Int, LinkedBlockingQueue<Frame>>()
 
@@ -137,7 +159,9 @@ class TunnelClient(
 
     init {
         validateToken(token, "client token")
-        require(forwards.size <= MAX_FORWARDS) { "too many forwards (max $MAX_FORWARDS)" }
+        require(forwards.size + udpForwards.size + domains.size <= MAX_FORWARDS) {
+            "too many forwards (max $MAX_FORWARDS)"
+        }
     }
 
     /** True while the client is started (including while reconnecting). */
@@ -155,6 +179,9 @@ class TunnelClient(
         closeQuietly(controlSocket)
         for (s in streams.values) closeQuietly(s)
         streams.clear()
+        for (s in udpSessions.values) s.close()
+        udpSessions.clear()
+        udpLastSeen.clear()
         setState(ConnState.STOPPED)
     }
 
@@ -284,14 +311,24 @@ class TunnelClient(
             // Announce ourselves so an operator can pick this client by name.
             send(Frame.ClientHello(clientName.take(128)))
 
-            // Register all forwards.
+            // Register all forwards (TCP, UDP, domains).
             for (fwd in forwards) {
                 send(Frame.RegisterForward(fwd.remotePort, fwd.localHost, fwd.localPort))
             }
-            if (forwards.isEmpty()) {
+            for (fwd in udpForwards) {
+                send(Frame.RegisterUdpForward(fwd.remotePort, fwd.localHost, fwd.localPort))
+            }
+            for (spec in domains) {
+                send(Frame.RegisterDomain(spec.kind, spec.domain, spec.localHost, spec.localPort))
+            }
+            val totalForwards = forwards.size + udpForwards.size + domains.size
+            if (totalForwards == 0) {
                 listener.onStatus("no forwards configured; waiting for server instructions")
             } else {
-                listener.onStatus("registered ${forwards.size} forward(s)")
+                listener.onStatus(
+                    "registered $totalForwards forward(s): ${forwards.size} tcp, " +
+                        "${udpForwards.size} udp, ${domains.size} domain(s)"
+                )
             }
             listener.onStatus(
                 "serving on this device: shell ${onOff(serve.enableShell)}, " +
@@ -317,6 +354,8 @@ class TunnelClient(
             pingThread.start()
 
             val forwardByPort = forwards.associateBy { it.remotePort }
+            val udpForwardByPort = udpForwards.associateBy { it.remotePort }
+            val domainByKey = domains.associateBy { it.kind to it.domain.lowercase() }
             try {
                 while (running.get()) {
                     val frame = try {
@@ -355,6 +394,35 @@ class TunnelClient(
                         is Frame.Ping -> send(Frame.Pong)
                         is Frame.Pong -> { /* keepalive answer; nothing to do */ }
                         is Frame.ForwardAck -> listener.onForwardAck(frame.remotePort, frame.ok, frame.message)
+                        is Frame.UdpForwardAck -> listener.onForwardAck(frame.remotePort, frame.ok, frame.message)
+                        is Frame.DomainAck -> listener.onDomainAck(frame.kind, frame.domain, frame.ok, frame.message)
+                        is Frame.OpenDomainStream -> {
+                            val spec = domainByKey[frame.kind to frame.domain.lowercase()]
+                            if (spec == null) {
+                                listener.onStatus("server asked for unclaimed domain ${frame.domain}; refusing stream ${frame.streamId}")
+                                sendQuietly(::send, Frame.StreamClose(frame.streamId))
+                            } else {
+                                openLocalStream(
+                                    frame.streamId,
+                                    spec.localHost,
+                                    spec.localPort,
+                                    "domain ${frame.domain}",
+                                    ::send
+                                )
+                            }
+                        }
+                        is Frame.UdpPacket -> handleUdpPacket(frame, udpForwardByPort, ::send)
+                        is Frame.UdpSessionClose -> closeUdpSession(frame.sessionId)
+                        is Frame.ForwardRemoved -> listener.onStatus(
+                            "server removed ${frame.kind} forward " +
+                                (if (frame.domain.isNotEmpty()) frame.domain else ":${frame.remotePort}") +
+                                ": ${frame.message}"
+                        )
+                        is Frame.UnregisterAck -> listener.onStatus(
+                            "unregister ${frame.kind} " +
+                                (if (frame.domain.isNotEmpty()) frame.domain else ":${frame.remotePort}") +
+                                " ${if (frame.ok) "done" else "refused: ${frame.message}"}"
+                        )
                         is Frame.ShellRun -> handleShellRun(frame, ::send)
                         is Frame.FileList -> handleFileList(frame, ::send)
                         is Frame.FileGet -> handleFileGet(frame, ::send)
@@ -393,6 +461,9 @@ class TunnelClient(
             streams.clear()
             localEof.clear()
             uploads.clear()
+            for (s in udpSessions.values) s.close()
+            udpSessions.clear()
+            udpLastSeen.clear()
         }
     }
 
@@ -411,19 +482,30 @@ class TunnelClient(
             sendQuietly(send, Frame.StreamClose(frame.streamId))
             return
         }
+        openLocalStream(frame.streamId, fwd.localHost, fwd.localPort, "public :${frame.remotePort}", send)
+    }
+
+    /** Dial a local TCP service and serve [streamId] on it. Shared by
+     *  TCP forwards and HTTP/HTTPS domain streams. */
+    private fun openLocalStream(
+        streamId: Int,
+        localHost: String,
+        localPort: Int,
+        label: String,
+        send: (Frame) -> Unit
+    ) {
         if (streams.size >= MAX_STREAMS) {
-            listener.onStatus("stream cap $MAX_STREAMS reached; refusing stream ${frame.streamId}")
-            sendQuietly(send, Frame.StreamClose(frame.streamId))
+            listener.onStatus("stream cap $MAX_STREAMS reached; refusing stream $streamId")
+            sendQuietly(send, Frame.StreamClose(streamId))
             return
         }
-        val streamId = frame.streamId
         // Plain local TCP to the LAN service (its own protocol); only
         // the server control connection above is TLS.
         val local = Socket()
         try {
-            local.connect(InetSocketAddress(fwd.localHost, fwd.localPort), 10_000)
+            local.connect(InetSocketAddress(localHost, localPort), 10_000)
         } catch (e: IOException) {
-            listener.onStatus("cannot dial local ${fwd.localHost}:${fwd.localPort} for stream $streamId")
+            listener.onStatus("cannot dial local $localHost:$localPort for stream $streamId")
             sendQuietly(send, Frame.StreamClose(streamId))
             closeQuietly(local)
             return
@@ -434,7 +516,7 @@ class TunnelClient(
             closeQuietly(local)
             return
         }
-        listener.onStatus("stream $streamId opened: public :${frame.remotePort} -> local ${fwd.localHost}:${fwd.localPort}")
+        listener.onStatus("stream $streamId opened: $label -> local $localHost:$localPort")
         // Pump bytes from the local service into the control channel.
         // Writing blocks when the server is slow, which pauses the local
         // read: true backpressure, no intermediate queue.
@@ -455,6 +537,91 @@ class TunnelClient(
                 closeStream(streamId, send)
             }
         }, "ys-stream-$streamId").apply { isDaemon = true }.start()
+    }
+
+    /**
+     * One inbound UDP datagram: find or create the connected local
+     * socket for its session and pass the datagram to the local
+     * service. Replies are pumped back as UdpPacket frames. Caps:
+     * [MAX_UDP_SESSIONS] sessions, 60s idle reaping (checked on
+     * each new datagram), oversize datagrams dropped.
+     */
+    private fun handleUdpPacket(
+        frame: Frame.UdpPacket,
+        udpForwardByPort: Map<Int, ForwardSpec>,
+        send: (Frame) -> Unit
+    ) {
+        if (frame.data.size > MAX_UDP_PACKET_SIZE) return
+        val fwd = udpForwardByPort[frame.remotePort] ?: return
+        reapIdleUdpSessions()
+        var socket = udpSessions[frame.sessionId]
+        if (socket == null) {
+            if (udpSessions.size >= MAX_UDP_SESSIONS) return
+            val created = DatagramSocket()
+            try {
+                created.connect(InetSocketAddress(fwd.localHost, fwd.localPort))
+            } catch (e: Exception) {
+                created.close()
+                listener.onStatus("cannot resolve local udp ${fwd.localHost}:${fwd.localPort}")
+                return
+            }
+            val raced = udpSessions.putIfAbsent(frame.sessionId, created)
+            if (raced != null) {
+                created.close()
+                socket = raced
+            } else {
+                socket = created
+                startUdpReplyPump(frame.sessionId, frame.remotePort, created, send)
+            }
+        }
+        udpLastSeen[frame.sessionId] = System.currentTimeMillis()
+        try {
+            socket.send(DatagramPacket(frame.data, frame.data.size))
+        } catch (e: IOException) {
+            closeUdpSession(frame.sessionId)
+        }
+    }
+
+    private fun startUdpReplyPump(
+        sessionId: Int,
+        remotePort: Int,
+        socket: DatagramSocket,
+        send: (Frame) -> Unit
+    ) {
+        Thread({
+            val buf = ByteArray(65536)
+            try {
+                while (true) {
+                    val packet = DatagramPacket(buf, buf.size)
+                    socket.receive(packet)
+                    if (packet.length > MAX_UDP_PACKET_SIZE) continue
+                    udpLastSeen[sessionId] = System.currentTimeMillis()
+                    send(
+                        Frame.UdpPacket(
+                            sessionId,
+                            remotePort,
+                            buf.copyOf(packet.length)
+                        )
+                    )
+                }
+            } catch (e: IOException) {
+                // Socket closed (reaped/stopped) or send failed:
+                // drop the session either way.
+                closeUdpSession(sessionId)
+            }
+        }, "ys-udp-$sessionId").apply { isDaemon = true }.start()
+    }
+
+    private fun closeUdpSession(sessionId: Int) {
+        udpLastSeen.remove(sessionId)
+        udpSessions.remove(sessionId)?.close()
+    }
+
+    private fun reapIdleUdpSessions() {
+        val cutoff = System.currentTimeMillis() - UDP_IDLE_TIMEOUT_MS
+        for ((sessionId, lastSeen) in udpLastSeen) {
+            if (lastSeen < cutoff) closeUdpSession(sessionId)
+        }
     }
 
     private fun closeStream(streamId: Int, send: ((Frame) -> Unit)?) {
@@ -800,6 +967,8 @@ class TunnelClient(
     companion object {
         private const val MAX_FORWARDS = 64
         private const val MAX_STREAMS = 128
+        private const val MAX_UDP_SESSIONS = 1024
+        private const val UDP_IDLE_TIMEOUT_MS = 60_000L
         private const val MAX_SHELL_RUNS = 2
         private const val MAX_TRANSFERS = 4
         private const val MAX_LIST_ENTRIES = 512

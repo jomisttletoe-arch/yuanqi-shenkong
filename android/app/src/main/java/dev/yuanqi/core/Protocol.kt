@@ -25,7 +25,8 @@ const val MAX_FRAME_SIZE = 16 * 1024 * 1024
 const val DATA_CHUNK_SIZE = 32 * 1024
 
 // Frame types: 0x01-0x0F tunnel + auth, 0x10-0x1F remote shell,
-// 0x20-0x2F file access, 0x30-0x3F remote desktop.
+// 0x20-0x2F file access, 0x30-0x3F remote desktop,
+// 0x40-0x4F tunnel breadth (UDP forwards, domain routing).
 const val FRAME_AUTH_REQUEST = 0x01
 const val FRAME_AUTH_RESPONSE = 0x02
 const val FRAME_REGISTER_FORWARD = 0x03
@@ -58,6 +59,31 @@ const val FRAME_DESKTOP_START_ACK = 0x31
 const val FRAME_DESKTOP_FRAME = 0x32
 const val FRAME_DESKTOP_INPUT = 0x33
 const val FRAME_DESKTOP_STOP = 0x34
+const val FRAME_REGISTER_UDP_FORWARD = 0x40
+const val FRAME_UDP_FORWARD_ACK = 0x41
+const val FRAME_UDP_PACKET = 0x42
+const val FRAME_UDP_SESSION_CLOSE = 0x43
+const val FRAME_REGISTER_DOMAIN = 0x44
+const val FRAME_DOMAIN_ACK = 0x45
+const val FRAME_OPEN_DOMAIN_STREAM = 0x46
+const val FRAME_UNREGISTER_FORWARD = 0x47
+const val FRAME_UNREGISTER_ACK = 0x48
+const val FRAME_FORWARD_REMOVED = 0x49
+
+/** Largest UDP datagram relayed through a UDP forward (32 KiB). */
+const val MAX_UDP_PACKET_SIZE = 32 * 1024
+
+/** Which kind of forward a frame refers to. Wire values mirror Rust. */
+enum class ForwardKind(val wire: Int) {
+    TCP(0), UDP(1), HTTP_DOMAIN(2), HTTPS_DOMAIN(3);
+
+    companion object {
+        @Throws(IOException::class)
+        fun fromWire(v: Int): ForwardKind =
+            values().firstOrNull { it.wire == v }
+                ?: throw IOException("invalid forward kind $v")
+    }
+}
 
 /** Desktop frame image format byte: 0 = PNG, 1 = JPEG. */
 const val DESKTOP_FORMAT_PNG = 0
@@ -123,6 +149,20 @@ sealed class Frame {
     data class DesktopFrame(val sessionId: Int, val seq: Int, val width: Int, val height: Int, val format: Int, val data: ByteArray) : Frame()
     data class DesktopInput(val sessionId: Int, val kind: Int, val x: Int, val y: Int, val key: Int, val pressed: Int) : Frame()
     data class DesktopStop(val sessionId: Int) : Frame()
+    data class RegisterUdpForward(val remotePort: Int, val localHost: String, val localPort: Int) : Frame()
+    data class UdpForwardAck(val remotePort: Int, val ok: Boolean, val message: String) : Frame()
+    /** One UDP datagram for [sessionId] on the forward [remotePort]. */
+    data class UdpPacket(val sessionId: Int, val remotePort: Int, val data: ByteArray) : Frame()
+    data class UdpSessionClose(val sessionId: Int) : Frame()
+    /** Claim [domain] for HTTP/HTTPS gateway routing (kind says which). */
+    data class RegisterDomain(val kind: ForwardKind, val domain: String, val localHost: String, val localPort: Int) : Frame()
+    data class DomainAck(val kind: ForwardKind, val domain: String, val ok: Boolean, val message: String) : Frame()
+    /** Gateway connection for [domain]; dial its local service. */
+    data class OpenDomainStream(val streamId: Int, val kind: ForwardKind, val domain: String) : Frame()
+    data class UnregisterForward(val kind: ForwardKind, val remotePort: Int, val domain: String) : Frame()
+    data class UnregisterAck(val kind: ForwardKind, val remotePort: Int, val domain: String, val ok: Boolean, val message: String) : Frame()
+    /** Server removed this forward (e.g. allowlist tightened); session stays up. */
+    data class ForwardRemoved(val kind: ForwardKind, val remotePort: Int, val domain: String, val message: String) : Frame()
     /** A frame type this build does not know yet; kept, not an error. */
     data class Unknown(val type: Int, val payload: ByteArray) : Frame()
 }
@@ -318,6 +358,69 @@ object FrameCodec {
                 out.u8(FRAME_DESKTOP_STOP)
                 out.u32(frame.sessionId)
             }
+            is Frame.RegisterUdpForward -> {
+                out.u8(FRAME_REGISTER_UDP_FORWARD)
+                out.u16(frame.remotePort)
+                out.u16(frame.localPort)
+                out.raw(frame.localHost.toByteArray(StandardCharsets.UTF_8))
+            }
+            is Frame.UdpForwardAck -> {
+                out.u8(FRAME_UDP_FORWARD_ACK)
+                out.u16(frame.remotePort)
+                out.u8(if (frame.ok) 1 else 0)
+                out.raw(frame.message.toByteArray(StandardCharsets.UTF_8))
+            }
+            is Frame.UdpPacket -> {
+                out.u8(FRAME_UDP_PACKET)
+                out.u32(frame.sessionId)
+                out.u16(frame.remotePort)
+                out.raw(frame.data)
+            }
+            is Frame.UdpSessionClose -> {
+                out.u8(FRAME_UDP_SESSION_CLOSE)
+                out.u32(frame.sessionId)
+            }
+            is Frame.RegisterDomain -> {
+                out.u8(FRAME_REGISTER_DOMAIN)
+                out.u8(frame.kind.wire)
+                out.u16(frame.localPort)
+                out.str(frame.domain)
+                out.raw(frame.localHost.toByteArray(StandardCharsets.UTF_8))
+            }
+            is Frame.DomainAck -> {
+                out.u8(FRAME_DOMAIN_ACK)
+                out.u8(frame.kind.wire)
+                out.u8(if (frame.ok) 1 else 0)
+                out.str(frame.domain)
+                out.raw(frame.message.toByteArray(StandardCharsets.UTF_8))
+            }
+            is Frame.OpenDomainStream -> {
+                out.u8(FRAME_OPEN_DOMAIN_STREAM)
+                out.u32(frame.streamId)
+                out.u8(frame.kind.wire)
+                out.raw(frame.domain.toByteArray(StandardCharsets.UTF_8))
+            }
+            is Frame.UnregisterForward -> {
+                out.u8(FRAME_UNREGISTER_FORWARD)
+                out.u8(frame.kind.wire)
+                out.u16(frame.remotePort)
+                out.raw(frame.domain.toByteArray(StandardCharsets.UTF_8))
+            }
+            is Frame.UnregisterAck -> {
+                out.u8(FRAME_UNREGISTER_ACK)
+                out.u8(frame.kind.wire)
+                out.u16(frame.remotePort)
+                out.u8(if (frame.ok) 1 else 0)
+                out.str(frame.domain)
+                out.raw(frame.message.toByteArray(StandardCharsets.UTF_8))
+            }
+            is Frame.ForwardRemoved -> {
+                out.u8(FRAME_FORWARD_REMOVED)
+                out.u8(frame.kind.wire)
+                out.u16(frame.remotePort)
+                out.str(frame.domain)
+                out.raw(frame.message.toByteArray(StandardCharsets.UTF_8))
+            }
             is Frame.Unknown -> {
                 out.u8(frame.type)
                 out.raw(frame.payload)
@@ -448,6 +551,67 @@ object FrameCodec {
             }
             FRAME_DESKTOP_INPUT -> Frame.DesktopInput(r.u32(), r.u8(), r.u16(), r.u16(), r.u32(), r.u8())
             FRAME_DESKTOP_STOP -> Frame.DesktopStop(r.u32())
+            FRAME_REGISTER_UDP_FORWARD -> {
+                val remotePort = r.u16()
+                val localPort = r.u16()
+                Frame.RegisterUdpForward(remotePort, r.restString(), localPort)
+            }
+            FRAME_UDP_FORWARD_ACK -> {
+                val remotePort = r.u16()
+                val ok = r.bool()
+                Frame.UdpForwardAck(remotePort, ok, r.restString())
+            }
+            FRAME_UDP_PACKET -> {
+                val sessionId = r.u32()
+                val remotePort = r.u16()
+                val data = r.restBytes()
+                if (data.size > MAX_UDP_PACKET_SIZE) {
+                    throw IOException("udp packet exceeds size cap")
+                }
+                Frame.UdpPacket(sessionId, remotePort, data)
+            }
+            FRAME_UDP_SESSION_CLOSE -> {
+                val sessionId = r.u32()
+                if (r.restBytes().isNotEmpty()) {
+                    throw IOException("trailing bytes in UdpSessionClose frame")
+                }
+                Frame.UdpSessionClose(sessionId)
+            }
+            FRAME_REGISTER_DOMAIN -> {
+                val kind = ForwardKind.fromWire(r.u8())
+                val localPort = r.u16()
+                val domain = r.str()
+                Frame.RegisterDomain(kind, domain, r.restString(), localPort)
+            }
+            FRAME_DOMAIN_ACK -> {
+                val kind = ForwardKind.fromWire(r.u8())
+                val ok = r.bool()
+                val domain = r.str()
+                Frame.DomainAck(kind, domain, ok, r.restString())
+            }
+            FRAME_OPEN_DOMAIN_STREAM -> {
+                val streamId = r.u32()
+                val kind = ForwardKind.fromWire(r.u8())
+                Frame.OpenDomainStream(streamId, kind, r.restString())
+            }
+            FRAME_UNREGISTER_FORWARD -> {
+                val kind = ForwardKind.fromWire(r.u8())
+                val remotePort = r.u16()
+                Frame.UnregisterForward(kind, remotePort, r.restString())
+            }
+            FRAME_UNREGISTER_ACK -> {
+                val kind = ForwardKind.fromWire(r.u8())
+                val remotePort = r.u16()
+                val ok = r.bool()
+                val domain = r.str()
+                Frame.UnregisterAck(kind, remotePort, domain, ok, r.restString())
+            }
+            FRAME_FORWARD_REMOVED -> {
+                val kind = ForwardKind.fromWire(r.u8())
+                val remotePort = r.u16()
+                val domain = r.str()
+                Frame.ForwardRemoved(kind, remotePort, domain, r.restString())
+            }
             else -> Frame.Unknown(ty, r.restBytes())
         }
     }
@@ -527,6 +691,12 @@ private class FrameReader(private val src: ByteArray) {
         if (src.size < pos + n) throw IOException("short frame field")
     }
     fun u8(): Int { need(1); return src[pos++].toInt() and 0xFF }
+    /** Strict boolean byte: only 0 and 1 are valid, as in Rust. */
+    fun bool(): Boolean = when (val v = u8()) {
+        0 -> false
+        1 -> true
+        else -> throw IOException("invalid boolean byte $v")
+    }
     fun u16(): Int { need(2); val v = ((src[pos].toInt() and 0xFF) shl 8) or (src[pos + 1].toInt() and 0xFF); pos += 2; return v }
     fun u32(): Int {
         need(4)

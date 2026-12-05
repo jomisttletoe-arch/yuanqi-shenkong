@@ -23,6 +23,8 @@ import android.content.Context
 import android.content.SharedPreferences
 import dev.yuanqi.core.ClientInfo
 import dev.yuanqi.core.ConnState
+import dev.yuanqi.core.DomainSpec
+import dev.yuanqi.core.ForwardKind
 import dev.yuanqi.core.ForwardSpec
 import dev.yuanqi.core.OperatorClient
 import dev.yuanqi.core.TlsInfo
@@ -84,6 +86,21 @@ class SessionState(context: Context) : TlsPinStore {
         get() = prefs.getString("forwards", "") ?: ""
         set(v) = prefs.edit().putString("forwards", v).apply()
 
+    /** UDP forwards, same line format as [forwardsText]. */
+    var udpForwardsText: String
+        get() = prefs.getString("udp_forwards", "") ?: ""
+        set(v) = prefs.edit().putString("udp_forwards", v).apply()
+
+    /**
+     * Domain routes, one per line:
+     * "http domain:local-host:local-port" or
+     * "https domain:local-host:local-port" (local host may be
+     * omitted: "http domain:local-port").
+     */
+    var domainsText: String
+        get() = prefs.getString("domains", "") ?: ""
+        set(v) = prefs.edit().putString("domains", v).apply()
+
     /** Opt-in: let operators run shell commands on this phone. */
     var enableShell: Boolean
         get() = prefs.getBoolean("enable_shell", false)
@@ -95,9 +112,14 @@ class SessionState(context: Context) : TlsPinStore {
         set(v) = prefs.edit().putBoolean("enable_files", v).apply()
 
     /** Parse [forwardsText] into forward specs; throws on a bad line. */
-    fun parseForwards(): List<ForwardSpec> {
+    fun parseForwards(): List<ForwardSpec> = parseForwardLines(forwardsText)
+
+    /** Parse [udpForwardsText] into UDP forward specs. */
+    fun parseUdpForwards(): List<ForwardSpec> = parseForwardLines(udpForwardsText)
+
+    private fun parseForwardLines(text: String): List<ForwardSpec> {
         val out = ArrayList<ForwardSpec>()
-        for ((index, raw) in forwardsText.lines().withIndex()) {
+        for ((index, raw) in text.lines().withIndex()) {
             val line = raw.trim()
             if (line.isEmpty()) continue
             val parts = line.split(":")
@@ -120,6 +142,44 @@ class SessionState(context: Context) : TlsPinStore {
             }
             if (spec.remotePort !in 1..65535 || spec.localPort !in 1..65535) {
                 throw IllegalArgumentException("第 ${index + 1} 行端口要在 1-65535 之间：\"$line\"")
+            }
+            out.add(spec)
+        }
+        return out
+    }
+
+    /** Parse [domainsText] into domain specs; throws on a bad line. */
+    fun parseDomains(): List<DomainSpec> {
+        val out = ArrayList<DomainSpec>()
+        for ((index, raw) in domainsText.lines().withIndex()) {
+            val line = raw.trim()
+            if (line.isEmpty()) continue
+            val space = line.indexOfFirst { it == ' ' || it == '\t' }
+            if (space < 0) {
+                throw IllegalArgumentException("第 ${index + 1} 行格式应为 http 域名:本机地址:本机端口：\"$line\"")
+            }
+            val kind = when (line.substring(0, space).lowercase()) {
+                "http" -> ForwardKind.HTTP_DOMAIN
+                "https" -> ForwardKind.HTTPS_DOMAIN
+                else -> throw IllegalArgumentException("第 ${index + 1} 行开头应为 http 或 https：\"$line\"")
+            }
+            val rest = line.substring(space).trim()
+            val parts = rest.split(":")
+            val spec = when (parts.size) {
+                2 -> {
+                    val localPort = parts[1].toIntOrNull()
+                        ?: throw IllegalArgumentException("第 ${index + 1} 行本机端口不对：\"$line\"")
+                    DomainSpec(kind, parts[0], "127.0.0.1", localPort)
+                }
+                3 -> {
+                    val localPort = parts[2].toIntOrNull()
+                        ?: throw IllegalArgumentException("第 ${index + 1} 行本机端口不对：\"$line\"")
+                    DomainSpec(kind, parts[0], parts[1], localPort)
+                }
+                else -> throw IllegalArgumentException("第 ${index + 1} 行格式应为 http 域名:本机地址:本机端口：\"$line\"")
+            }
+            if (spec.domain.isEmpty() || spec.localPort !in 1..65535) {
+                throw IllegalArgumentException("第 ${index + 1} 行域名或端口不对：\"$line\"")
             }
             out.add(spec)
         }

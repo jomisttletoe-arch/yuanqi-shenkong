@@ -413,10 +413,13 @@ class MainActivity : AppCompatActivity() {
             throw IllegalArgumentException("客户端令牌和操作端令牌不能相同，请分别设置")
         }
         val forwards = state.parseForwards()
+        val udpForwards = state.parseUdpForwards()
+        val domains = state.parseDomains()
         val tls = tlsOptions("tunnel", host, port)
         val fileRoot = File(filesDir, "shared").apply { mkdirs() }
         val client = TunnelClient(
             host, port, state.clientToken, state.clientName, forwards,
+            udpForwards, domains,
             ServeOptions(
                 enableShell = state.enableShell,
                 enableFiles = state.enableFiles,
@@ -431,6 +434,16 @@ class MainActivity : AppCompatActivity() {
                 override fun onForwardAck(remotePort: Int, ok: Boolean, message: String) {
                     state.appendLog("forward :$remotePort ${if (ok) "listening" else "refused: $message"}")
                     if (!ok) state.lastError = "转发端口 $remotePort 被服务器拒绝：$message"
+                }
+
+                override fun onDomainAck(
+                    kind: dev.yuanqi.core.ForwardKind,
+                    domain: String,
+                    ok: Boolean,
+                    message: String
+                ) {
+                    state.appendLog("domain $domain ${if (ok) "claimed" else "refused: $message"}")
+                    if (!ok) state.lastError = "域名 $domain 被服务器拒绝：$message"
                 }
 
                 override fun onState(next: ConnState) {

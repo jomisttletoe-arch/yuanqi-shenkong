@@ -47,13 +47,18 @@ cross-compiled and has not been run-tested on real Windows.
    Switching the selection stops the previous client's desktop
    session and clears shell/file state, so input never lands on the
    wrong machine.
-3. **Start client** 把本机也作为客户端连上去（按 Forwards 列表转发端口）。
+3. **Start client** 把本机也作为客户端连上去。Forwards 卡片里四组列表都在明面上：TCP 转发、UDP 转发、HTTP 域名、HTTPS 域名（域名需服务器先开网关端口），外加客户端自限速（字节/秒，空或0不限）。服务器仪表盘在服务器端用 `--dashboard` 开启（默认 http://127.0.0.1:7500，只读）。
    本机开放什么由三个复选框决定，默认全关：**Allow remote shell**
    （远程命令）、**Allow remote file access**（file root 下文件）、
    **Share this screen**（分享屏幕）。file root 的绝对路径会显示在
    输入框下面，确认共享的正是你想共享的目录。
-   **Start client** also connects this machine as a tunnel client,
-   forwarding the listed ports. What operators may do here is set by
+   **Start client** also connects this machine as a tunnel client.
+   The Forwards card shows all four lists up front: TCP forwards,
+   UDP forwards, HTTP domains, and HTTPS domains (domains need the
+   server gateway enabled), plus a client self rate limit in
+   bytes/second (empty or 0 = unlimited). The server dashboard is
+   enabled server-side with `--dashboard` (default
+   http://127.0.0.1:7500, read-only). What operators may do here is set by
    three checkboxes, all off by default: **Allow remote shell**,
    **Allow remote file access** (under the file root), and
    **Share this screen**. The file root's absolute path is shown

@@ -82,6 +82,8 @@ class ConnectFragment : Fragment() {
         binding.editOperatorToken.setText(state.operatorToken)
         binding.editName.setText(state.clientName)
         binding.editForwards.setText(state.forwardsText)
+        binding.editUdpForwards.setText(state.udpForwardsText)
+        binding.editDomains.setText(state.domainsText)
         binding.switchShell.isChecked = state.enableShell
         binding.switchFiles.isChecked = state.enableFiles
         loadExpectedFingerprint(SessionState.endpointForText(state.server))
@@ -156,6 +158,8 @@ class ConnectFragment : Fragment() {
         state.operatorToken = binding.editOperatorToken.text.toString().trim()
         state.clientName = binding.editName.text.toString().trim().ifEmpty { "android" }
         state.forwardsText = binding.editForwards.text.toString()
+        state.udpForwardsText = binding.editUdpForwards.text.toString()
+        state.domainsText = binding.editDomains.text.toString()
         state.enableShell = binding.switchShell.isChecked
         state.enableFiles = binding.switchFiles.isChecked
         // Expected fingerprint belongs to one endpoint: save it only

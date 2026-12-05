@@ -5,10 +5,10 @@
 A self-contained intranet penetration (tunnel) and remote control tool, written from scratch in Rust. One binary, no Cloudflare, no third-party tunnel service, no dependency on any existing tunnel program.
 
 > 出自微信公众号「元启深空」。
-> 由元启深空自研。第一阶段是穿透；第二阶段是远程控制（远程 shell + 文件访问）；第三阶段是远程桌面；三个阶段均已完成。客户端↔服务端、操作端↔服务端的所有控制连接默认走 TLS 1.2/1.3 加密，没有明文模式。
+> 由元启深空自研。第一阶段是穿透；第二阶段是远程控制（远程 shell + 文件访问）；第三阶段是远程桌面；隧道广度（UDP 转发、HTTP/HTTPS 域名路由、配置热重载、限速、仪表盘）也已完成。客户端↔服务端、操作端↔服务端的所有控制连接默认走 TLS 1.2/1.3 加密，没有明文模式。
 
 > From the WeChat Official Account 元启深空.
-> Developed in-house by Yuanqi Shenkong. Phase 1 is the tunnel; phase 2 is remote control (remote shell + file access); phase 3 is remote desktop. All three phases are done. Every client↔server and operator↔server control connection uses TLS 1.2/1.3 by default; there is no plaintext mode.
+> Developed in-house by Yuanqi Shenkong. Phase 1 is the tunnel; phase 2 is remote control (remote shell + file access); phase 3 is remote desktop; tunnel breadth (UDP forwarding, HTTP/HTTPS domain routing, config hot reload, rate limiting, dashboard) is done too. Every client↔server and operator↔server control connection uses TLS 1.2/1.3 by default; there is no plaintext mode.
 
 详细使用说明见 [USAGE.md](USAGE.md)（中英双语）：搭建、客户端、操作端、图形界面、安卓应用、安全说明与故障排查。
 
@@ -342,6 +342,7 @@ Limits, all enforced on the client:
 - Shell and files are off by default: without `--enable-shell` on the client, a shell request is refused and the operator sees the reason and the command exits non-zero (exit code 1); without `--enable-files`, list/download/upload are refused with a reason. Neither makes the operator hang.
 - Shell runs: 60-second timeout by default (`--timeout` to change, capped at 3600 seconds), 10 MiB combined stdout+stderr cap — past either, the command and its whole process tree are killed and the operator gets the reason and the command exits non-zero (exit code 1). The command's working directory is the client's file root and its stdin is closed (a command reading stdin gets EOF immediately instead of hanging).
 - File transfers: 100 MiB max per file, 32 KiB chunks, SHA-256 verified end to end. Uploads and downloads both land in a temp file in the target directory first and are only renamed into place after size + hash check out — a failed or interrupted transfer deletes only the temp file, and an existing file of the same name is never truncated or destroyed before verification; receiving more bytes than the announced size aborts immediately. A stalled upload is abandoned after 10 minutes without chunks and its temp file deleted.
+- First-claimant-wins domains mean the first authenticated client to claim a name holds it: in multi-tenant setups, fence each client with `[server.client_domains]` and per-client tokens. If the dashboard is reachable remotely, set a strong token and firewall it; it is read-only but reveals client names and forward topology.
 - File access is confined to the client's file root (`--file-root`, default the working directory). Paths are canonicalized and must stay inside the root — `..` and symlinks cannot escape it. The parent directory of an upload target must already exist. Error messages to the operator contain relative paths only, never the client's absolute paths.
 - Every shell run and file transfer is logged on the client (session, client, and exit code only — never the command text).
 
@@ -433,6 +434,20 @@ Build from source as above; release packages are produced by the scripts in `pac
 
 The GUI `yuanqi-gui` offers the same capabilities as the CLI (tunnel client, remote shell, file browsing, remote desktop viewing) without memorizing commands. Its dark-blue header always shows operator / this-machine client / target status; Shell, Files, and Desktop are one click away; while connected it keeps a live two-minute upload/download traffic graph, current rates, and totals on screen. It has separate **Client token** and **Operator token** fields (both at least 32 characters) and shell / files / desktop switches, all off by default, matching the CLI's `--enable-shell` / `--enable-files` / `--desktop`. The connection card shows TLS status, the full fingerprint, and the trust method; settings take an expected fingerprint, CA certificate path, server name, and known-hosts path, and a saved fingerprint can be forgotten with one click. First connection pops a confirmation modal; a fingerprint mismatch is a close-only warning and does not connect. Desktop traffic statistics count TLS ciphertext at the socket layer. The window, Linux launcher, and Windows program icons use the Yuanqi Shenkong logo. On Linux, remote desktop needs X11 and libXtst (see above).
 
+## 隧道广度：UDP、域名路由、热重载、限速、仪表盘 · Tunnel Breadth: UDP, Domain Routing, Hot Reload, Rate Limits, Dashboard
+
+- **UDP 转发**：客户端 `--udp-forward 5353:127.0.0.1:53`（可重复），公网 UDP 端口转到本地 UDP 服务。每个发送者地址映射一个会话，60 秒空闲回收；每条转发最多 256 个会话、每台客户端最多 1024 个；单个数据报上限 32 KiB；每会话每秒最多 1000 个数据报（双向合计）。超限的数据报直接丢弃并计数，绝不排队。特权端口与 `[server.client_ports]` 白名单规则与 TCP 转发完全一致。
+- **HTTP/HTTPS 域名路由**：服务端 `--http-port 8080` / `--https-port 8443` 开网关（默认不开），客户端 `--http-domain app.example.com:127.0.0.1:8080` / `--https-domain app.example.com:127.0.0.1:8443` 声明域名。HTTP 按 `Host` 头分发，HTTPS 只看 TLS SNI 透传、服务端不解密不终止 TLS（本地服务自己持证书终止 TLS）。域名先到先得：已鉴权客户端先声明者得，后来者冲突被拒绝且不透露占用者；声明在会话断开时释放。可用 `[server.client_domains]` 限定每台客户端能声明的域名（条目本身及其子域名）。未知域名：HTTP 回 404、格式坏回 400、请求头过大回 431；HTTPS 未知 SNI 直接断开（服务端没有该域名的证书，无从应答）。
+- **配置热重载**：服务端与客户端都用 `--config` 启动时，程序每秒检查配置文件内容，改完保存即生效、不用重启。服务端可热改：端口/域名白名单、特权端口开关、网关端口、限速、仪表盘；客户端可热改：TCP/UDP 转发、域名、自限速。监听地址、token、TLS 证书等改了必须重启，热重载里改这些会被整单拒绝。重载失败（写错、校验不过、端口绑不上、服务端拒绝新转发）一律保留旧配置并记日志，绝不半生效；服务端收紧规则时，被移除的转发会通知客户端，会话不断。
+- **限速**：令牌桶限速，单位字节/秒，`0` 或不配就是不限（默认不限）。服务端 `--rate-limit-bps` 限每台客户端、`--tunnel-rate-limit-bps` 限每条隧道/域名、`[server.client_rates]` 给单台客户端单独定额；客户端 `--rate-limit-bps` 自限。双向各一个桶。控制帧（保活、shell/文件/桌面）不限速，限速不会饿死控制通道；UDP 超速数据报丢弃，TCP 超速则背压变慢。
+- **仪表盘**：服务端 `--dashboard` 开启只读状态页，默认只听 `127.0.0.1:7500`（`/` 页面、`/api/status` JSON：连接、转发、域名、流量、版本）。默认不开；绑非回环地址必须同时设 `--dashboard-token`（至少 32 字符），设了 token 后回环访问也要带 `Authorization: Bearer <token>` 或 `X-Dashboard-Token` 头。快照里没有 token、私钥和文件路径。
+
+- **UDP forwarding**: client `--udp-forward 5353:127.0.0.1:53` (repeatable) forwards a public UDP port to a local UDP service. Each sender address maps to one session, reaped after 60s idle; caps are 256 sessions per forward and 1024 per client, 32 KiB per datagram, and 1000 datagrams/second per session (both directions combined). Excess datagrams are dropped and counted, never queued. Privileged-port and `[server.client_ports]` allowlist rules match TCP forwards exactly.
+- **HTTP/HTTPS domain routing**: server `--http-port 8080` / `--https-port 8443` enables a gateway (off by default); clients claim domains with `--http-domain app.example.com:127.0.0.1:8080` / `--https-domain app.example.com:127.0.0.1:8443`. HTTP routes by the `Host` header; HTTPS routes by TLS SNI passthrough only — the server never decrypts or terminates TLS (the local service holds the certificate and terminates TLS itself). First authenticated claimant wins a domain; a conflicting claim is rejected without revealing the owner, and claims are released when the session ends. `[server.client_domains]` can restrict which domains each client may claim (an entry covers itself and its subdomains). Unknown domains: HTTP answers 404 (400 for a malformed head, 431 for an oversize one); unknown HTTPS SNI is closed silently, since the server holds no certificate for it.
+- **Config hot reload**: when server or client runs with `--config`, the file is polled every second and edits take effect without a restart. Server-reloadable: port/domain allowlists, the privileged-port switch, gateway ports, rate limits, and the dashboard. Client-reloadable: TCP/UDP forwards, domains, and the self rate limit. Listen address, tokens, and TLS material still need a restart; changing them in a reload rejects the whole reload. Any failed reload (bad file, failed validation, unbindable port, server refusing a new forward) keeps the old configuration and logs the error — never half-applied. When the server tightens rules, removed forwards are announced to the client and its session stays up.
+- **Rate limiting**: token-bucket limits in bytes/second; `0` or unset means unlimited (the default). Server `--rate-limit-bps` caps each client, `--tunnel-rate-limit-bps` caps each tunnel/domain, `[server.client_rates]` overrides per client; client `--rate-limit-bps` self-limits. Each direction has its own bucket. Control frames (keepalive, shell/file/desktop) are never limited, so limiting cannot starve the control channel; excess UDP datagrams drop, excess TCP backpressures.
+- **Dashboard**: server `--dashboard` enables a read-only status page, loopback-only by default at `127.0.0.1:7500` (`/` page, `/api/status` JSON: connections, forwards, domains, traffic, version). It is off by default; binding a non-loopback address requires `--dashboard-token` (at least 32 characters), and once a token is set even loopback requests must send `Authorization: Bearer <token>` or `X-Dashboard-Token`. The snapshot contains no tokens, private keys, or filesystem paths.
+
 ## 协议 · Protocol
 
 控制通道在 TLS 连接内传输长度前缀帧（`u32` 大端长度、`u8` 类型、载荷）。帧类型按区间分配，新消息类型不会冲突；收到不认识的类型时，端点会保留该帧并忽略，而不是断开连接。
@@ -445,6 +460,7 @@ Inside the TLS connection, the control channel carries length-prefixed frames (`
 | `0x10-0x1F` | 远程 shell / remote shell | 2 |
 | `0x20-0x2F` | 文件访问（列目录 / 上传 / 下载）/ file access (list / upload / download) | 2 |
 | `0x30-0x3F` | 远程桌面（屏幕、键盘、鼠标）/ remote desktop (screen, keyboard, mouse) | 3 |
+| `0x40-0x4F` | 隧道广度（UDP 转发、域名路由、转发注销）/ tunnel breadth (UDP forwards, domain routing, unregister) | 广度 breadth |
 | `0xF0-0xFF` | 保留 / reserved | — |
 
 转发流支持 TCP 半关闭：发送方关掉写端后仍能读到回复（HTTP/1.0 风格、管道式工具都靠这个），流在两个方向都结束后才关闭。
@@ -460,14 +476,14 @@ These limits are built in; the behaviour you may notice:
 - 鉴权失败按来源 IP 限速：失败响应会被延迟（指数退避，最长 30 秒），反复失败会触发该 IP 的临时封禁（10 分钟内失败 10 次，封 10 分钟）。token 写错时连接会越来越慢、然后暂时连不上——先核对 token，别反复重试。
 - 并发连接上限：服务端全局 1024 条、每个来源 IP 32 条，超出的连接会被拒绝。
 - 空闲超时：服务端 60 秒没收到任何帧就断开连接；客户端 45 秒没收到任何帧（包括 Pong）就结束会话并自动重连。正常连接有 20 秒一次的 Ping 保活，不会误断。
-- 每台客户端的资源上限：转发 64 条、并发流 512 条、并发 shell 8 个、并发文件传输 8 个、桌面会话 4 个；超出的请求会被拒绝并说明原因。待处理的操作请求 120 秒过期。
+- 每台客户端的资源上限：转发 64 条（TCP+UDP+域名合计）、并发流 512 条、并发 shell 8 个、并发文件传输 8 个、桌面会话 4 个；超出的请求会被拒绝并说明原因。待处理的操作请求 120 秒过期。UDP 会话每条转发 256 个、每台客户端 1024 个，60 秒空闲回收，数据报上限 32 KiB、每会话每秒 1000 个。
 - 背压：慢消费者不会让内存无限增长。转发/文件/shell 数据在队列满时暂停读取来源；中继路径队列满时关闭那一条流或传输并记日志，控制通道本身不受影响；桌面只保留最新一帧，旧帧直接丢弃。
 - 同名客户端重复连接时，新连接会顶掉旧会话（日志里有警告）；配了每客户端 token 时，名字与凭证绑定，冒充不了。
 
 - Auth failures are rate-limited per source IP: failure responses are delayed (exponential backoff, up to 30 seconds), and repeated failures trigger a temporary ban of that IP (10 failures within 10 minutes bans it for 10 minutes). With a wrong token, connects get slower and then stop working for a while — check the token instead of retrying.
 - Concurrent connection caps: 1024 globally on the server, 32 per source IP; connections beyond that are refused.
 - Idle timeouts: the server drops a connection after 60 seconds without any frame; the client ends the session and reconnects after 45 seconds without any frame (Pong included). Healthy connections are kept alive by a Ping every 20 seconds and are not dropped.
-- Per-client resource caps: 64 forwards, 512 concurrent streams, 8 concurrent shell runs, 8 concurrent file transfers, 4 desktop sessions; requests beyond a cap are refused with a reason. Pending operator requests expire after 120 seconds.
+- Per-client resource caps: 64 forwards (TCP+UDP+domains combined), 512 concurrent streams, 8 concurrent shell runs, 8 concurrent file transfers, 4 desktop sessions; requests beyond a cap are refused with a reason. Pending operator requests expire after 120 seconds. UDP sessions cap at 256 per forward and 1024 per client, reap after 60s idle, and allow 32 KiB per datagram at 1000 datagrams/second per session.
 - Backpressure: a slow consumer cannot grow memory without bound. Forward/file/shell producers pause reading their source when the queue is full; on relay paths a full queue closes that one stream or transfer and logs it, leaving the control channel unaffected; desktop keeps only the latest frame and drops stale ones.
 - If a client reconnects under a name that is already connected, the new connection replaces the old session (logged as a warning); with per-client tokens the name is bound to the credential and cannot be impersonated.
 
@@ -478,12 +494,14 @@ These limits are built in; the behaviour you may notice:
 - **第三阶段（已完成）：**远程桌面——看屏幕加键盘鼠标（见上文）。
 - **TLS（已完成）：**所有控制连接 TLS 1.2/1.3，服务端自签名身份自动生成并持久化，客户端/操作端指纹 pinning 首次确认，支持 CA 证书与自定义 CA；无明文模式，旧版明文端不兼容（见「TLS 与首次连接」）。
 - **双向 TLS（已完成，可选默认关）：**服务端 `--tls-client-ca` 要求客户端证书，`cert` 子命令生成 CA 与每台机器的证书，证书与 token 双重要求（见「双向 TLS」）。
+- **隧道广度（已完成）：**UDP 转发、HTTP/HTTPS 域名路由、配置热重载、令牌桶限速、只读仪表盘（见「隧道广度」）。新功能默认关或最小权限：网关与仪表盘默认不开，限速默认不限，域名须已鉴权客户端声明。
 
 - **Phase 1 (done):** TCP port forwarding, token auth, auto-reconnect, multiple forwards, concurrent connections.
 - **Phase 2 (done):** remote shell (Windows: cmd / PowerShell; Linux: sh) and file access (list / download / upload) over the same control channel, with timeouts, output caps, SHA-256 verification, and a confined file root; both are off by default on the client and opted into with `--enable-shell` / `--enable-files`.
 - **Phase 3 (done):** remote desktop — screen viewing plus keyboard and mouse (see above).
 - **TLS (done):** TLS 1.2/1.3 on every control connection, a generated persistent self-signed server identity, fingerprint pinning with first-use confirmation on clients/operators, and support for CA-issued certificates and custom CAs; no plaintext mode, and old plaintext peers are incompatible (see "TLS and First Connection").
 - **Mutual TLS (done, optional, off by default):** server `--tls-client-ca` requires client certificates, the `cert` subcommand generates the CA and per-machine certificates, and certificate + token are both required (see "Mutual TLS").
+- **Tunnel breadth (done):** UDP forwarding, HTTP/HTTPS domain routing, config hot reload, token-bucket rate limiting, and a read-only dashboard (see "Tunnel Breadth"). New surfaces are off or minimum-privilege by default: gateways and dashboard off, rate limits unlimited, domains claimable only by authenticated clients.
 
 ## 安全说明 · Security Notes
 
@@ -494,6 +512,7 @@ These limits are built in; the behaviour you may notice:
 - 转发出来的公网端口暴露的是本地服务本身：那个服务自己的协议（比如明文 HTTP）不会因为隧道加密而变安全，公网访问者到服务端这一段、以及客户端到本地服务这一段本地 TCP，都是服务自身协议的明文或密文，隧道只加密客户端↔服务端这一段。本地服务该上 HTTPS、该设密码的，照样要做。
 - token 优先用环境变量（`YUANQI_TOKEN` / `YUANQI_OPERATOR_TOKEN`）或配置文件传，少写在命令行里（命令行参数对同机其他用户可能可见）。配置文件在 Unix 上请设为仅本人可读（`chmod 600`），组/其他用户可读时程序会警告。绝不要把真实的 token、密钥或服务器地址提交到本仓库。
 - 日志不记录 token、shell 命令文本、文件内容或桌面帧内容；客户端名、文件名进日志前会清洗控制字符。
+- 域名先到先得意味着先连上的已鉴权客户端能占用域名：多租户场景请用 `[server.client_domains]` 和每客户端 token 把每台客户端能声明的域名圈死。仪表盘远程访问务必设强 token 并配合防火墙；它只读，但会暴露客户端名与转发拓扑。
 - 文件访问限定在客户端的文件根目录内，但 shell 以客户端自身的权限运行，工作目录就是文件根目录——只把客户端连接到你信任的服务端，只把操作端 token 交给信任这些机器的人。
 
 - **The operator token is powerful: anyone holding it can run commands, move files, and watch the screen on every connected client that has the matching feature enabled.** Treat both tokens like root passwords: at least 32 characters, randomly generated, different from each other, never shared, never committed, rotated when they leak. The client token only lets a machine connect as a tunnel client; it cannot be used as an operator credential. A forwarding-only client that never enabled `--enable-shell` / `--enable-files` / `--desktop` exposes no remote-control surface to operators at all.

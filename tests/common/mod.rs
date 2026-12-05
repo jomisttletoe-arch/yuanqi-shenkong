@@ -28,7 +28,7 @@ use tokio::task::JoinHandle;
 use tokio::time::timeout;
 
 use yuanqi_shenkong::client::{run_client_with_status, ClientEvent, ClientOptions};
-use yuanqi_shenkong::config::Forward;
+use yuanqi_shenkong::config::{DomainForward, Forward};
 use yuanqi_shenkong::desktop::DesktopConfig;
 use yuanqi_shenkong::server::{run_server, ServerOptions};
 use yuanqi_shenkong::session::{connect as operator_connect, OperatorSession, SessionEvent};
@@ -106,14 +106,33 @@ impl TestServer {
     /// expired cert, ...). The identity is loaded once here to learn
     /// the fingerprint tests should pin; the server then loads the
     /// same material itself.
+    /// Server with caller-tweaked options (gateways, rate limits,
+    /// dashboard, allowlists, config path for hot reload...).
+    pub async fn start_custom(tag: &str, modify: impl Fn(&mut ServerOptions)) -> TestServer {
+        let dir = TempDir::new(tag);
+        let tls = ServerTlsOptions {
+            cert_dir: Some(dir.path().to_path_buf()),
+            ..Default::default()
+        };
+        Self::start_inner(dir, tls, modify).await
+    }
+
     pub async fn start_with_tls(dir: TempDir, tls: ServerTlsOptions) -> TestServer {
+        Self::start_inner(dir, tls, |_| {}).await
+    }
+
+    async fn start_inner(
+        dir: TempDir,
+        tls: ServerTlsOptions,
+        modify: impl Fn(&mut ServerOptions),
+    ) -> TestServer {
         let mut last_err = String::new();
         for _ in 0..8 {
             let addr = SocketAddr::from(([127, 0, 0, 1], free_port()));
             let fingerprint = load_server_identity(&tls, addr)
                 .expect("load test server identity")
                 .fingerprint;
-            let opts = ServerOptions {
+            let mut opts = ServerOptions {
                 listen: addr,
                 client_token: Some(CLIENT_TOKEN.to_string()),
                 operator_token: Some(OPERATOR_TOKEN.to_string()),
@@ -121,6 +140,7 @@ impl TestServer {
                 tls: tls.clone(),
                 ..Default::default()
             };
+            modify(&mut opts);
             let mut task = tokio::spawn(run_server(opts));
             // Wait until the listener accepts (or the task dies,
             // e.g. the probed port was taken). The probe connection
@@ -190,6 +210,10 @@ impl Drop for TestServer {
 pub struct ClientSpec {
     pub name: String,
     pub forwards: Vec<Forward>,
+    pub udp_forwards: Vec<Forward>,
+    pub domains: Vec<DomainForward>,
+    pub rate_limit_bps: u64,
+    pub config_path: Option<PathBuf>,
     pub enable_shell: bool,
     pub enable_files: bool,
     pub desktop: Option<DesktopConfig>,
@@ -201,6 +225,10 @@ impl ClientSpec {
         ClientSpec {
             name: "e2e-client".to_string(),
             forwards: Vec::new(),
+            udp_forwards: Vec::new(),
+            domains: Vec::new(),
+            rate_limit_bps: 0,
+            config_path: None,
             enable_shell: false,
             enable_files: false,
             desktop: None,
@@ -232,6 +260,10 @@ pub async fn spawn_client_tls(
         server: server.endpoint(),
         token: CLIENT_TOKEN.to_string(),
         forwards: spec.forwards,
+        udp_forwards: spec.udp_forwards,
+        domains: spec.domains,
+        rate_limit_bps: spec.rate_limit_bps,
+        config_path: spec.config_path,
         name: spec.name,
         file_root: spec.file_root,
         desktop: spec.desktop,

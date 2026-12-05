@@ -975,3 +975,84 @@ import/clear/status; the manifest still declares only `INTERNET`.
   desktop in this phase (unit tests + build only).
 - No CRL: revoking a client certificate means rotating the CA
   and re-issuing, or waiting for expiry (documented).
+
+## P3 隧道广度阶段 · P3 tunnel breadth phase (2026-12-05)
+
+UDP forwarding, HTTP/HTTPS domain routing, config hot reload,
+token-bucket rate limiting, and a read-only dashboard. New
+protocol frames `0x40-0x49`; GUI forwards card gained UDP/domain
+lists and a self rate limit; Android source synchronized (core +
+Connect screen fields), no APK.
+
+### 验证 · Verification (2026-12-05, this VM + test box)
+
+- `cargo test --release --workspace`: 153 passed, 0 failed
+  (lib 90, GUI 31, e2e_breadth 9, e2e_mtls 6, e2e_operator 7,
+  e2e_tls 6, e2e_tunnel 4). New unit tests cover the token
+  bucket (burst/pacing/oversize-debt/try_acquire/set_rate/
+  measured rate), domain normalization + allowlist, HTTP Host
+  and TLS SNI parsing (crafted ClientHello, truncation at every
+  prefix, corrupted-byte no-panic), dashboard auth/escaping/
+  snapshot redaction, protocol round-trips + strict decode, and
+  config parsing incl. dashboard-token Debug redaction. New
+  `tests/e2e_breadth.rs` covers UDP echo/caps/privileged/
+  allowlist rejection, HTTP two-domain dispatch + 404/400,
+  HTTPS SNI passthrough byte-for-byte + unknown-SNI close,
+  domain conflict/allowlist/gateway-off rejection, rate-limit
+  pacing with operator control staying responsive, dashboard
+  401/200/405/404 + non-loopback-without-token startup refusal,
+  and client+server hot reload incl. broken-config rollback.
+- `cargo clippy --workspace --all-targets -- -D warnings`:
+  clean. `rustfmt --edition 2021 --check` on the CI-listed
+  test/bench files (now including `tests/e2e_breadth.rs`):
+  clean. Existing hand-formatted sources remain not
+  rustfmt-clean repo-wide, per the CI note.
+- Windows GNU cross-compile
+  (`cargo build --release --workspace --target
+  x86_64-pc-windows-gnu`): CLI + GUI both built clean.
+  Cross-compiled only, not run on real Windows.
+- Localhost real-binary run (temp dir, temporary tokens):
+  29/29 checks passed — HTTP domains A/B dispatch, unknown
+  domain 404, missing Host 400, HTTPS SNI A/B passthrough
+  byte-for-byte, unknown SNI closed silently, domain conflict
+  rejected with first claim still serving, TCP forward, client
+  hot reload moving a forward (old gone, new works), broken
+  client config keeping old rules, server hot reload enabling
+  dashboard + tunnel rate limit, dashboard unauth 401 / auth
+  HTML+JSON listing client+domain / wrong token 401 / no token
+  leakage, 256 KiB echo at 64 KiB/s tunnel cap intact in
+  ~4.1 s, broken server config keeping gateway+dashboard up.
+- UDP reply leg: this sandbox blocks unconnected UDP `sendto`
+  (EPERM; connected sockets work), so locally only delivery to
+  the local service is exercised (the e2e test probes for this
+  and says so). Full UDP echo was verified with the real
+  release binary on the test box (normal Linux networking):
+  two senders each got their own first-datagram reply, repeat
+  datagrams answered, a 40 KB oversize datagram was dropped,
+  and the forward stayed alive afterwards. This caught and
+  fixed a real bug: `try_send` on a fresh client UDP socket
+  could WouldBlock and lose a session's first datagram; the
+  client now awaits readiness (bounded 200 ms).
+- Android: pure-Kotlin core (all of `core/`) compiles with
+  standalone kotlinc 1.9.24; JVM checks pass for the new
+  frames (encode byte-identical to the Rust layouts for
+  RegisterUdpForward/UdpPacket/RegisterDomain/OpenDomainStream/
+  UnregisterForward, round-trips for all ten new frames, strict
+  decode rejects bad kind / oversize UDP / trailing bytes /
+  bad boolean). App layer not compiled against the Android SDK
+  in this phase; no APK built, no device run. Manifest still
+  declares only `INTERNET`.
+
+### Still open after this pass
+
+- Android: no APK, no device/emulator verification; app-layer
+  compile against the Android SDK is source-level only.
+- Windows: cross-compiled only, never run on real Windows.
+- GUI forwards card (UDP/domain/rate fields) not
+  screenshot-verified on a live desktop in this phase
+  (unit tests + build only).
+- HTTPS gateway: a ClientHello fragmented across TLS records
+  is rejected (documented); real browsers send it in one
+  record.
+- Dashboard is plain HTTP by design; remote exposure needs a
+  token plus firewall/VPN/SSH forwarding (documented).
