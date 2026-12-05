@@ -693,3 +693,166 @@ corners; every package contains README, USAGE, and LICENSE/copyright.
 - macOS not built. Public-CA success path uses the same webpki
   verifier as the tested custom-CA path but was not live-tested with
   a real public certificate. No mTLS/client certificates.
+
+## P1 工程化阶段 · P1 engineering phase (2026-12-05)
+
+集成测试、CI、可复现基准、依赖审计。以下数字均为本机实测，未跑的不写。
+Integration tests, CI, a reproducible benchmark, and a dependency
+audit. Every number below was measured on this machine; nothing
+unrun is claimed.
+
+### 集成测试 · Integration tests (`tests/`)
+
+`cargo test --release --workspace` — **109 passed, 0 failed**
+(62 core unit + 30 GUI unit + 17 new end-to-end). The e2e suites
+run the real server + tunnel client + operator session in-process
+over localhost TLS (pinned fingerprint, ephemeral ports probed via
+port 0 with startup retry, every wait deadline-bounded, no
+external network):
+
+- `tests/e2e_tunnel.rs` (4): echo round-trip + 8 MiB bulk with
+  half-close, 8 concurrent streams kept separate, forward to a
+  dead local port closes the stream, client reconnects and the
+  forward recovers after a server restart on the same identity.
+- `tests/e2e_operator.rs` (7): client listing, shell output +
+  stderr + exit-code passthrough, shell/files/desktop refused
+  when not opted in (production defaults), 4 MiB file
+  upload/list/download round-trip with on-disk byte comparison
+  and path-traversal refusal, desktop frames routed from a
+  protocol-level client with synthetic PNG frames (CI has no
+  screen to capture; server routing, session dispatch and the
+  production frame encoder are the real code paths).
+- `tests/e2e_tls.rs` (6): pinned operator connect (fingerprint +
+  trust method + TLS version asserted), wrong fingerprint
+  rejected and the tunnel client stops instead of retrying,
+  plaintext rejected and the server survives, custom CA accepted
+  / wrong CA rejected, expired certificate rejected even when
+  pinned, role bound to the credential (client token +
+  OperatorHello and operator token + ClientHello both closed;
+  wrong token refused).
+
+两个真 bug 被集成测试/基准抓出并已修复：
+Two real bugs were caught by the new tests/benchmark and fixed:
+
+1. **Upload reported "cancelled" after succeeding.** The
+   dispatcher removed the upload-wait entry when the final
+   `FileResult` arrived, dropping the oneshot cancel sender; the
+   upload task's `select!` treated the dropped sender as a
+   cancellation and raced it against the successful result.
+   Cancellation is now an `AtomicBool` + `Notify` flag
+   (`src/session.rs`); only an explicit cancel sets it. This was
+   the intermittent GUI upload failure.
+2. **Bulk tunnel transfers died when a relay queue filled.**
+   Relay paths used `try_send` and closed the stream/transfer on
+   `Full`, so a 64 MiB echo through the tunnel broke with a
+   broken pipe. Relays now await queue capacity for a bounded
+   `sink::RELAY_WAIT` (15 s, below the 20 s ping / 60 s idle
+   timers): backpressure propagates to the sender, queues stay
+   bounded, and only a consumer stuck past the bound loses its
+   stream/transfer. Covered by the 8 MiB tunnel and 4 MiB file
+   tests above.
+
+Clippy: `cargo clippy --release --workspace --all-targets --
+-D warnings` is clean (17 pre-existing warnings fixed, including
+a `MutexGuard` held across `.await` in a TLS test). rustfmt: the
+existing hand-formatted sources are not rustfmt-clean repo-wide
+(154 diffs, mostly `gui/` and `src/server.rs`); reformatting them
+would bury real changes, so new code under `tests/` and
+`examples/` is kept rustfmt-clean and CI checks exactly those
+files.
+
+### CI · Continuous integration (`.github/workflows/ci.yml`)
+
+Two jobs on `ubuntu-24.04`: Linux (GUI system libraries, rustfmt
+check on `tests/`+`examples/`, clippy `-D warnings`, release
+build, full test suite) and Windows GNU cross-compile of CLI +
+GUI (`x86_64-pc-windows-gnu`, MinGW). Triggers: push to `master`,
+pull requests, manual dispatch. The workflow file ships with this
+phase; **GitHub Actions run results were not observed from this
+machine** — the repository Actions tab is the source of truth.
+Locally, every CI command was run by hand and passed (build,
+tests, clippy, scoped rustfmt, Windows GNU cross-compile).
+
+### 基准 · Benchmark (`tools/bench.sh`, method in `examples/bench.rs`)
+
+Machine: Linux x86_64 VM, AMD EPYC 9D25, 4 logical CPUs
+(shared/throttled), ~8 GiB RAM, rustc 1.100.1, release build,
+loopback only. Reproduce with `tools/bench.sh`
+(`YQ_BENCH_QUICK=1` for a smoke run). Numbers are comparable only
+on the same machine under the same conditions.
+
+| Measurement | Result |
+|---|---|
+| Latency, direct echo (64 B, 500 samples) | min 0.030 ms, median 0.031 ms, p95 0.045 ms |
+| Latency, via tunnel (64 B, 500 samples) | min 0.059 ms, median 0.071 ms, p95 0.090 ms |
+| Throughput, tunnel 1 stream (64 MiB echo) | 239.4 MiB/s |
+| Throughput, tunnel 4 streams (128 MiB echo total) | 188.7 MiB/s aggregate |
+| Desktop JPEG q70 encode, 1920x1080 synthetic | 22.2 fps, 460.1 KiB/frame |
+| Desktop JPEG q70 encode, 1280x720 synthetic | 57.7 fps, 205.6 KiB/frame |
+| Desktop PNG encode, 1920x1080 synthetic | 32.3 fps, 6076.6 KiB/frame |
+
+The synthetic screen (gradient + noise patches + bars) is
+deliberately entropy-heavy, so JPEG frame sizes are pessimistic
+versus a typical desktop. PNG frames use stored (uncompressed)
+DEFLATE blocks by design; the size above is why JPEG is the
+default. Tunnel latency adds ~0.04 ms median over direct echo on
+loopback. The 4-stream aggregate below the single-stream figure
+reflects this shared-CPU VM saturating, not a tunnel limit.
+
+### 依赖审计 · Dependency audit (`cargo audit`)
+
+Tool: cargo-audit 0.23.0 (official prebuilt binary;
+`cargo install cargo-audit` failed twice here on slow crates.io
+transfers). Advisory DB: 1597 advisories, 494 crate dependencies
+scanned. Initial result: **2 vulnerabilities, 9 warnings**.
+
+- `rustls-pemfile` 2.2.0 unmaintained (RUSTSEC-2025-0134) —
+  **fixed**: PEM parsing migrated to
+  `rustls::pki_types::pem::PemObject`; the dependency is gone
+  from `Cargo.toml`/`Cargo.lock`, TLS tests pass.
+- `quick-xml` 0.30.0, RUSTSEC-2026-0194 + RUSTSEC-2026-0195
+  (high, DoS) — **not yet fixed, analysis recorded**: it enters
+  only via the Linux GUI file picker chain
+  `rfd` → `ashpd` → `zbus_xml` (xdg-desktop-portal), where it
+  parses D-Bus introspection XML from the local session bus; it
+  is not in the CLI/server/client or the Windows build, and no
+  network peer can feed it input. `cargo update -p zbus_xml` /
+  `-p ashpd` dry-runs show no compatible upgrade inside the
+  current `rfd` 0.15 constraints (patched quick-xml is >= 0.41).
+  Fixing it means an `rfd` major bump or switching the Linux
+  picker backend to GTK3 — both need a machine with GTK3 dev
+  libraries and a real file-picker retest, which this VM cannot
+  do. It is left visible in audit output, not suppressed.
+- Unmaintained warnings with no fixed upgrade: `paste` 1.0.15
+  and `ttf-parser` 0.25.1 (egui transitive), `zbus_names`
+  3.0.0/4.3.5, `zvariant` 4.2.0/5.15.1, `zvariant_derive`
+  4.2.0/5.15.1 (same portal chain as quick-xml). Recorded, not
+  suppressed; revisit when egui/rfd move.
+
+After the pemfile migration the audit reports 2 vulnerabilities
+(quick-xml, above) and 8 warnings.
+
+### 包 · Packages (rebuilt 2026-12-05, P1)
+
+| Package | Size | SHA-256 |
+|---|---:|---|
+| `dist/yuanqi-shenkong-linux-x86_64.tar.gz` | 14,055,201 | `8b09dce2d7fd00bf3beac734912c0ac5832622cba3617cd3f5c4aeee58b2e07c` |
+| `dist/yuanqi-shenkong-windows-x86_64.zip` | 14,353,209 | `759b808bdef43fb02785f6b4dc2b4971b096cb3d40845c2e61ae5a338fe91179` |
+| `dist/yuanqi-shenkong_0.1.0_amd64.deb` | 10,792,840 | `3b931f0287d7acd79af1c66212fb0aff2a2a16024396fdfa0e8b6667ee0ea01d` |
+
+All three contain README, USAGE and LICENSE/copyright plus
+transparent icons generated from the animated logo's first frame
+(icon-256 checked RGBA, corner alpha 0). Windows binaries are
+cross-compiled only, never run on real Windows. No Android APK
+was built (standing decision); Android source is unchanged in
+this phase.
+
+### Still open after this pass
+
+- GitHub Actions results unobserved from here (see CI above).
+- quick-xml RUSTSEC-2026-0194/0195 via the Linux GUI portal
+  picker chain; fix needs an rfd bump or GTK3 backend plus a
+  real picker retest (see audit above).
+- Android: no APK, no device verification. Windows: cross-
+  compiled only. Public-CA success path not live-tested with a
+  real public certificate. No mTLS/client certificates.

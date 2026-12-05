@@ -29,7 +29,7 @@
 use crate::config::{sanitize_for_log, validate_token, Forward};
 use crate::desktop::{DesktopConfig, DesktopFormat, DesktopService};
 use crate::protocol::{read_frame, read_frame_limited, FileEntry, Frame, DATA_CHUNK_SIZE};
-use crate::sink::{spawn_writer, FrameSink};
+use crate::sink::{spawn_writer, FrameSink, RELAY_WAIT};
 use crate::stats::TrafficCounters;
 use crate::tls::{connect_tls, ClientReadHalf, ClientTlsOptions, TlsConnectionInfo, TlsError};
 use anyhow::{Context, Result};
@@ -1090,21 +1090,24 @@ async fn dispatch_loop(
                     reg.get(&stream_id).map(|h| h.tx.clone())
                 };
                 if let Some(tx) = tx {
-                    match tx.try_send(StreamMsg::Data(data)) {
-                        Ok(()) => {}
-                        Err(mpsc::error::TrySendError::Full(_)) => {
-                            // Relay policy: a local service that
-                            // cannot keep up loses its stream; the
-                            // dispatch loop never blocks (audit C1).
+                    // Bounded wait: a full queue backpressures the
+                    // server (this dispatch loop pauses reading the
+                    // control channel) instead of killing a healthy
+                    // bulk stream; only a local service stuck past
+                    // RELAY_WAIT loses its stream (audit C1 bounds
+                    // still hold: queues never grow).
+                    match timeout(RELAY_WAIT, tx.send(StreamMsg::Data(data))).await {
+                        Ok(Ok(())) => {}
+                        Ok(Err(_)) => {
+                            hard_close_stream(registry, stream_id);
+                        }
+                        Err(_) => {
                             tracing::warn!(
-                                "stream {} local writer queue full; closing stream",
+                                "stream {} local writer stuck; closing stream",
                                 stream_id
                             );
                             hard_close_stream(registry, stream_id);
                             send_ctrl_best_effort(sink, Frame::StreamClose { stream_id }).await;
-                        }
-                        Err(mpsc::error::TrySendError::Closed(_)) => {
-                            hard_close_stream(registry, stream_id);
                         }
                     }
                 }
@@ -1120,7 +1123,11 @@ async fn dispatch_loop(
                         st.remote_eof = true;
                         st.local_eof
                     };
-                    if tx.try_send(StreamMsg::CloseWrite).is_err() {
+                    if timeout(RELAY_WAIT, tx.send(StreamMsg::CloseWrite))
+                        .await
+                        .map(|r| r.is_err())
+                        .unwrap_or(true)
+                    {
                         hard_close_stream(registry, stream_id);
                         send_ctrl_best_effort(sink, Frame::StreamClose { stream_id }).await;
                     } else if both {
@@ -1360,19 +1367,18 @@ async fn dispatch_loop(
                 let temp_path: Arc<Mutex<Option<PathBuf>>> = Arc::new(Mutex::new(None));
                 let duplicate = {
                     let mut ups = uploads.lock().unwrap();
-                    if ups.contains_key(&request_id) {
-                        true
-                    } else {
-                        ups.insert(
-                            request_id,
-                            UploadHandle {
-                                tx: tx.clone(),
-                                last_activity: Arc::new(Mutex::new(Instant::now())),
-                                temp_path: temp_path.clone(),
-                                abort: None,
-                            },
-                        );
+                    if let std::collections::hash_map::Entry::Vacant(e) =
+                        ups.entry(request_id)
+                    {
+                        e.insert(UploadHandle {
+                            tx: tx.clone(),
+                            last_activity: Arc::new(Mutex::new(Instant::now())),
+                            temp_path: temp_path.clone(),
+                            abort: None,
+                        });
                         false
+                    } else {
+                        true
                     }
                 };
                 if duplicate {
@@ -1414,10 +1420,16 @@ async fn dispatch_loop(
                     })
                 };
                 if let Some(tx) = handle {
-                    match tx.try_send(UploadMsg::Data(data)) {
-                        Ok(()) => {}
-                        Err(mpsc::error::TrySendError::Full(_)) => {
-                            tracing::warn!("upload {} queue full; aborting upload", request_id);
+                    // Bounded wait for the disk-writer queue: bulk
+                    // uploads backpressure instead of aborting the
+                    // moment the queue fills.
+                    match timeout(RELAY_WAIT, tx.send(UploadMsg::Data(data))).await {
+                        Ok(Ok(())) => {}
+                        Ok(Err(_)) => {
+                            abort_upload(uploads, request_id);
+                        }
+                        Err(_) => {
+                            tracing::warn!("upload {} writer stuck; aborting upload", request_id);
                             abort_upload(uploads, request_id);
                             send_ctrl_best_effort(
                                 sink,
@@ -1429,9 +1441,6 @@ async fn dispatch_loop(
                             )
                             .await;
                         }
-                        Err(mpsc::error::TrySendError::Closed(_)) => {
-                            abort_upload(uploads, request_id);
-                        }
                     }
                 }
                 // Unknown request id: stale or duplicate chunk; ignore.
@@ -1442,7 +1451,11 @@ async fn dispatch_loop(
                     ups.get(&request_id).map(|h| h.tx.clone())
                 };
                 if let Some(tx) = tx {
-                    if tx.try_send(UploadMsg::End).is_err() {
+                    if timeout(RELAY_WAIT, tx.send(UploadMsg::End))
+                        .await
+                        .map(|r| r.is_err())
+                        .unwrap_or(true)
+                    {
                         abort_upload(uploads, request_id);
                         send_ctrl_best_effort(
                             sink,

@@ -49,8 +49,9 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "std"
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12", "logging"] }
 # Self-signed server identity generation (ECDSA P-256 via ring).
 rcgen = { version = "0.14", default-features = false, features = ["pem", "ring"] }
-# PEM parsing for supplied cert/key/CA files.
-rustls-pemfile = "2"
+# PEM parsing for supplied cert/key/CA files uses
+# rustls::pki_types::pem::PemObject (rustls-pemfile is unmaintained,
+# RUSTSEC-2025-0134; its successor lives in rustls-pki-types).
 # Mozilla root store for CA-verified server certificates.
 webpki-roots = "1"
 # OS config directory for the default known-hosts file.
@@ -62,3 +63,10 @@ libc = "0.2"
 
 [profile.release]
 opt-level = 3
+
+[dev-dependencies]
+# Integration tests (tests/) drive the real server/client/operator
+# over localhost TLS. tokio and rcgen mirror the library's own
+# versions/features; neither ships in the release binaries.
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "time", "sync", "fs"] }
+rcgen = { version = "0.14", default-features = false, features = ["pem", "ring"] }

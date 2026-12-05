@@ -3387,8 +3387,8 @@ impl GuiApp {
                         }
                     }
                 }
-                egui::Event::MouseWheel { unit, delta, .. } => {
-                    if focused && resp.hovered() && delta.y != 0.0 {
+                egui::Event::MouseWheel { unit, delta, .. }
+                    if focused && resp.hovered() && delta.y != 0.0 => {
                         let button = if delta.y > 0.0 { 4 } else { 5 };
                         let notches = match unit {
                             egui::MouseWheelUnit::Line => delta.y.abs().round(),
@@ -3402,7 +3402,6 @@ impl GuiApp {
                             self.send_desktop_input(1, x, y, button, 0);
                         }
                     }
-                }
                 _ => {}
             }
         }
@@ -3837,13 +3836,11 @@ fn char_to_keysym(c: char) -> Option<(u32, bool)> {
 /// remote strings render as inert text) and cap the length (L8).
 fn sanitize(text: &str, max_chars: usize) -> String {
     let mut out = String::new();
-    let mut count = 0usize;
-    for c in text.chars() {
+    for (count, c) in text.chars().enumerate() {
         if count >= max_chars {
             out.push('…');
             break;
         }
-        count += 1;
         match c {
             '\n' | '\r' | '\t' => out.push(' '),
             c if c.is_control() => {}
@@ -3857,13 +3854,11 @@ fn sanitize(text: &str, max_chars: usize) -> String {
 /// controls stripped, length capped.
 fn sanitize_line(text: &str, max_chars: usize) -> String {
     let mut out = String::new();
-    let mut count = 0usize;
-    for c in text.chars() {
+    for (count, c) in text.chars().enumerate() {
         if count >= max_chars {
             out.push('…');
             break;
         }
-        count += 1;
         match c {
             '\t' => out.push_str("    "),
             '\r' => {}
@@ -4072,7 +4067,7 @@ fn decode_logo_animation() -> Option<Vec<(image::RgbaImage, Duration)>> {
     let mut out = Vec::with_capacity(frames.len());
     for frame in frames {
         let (num, den) = frame.delay().numer_denom_ms();
-        let ms = if den == 0 { 100 } else { num / den };
+        let ms = num.checked_div(den).unwrap_or(100);
         // A 0 ms delay would spin; clamp like browsers do. Real
         // delays (40 ms per frame in the current asset) pass
         // through untouched.

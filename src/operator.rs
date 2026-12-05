@@ -403,7 +403,7 @@ pub async fn run_list_clients(
     if clients.is_empty() {
         println!("no clients connected");
     } else {
-        println!("{:<6} {:<20} {}", "ID", "NAME", "PEER");
+        println!("{:<6} {:<20} PEER", "ID", "NAME");
         for c in &clients {
             println!(
                 "{:<6} {:<20} {}",

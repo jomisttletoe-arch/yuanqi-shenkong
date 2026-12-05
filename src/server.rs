@@ -19,14 +19,16 @@
 //! no auth frame is read until TLS is established.
 //!
 //! Backpressure: every peer connection is written by one writer task
-//! fed through a bounded [`FrameSink`]. Relay paths never block a
-//! dispatch loop: they `try_send_data` and close the stream/transfer
-//! on `Full`. Public-socket writes go through per-stream bounded
-//! queues with dedicated writer tasks.
+//! fed through a bounded [`FrameSink`]. Relay paths await queue
+//! capacity for a bounded time (`sink::RELAY_WAIT`), so a full queue
+//! backpressures the sender instead of killing a healthy bulk
+//! transfer; only a consumer stuck past the bound loses its
+//! stream/transfer. Public-socket writes go through per-stream
+//! bounded queues with dedicated writer tasks.
 
 use crate::config::{sanitize_for_log, validate_token, Forward};
 use crate::protocol::{read_frame, read_frame_limited, ClientInfo, Frame, DATA_CHUNK_SIZE};
-use crate::sink::{spawn_writer, FrameSink, SinkError};
+use crate::sink::{spawn_writer, FrameSink, SinkError, RELAY_WAIT};
 use crate::tls::{accept_tls, load_server_identity, ServerReadHalf, ServerTlsOptions};
 use crate::stats::{format_bytes, TrafficCounters};
 use anyhow::Result;
@@ -1209,8 +1211,9 @@ fn rewrite_id(frame: &mut Frame, original_id: u32) {
 ///
 /// `kinds` are the pending kinds this response can belong to;
 /// `remove` drops the pending entry (terminal reply). Data frames
-/// use try_send: on Full the transfer is closed and the operator is
-/// notified instead of blocking this client's dispatch loop.
+/// await operator-channel capacity for a bounded `RELAY_WAIT`
+/// (backpressure towards the client); only an operator stuck past
+/// the bound has the transfer closed and is notified.
 async fn relay_to_operator(
     session: &Arc<Session>,
     kinds: &[PendingKind],
@@ -1274,9 +1277,15 @@ async fn relay_to_operator(
         | Frame::FileData { .. }
         | Frame::ShellExit { .. }
         | Frame::FileDataEnd { .. } => {
-            // Ordered behind earlier data: same channel. On Full,
-            // close the transfer and notify via the control channel.
-            match entry.operator_tx.try_send_data(frame) {
+            // Ordered behind earlier data: same channel. Bounded
+            // wait for capacity; on Full (operator stuck past
+            // RELAY_WAIT) close the transfer and notify via the
+            // control channel.
+            match entry
+                .operator_tx
+                .send_data_timeout(frame, RELAY_WAIT)
+                .await
+            {
                 Ok(()) => {}
                 Err(SinkError::Full) => {
                     tracing::warn!(
@@ -1450,18 +1459,22 @@ async fn run_tunnel_loop(
             Frame::StreamData { stream_id, data } => {
                 let handle = session.registry.lock().await.get(&stream_id).cloned();
                 if let Some(handle) = handle {
-                    match handle.queue.try_send(StreamMsg::Data(data)) {
-                        Ok(()) => {}
-                        Err(_) => {
-                            // Public consumer too slow (or writer
-                            // gone): close this stream only.
-                            tracing::warn!(
-                                "client {} stream {} public side too slow; closing stream",
-                                peer,
-                                stream_id
-                            );
-                            close_stream(&session, stream_id, true).await;
-                        }
+                    // Bounded wait: a full queue backpressures the
+                    // client (this dispatch loop pauses reading its
+                    // control channel) instead of killing a healthy
+                    // bulk stream; only a public consumer stuck past
+                    // RELAY_WAIT loses the stream.
+                    if timeout(RELAY_WAIT, handle.queue.send(StreamMsg::Data(data)))
+                        .await
+                        .map(|r| r.is_err())
+                        .unwrap_or(true)
+                    {
+                        tracing::warn!(
+                            "client {} stream {} public side too slow; closing stream",
+                            peer,
+                            stream_id
+                        );
+                        close_stream(&session, stream_id, true).await;
                     }
                 }
             }
@@ -1473,7 +1486,11 @@ async fn run_tunnel_loop(
                         st.client_eof = true;
                         st.public_eof
                     };
-                    if handle.queue.try_send(StreamMsg::CloseWrite).is_err() {
+                    if timeout(RELAY_WAIT, handle.queue.send(StreamMsg::CloseWrite))
+                        .await
+                        .map(|r| r.is_err())
+                        .unwrap_or(true)
+                    {
                         close_stream(&session, stream_id, true).await;
                     } else if both_eof {
                         // Both directions half-closed: retire the
@@ -2201,14 +2218,22 @@ async fn run_operator_loop(
                     .cloned();
                 if let Some((session, wire_id)) = target {
                     touch_pending(&session, PendingKind::FilePut, wire_id).await;
-                    match session.tx.try_send_data(Frame::FileData {
-                        request_id: wire_id,
-                        data,
-                    }) {
+                    match session
+                        .tx
+                        .send_data_timeout(
+                            Frame::FileData {
+                                request_id: wire_id,
+                                data,
+                            },
+                            RELAY_WAIT,
+                        )
+                        .await
+                    {
                         Ok(()) => {}
                         Err(_) => {
-                            // Client too slow / gone: close the
-                            // transfer, clean routing, tell both sides.
+                            // Client stuck past RELAY_WAIT / gone:
+                            // close the transfer, clean routing,
+                            // tell both sides.
                             tracing::warn!(
                                 "upload {} to client {} closed: client too slow",
                                 request_id,
@@ -2248,12 +2273,17 @@ async fn run_operator_loop(
                     .remove(&request_id);
                 if let Some((session, wire_id)) = target {
                     touch_pending(&session, PendingKind::FilePut, wire_id).await;
-                    // Ordered behind queued FileData; if the data
-                    // channel is full, the control channel still gets
-                    // the end marker through so the client cleans up.
+                    // Ordered behind queued FileData; bounded wait
+                    // for capacity, then the control channel still
+                    // gets the end marker through so the client
+                    // cleans up.
                     if session
                         .tx
-                        .try_send_data(Frame::FileDataEnd { request_id: wire_id })
+                        .send_data_timeout(
+                            Frame::FileDataEnd { request_id: wire_id },
+                            RELAY_WAIT,
+                        )
+                        .await
                         .is_err()
                     {
                         let client_tx = session.tx.clone();

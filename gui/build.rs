@@ -18,7 +18,7 @@
 //! `tools/generate_icons.py` and the Android Gradle task.
 
 use std::io::Cursor;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 fn main() {
@@ -55,7 +55,7 @@ fn main() {
 /// Build a multi-size .ico from the master PNG and link it in as
 /// the executable's icon resource. Best-effort: any failure just
 /// leaves the exe with a generic icon.
-fn embed_windows_icon(png: &[u8], out_dir: &PathBuf) {
+fn embed_windows_icon(png: &[u8], out_dir: &Path) {
     let ico = out_dir.join("yuanqi-shenkong.ico");
     match build_ico(png) {
         Ok(bytes) => {

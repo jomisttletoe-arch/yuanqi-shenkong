@@ -831,7 +831,6 @@ The limitations below are stated plainly:
 - **没有双向 TLS（mTLS）。**TLS 只加密流量并确认服务端身份（指纹 pin 或 CA 校验）；客户端/操作端没有客户端证书，身份仍由 token 决定，token 泄露的后果不变，照样按 root 密码保管。
 - **转发端口不替本地服务加密。**公网访问者到服务端、客户端到本地服务这两段走服务自己的协议；本地服务是明文 HTTP，暴露出去就是明文 HTTP。
 - **Windows 二进制只交叉编译、未实机运行。**CLI 和 GUI 都已编出（PE32+），但没有在真实 Windows 上跑过；Windows 远程桌面路径（GDI 抓屏、SendInput 注入）只编译未执行。
-- **macOS 未构建。**交叉编译需要 macOS SDK / osxcross，尚未做。
 - **安卓 APK 未发布、未真机验证。**应用源代码在 `android/` 里，界面与协议实现齐全，但还没有打包成 APK，也没有在真机或模拟器上运行过；安卓核心与 Rust 服务端的联调曾出现连接超时，原因未定位。
 - **图形界面两处未验证。**Desktop 页的键盘输入修过一个焦点 bug，但复测没有拿到确证；Files 页的上传文件选择框在某些环境下可能不弹出（下载也偶有失败）。上传/下载的后端校验逻辑本身是实现的。
 - **远程桌面是全帧传输。**不做差分编码，大屏幕、高帧率时带宽占用明显；帧率默认 5 fps 就是为此。慢速或丢包链路下没有专门优化。
@@ -843,7 +842,6 @@ The limitations below are stated plainly:
 - **No mutual TLS (mTLS).** TLS encrypts the traffic and authenticates the server (fingerprint pin or CA verification); clients/operators have no client certificates and are still identified by token, so a leaked token hurts exactly as before — guard it like a root password.
 - **Forwarded ports do not encrypt the local service for you.** The public-visitor-to-server and client-to-local-service legs carry the service's own protocol; a plain-HTTP local service exposed through a forward is plain HTTP.
 - **Windows binaries are cross-compiled only, never run on real Windows.** Both CLI and GUI are built (PE32+), but neither has run on a real Windows machine; the Windows desktop path (GDI capture, SendInput injection) is compiled but never executed.
-- **macOS is not built.** Cross-building needs a macOS SDK / osxcross; not done yet.
 - **No Android APK published, no on-device verification.** The app source is in `android/` with UI and protocol implemented, but it has not been packaged into an APK nor run on a real device or emulator; an earlier Kotlin-to-Rust-server interop test hit a connection timeout whose cause was not located.
 - **Two GUI flows are unverified.** Keyboard input into the Desktop tab had a focus bug fixed, but the retest produced no positive evidence; the Files tab upload file-picker may not pop up in some environments (downloads also failed occasionally). The verified-transfer backend itself is implemented.
 - **Remote desktop sends full frames.** No diff encoding, so big screens at high fps use noticeable bandwidth; the 5 fps default exists for this reason. Slow or lossy links have no special handling.
@@ -851,6 +849,35 @@ The limitations below are stated plainly:
 - **100 MiB per-file cap; shell output cap 10 MiB, 60-second default timeout (3600 maximum).** Past either, the run is killed with a reason; split big files and long commands, or tune the parameters.
 - **File permissions are not preserved across transfers.** Uploaded/downloaded files land with default permissions; the executable bit and friends do not travel. `chmod` on the target machine if needed.
 - **Android cannot share its own screen.** It can join as a tunnel client, serve bounded terminal/files when opted in, and operate a computer desktop, but it cannot share the phone screen or accept remote touch input.
+
+## 开发与测试 · Development and Testing
+
+测试、基准和依赖审计都可以在本机离线跑（集成测试只用 localhost，不依赖外网）：
+
+Tests, benchmarks, and the dependency audit all run locally (the integration tests use localhost only, no external network):
+
+```sh
+# 全部测试：单元测试 + tests/ 下的端到端集成测试（真 server/client/operator 走 TLS）
+# Full suite: unit tests + end-to-end integration tests in tests/ (real server/client/operator over TLS)
+cargo test --release --workspace
+
+# 格式与静态检查（与 CI 相同）
+# Format and lint checks (same as CI)
+rustfmt --edition 2021 --check tests/common/mod.rs tests/e2e_*.rs examples/bench.rs
+cargo clippy --release --workspace --all-targets -- -D warnings
+
+# 本机基准：隧道延迟/吞吐 + 桌面帧编码帧率/帧大小（方法见 examples/bench.rs，结果记录在 TESTING.md）
+# Local benchmark: tunnel latency/throughput + desktop frame encode fps/size (method in examples/bench.rs, results in TESTING.md)
+tools/bench.sh
+
+# 依赖安全审计（RUSTSEC 数据库；需先 cargo install cargo-audit）
+# Dependency security audit (RUSTSEC database; cargo install cargo-audit first)
+cargo audit
+```
+
+CI 在 `.github/workflows/ci.yml`：Linux 构建 + 全部测试 + fmt/clippy，Windows GNU（`x86_64-pc-windows-gnu`，MinGW）交叉编译 CLI 与 GUI。安卓只维护 `android/` 源码，不在 CI 里打包 APK。
+
+CI lives in `.github/workflows/ci.yml`: Linux build + full test suite + fmt/clippy, and a Windows GNU (`x86_64-pc-windows-gnu`, MinGW) cross-compile of the CLI and GUI. Android is source-only in `android/`; CI does not package an APK.
 
 ## 许可证 · License
 

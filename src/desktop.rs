@@ -1044,9 +1044,9 @@ mod platform {
                                 height: ih as u32,
                                 bits_per_pixel: bpp,
                                 bytes_per_line: bpl as usize,
-                                red_mask: rm as u64,
-                                green_mask: gm as u64,
-                                blue_mask: bm as u64,
+                                red_mask: rm,
+                                green_mask: gm,
+                                blue_mask: bm,
                                 data: slice.to_vec(),
                             })
                         }

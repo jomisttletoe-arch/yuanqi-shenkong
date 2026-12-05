@@ -370,7 +370,6 @@ On Linux, remote desktop needs X11 and libXtst (present on most desktop systems;
 | ------------- | ----------- |
 | Linux x86_64 | 已构建并通过端到端测试（含桌面端图形界面 `yuanqi-gui`）/ built and end-to-end tested (desktop GUI `yuanqi-gui` included) |
 | Windows x86_64 | 已交叉编译通过（`x86_64-pc-windows-gnu`，MinGW 链接器；CLI 与 GUI 均已编出），尚未在 Windows 上实测运行 / cross-compiled (`x86_64-pc-windows-gnu`, MinGW linker; CLI and GUI both built), not yet run-tested on Windows |
-| macOS | 计划中（交叉编译需要 macOS SDK / osxcross）/ planned (needs macOS SDK / osxcross for cross builds) |
 | Android (aarch64) | 源码在 `android/`，APK 尚未发布、未真机验证；应用分别填写客户端/操作端令牌，带 TLS 指纹确认、实时流量曲线与启动图标（见 USAGE.md）/ source in `android/`, no APK published or device-verified yet; separate client/operator token fields, TLS fingerprint confirmation, live traffic graph, and launcher icon included (see USAGE.md) |
 
 ## 安装包 · Packages
@@ -430,12 +429,12 @@ These limits are built in; the behaviour you may notice:
 ## 路线图 · Roadmap
 
 - **第一阶段（已完成）：**TCP 端口转发、token 鉴权、自动重连、多转发、并发连接。
-- **第二阶段（已完成）：**远程 shell（Windows：cmd / PowerShell；Linux / macOS：sh）与文件访问（列目录 / 下载 / 上传），走同一条控制连接，带超时、输出上限、SHA-256 校验和受限文件根目录；两者在客户端默认关闭，分别用 `--enable-shell` / `--enable-files` 开启。
+- **第二阶段（已完成）：**远程 shell（Windows：cmd / PowerShell；Linux：sh）与文件访问（列目录 / 下载 / 上传），走同一条控制连接，带超时、输出上限、SHA-256 校验和受限文件根目录；两者在客户端默认关闭，分别用 `--enable-shell` / `--enable-files` 开启。
 - **第三阶段（已完成）：**远程桌面——看屏幕加键盘鼠标（见上文）。
 - **TLS（已完成）：**所有控制连接 TLS 1.2/1.3，服务端自签名身份自动生成并持久化，客户端/操作端指纹 pinning 首次确认，支持 CA 证书与自定义 CA；无明文模式，旧版明文端不兼容（见「TLS 与首次连接」）。
 
 - **Phase 1 (done):** TCP port forwarding, token auth, auto-reconnect, multiple forwards, concurrent connections.
-- **Phase 2 (done):** remote shell (Windows: cmd / PowerShell; Linux / macOS: sh) and file access (list / download / upload) over the same control channel, with timeouts, output caps, SHA-256 verification, and a confined file root; both are off by default on the client and opted into with `--enable-shell` / `--enable-files`.
+- **Phase 2 (done):** remote shell (Windows: cmd / PowerShell; Linux: sh) and file access (list / download / upload) over the same control channel, with timeouts, output caps, SHA-256 verification, and a confined file root; both are off by default on the client and opted into with `--enable-shell` / `--enable-files`.
 - **Phase 3 (done):** remote desktop — screen viewing plus keyboard and mouse (see above).
 - **TLS (done):** TLS 1.2/1.3 on every control connection, a generated persistent self-signed server identity, fingerprint pinning with first-use confirmation on clients/operators, and support for CA-issued certificates and custom CAs; no plaintext mode, and old plaintext peers are incompatible (see "TLS and First Connection").
 
@@ -458,6 +457,35 @@ These limits are built in; the behaviour you may notice:
 - Prefer passing tokens via the environment (`YUANQI_TOKEN` / `YUANQI_OPERATOR_TOKEN`) or a config file rather than the command line (command-line arguments may be visible to other users on the same machine). On Unix, keep config files owner-only (`chmod 600`); the program warns if they are group- or world-readable. Never commit a real token, key, or server address to this repository.
 - Logs never contain tokens, shell command text, file contents, or desktop frame contents; client names and file names are sanitized of control characters before logging.
 - File access is confined to the client's file root, but the shell runs with the client's own privileges, with the file root as its working directory — only connect a client to a server you trust, and only hand the operator token to people you trust with those machines.
+
+## 开发与测试 · Development and Testing
+
+测试、基准和依赖审计都可以在本机离线跑（集成测试只用 localhost，不依赖外网）：
+
+Tests, benchmarks, and the dependency audit all run locally (the integration tests use localhost only, no external network):
+
+```sh
+# 全部测试：单元测试 + tests/ 下的端到端集成测试（真 server/client/operator 走 TLS）
+# Full suite: unit tests + end-to-end integration tests in tests/ (real server/client/operator over TLS)
+cargo test --release --workspace
+
+# 格式与静态检查（与 CI 相同）
+# Format and lint checks (same as CI)
+rustfmt --edition 2021 --check tests/common/mod.rs tests/e2e_*.rs examples/bench.rs
+cargo clippy --release --workspace --all-targets -- -D warnings
+
+# 本机基准：隧道延迟/吞吐 + 桌面帧编码帧率/帧大小（方法见 examples/bench.rs，结果记录在 TESTING.md）
+# Local benchmark: tunnel latency/throughput + desktop frame encode fps/size (method in examples/bench.rs, results in TESTING.md)
+tools/bench.sh
+
+# 依赖安全审计（RUSTSEC 数据库；需先 cargo install cargo-audit）
+# Dependency security audit (RUSTSEC database; cargo install cargo-audit first)
+cargo audit
+```
+
+CI 在 `.github/workflows/ci.yml`：Linux 构建 + 全部测试 + fmt/clippy，Windows GNU（`x86_64-pc-windows-gnu`，MinGW）交叉编译 CLI 与 GUI。安卓只维护 `android/` 源码，不在 CI 里打包 APK。
+
+CI lives in `.github/workflows/ci.yml`: Linux build + full test suite + fmt/clippy, and a Windows GNU (`x86_64-pc-windows-gnu`, MinGW) cross-compile of the CLI and GUI. Android is source-only in `android/`; CI does not package an APK.
 
 ## 许可证 · License
 

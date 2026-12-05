@@ -594,9 +594,11 @@ mod tests {
 
     #[test]
     fn debug_never_shows_tokens() {
-        let mut cfg = GuiConfig::default();
-        cfg.token = "super-secret-client-token-value".to_string();
-        cfg.operator_token = "super-secret-operator-token-value".to_string();
+        let cfg = GuiConfig {
+            token: "super-secret-client-token-value".to_string(),
+            operator_token: "super-secret-operator-token-value".to_string(),
+            ..Default::default()
+        };
         let shown = format!("{:?}", cfg);
         assert!(!shown.contains("super-secret"));
         assert!(shown.contains("<redacted>"));
@@ -667,8 +669,10 @@ mod tests {
 
     #[test]
     fn effective_operator_token_trims_and_falls_back() {
-        let mut cfg = GuiConfig::default();
-        cfg.token = "  client-token  ".to_string();
+        let mut cfg = GuiConfig {
+            token: "  client-token  ".to_string(),
+            ..Default::default()
+        };
         assert_eq!(cfg.client_token(), "client-token");
         assert_eq!(cfg.effective_operator_token(), "client-token");
         cfg.operator_token = " operator-token ".to_string();
@@ -711,11 +715,13 @@ mod tests {
     fn tls_fields_round_trip_through_save_and_load() {
         let dir = temp_dir("tls-roundtrip");
         let path = dir.join("gui.toml");
-        let mut cfg = GuiConfig::default();
-        cfg.tls_fingerprint = TEST_FP.to_string();
-        cfg.tls_ca_cert = "/tmp/example-ca.pem".to_string();
-        cfg.tls_server_name = "tls.example.invalid".to_string();
-        cfg.tls_known_hosts = "/tmp/example-known-hosts.toml".to_string();
+        let cfg = GuiConfig {
+            tls_fingerprint: TEST_FP.to_string(),
+            tls_ca_cert: "/tmp/example-ca.pem".to_string(),
+            tls_server_name: "tls.example.invalid".to_string(),
+            tls_known_hosts: "/tmp/example-known-hosts.toml".to_string(),
+            ..Default::default()
+        };
         cfg.save_to(&path, &toml::Table::new()).unwrap();
         let loaded = GuiConfig::load_from(&path);
         assert_eq!(loaded.config, cfg);
@@ -726,10 +732,12 @@ mod tests {
 
     #[test]
     fn tls_settings_trim_and_map_empty_to_none() {
-        let mut cfg = GuiConfig::default();
-        cfg.tls_fingerprint = format!("  {}  ", TEST_FP);
-        cfg.tls_server_name = "  tls.example.invalid ".to_string();
-        cfg.tls_known_hosts = "  /tmp/kh.toml ".to_string();
+        let cfg = GuiConfig {
+            tls_fingerprint: format!("  {}  ", TEST_FP),
+            tls_server_name: "  tls.example.invalid ".to_string(),
+            tls_known_hosts: "  /tmp/kh.toml ".to_string(),
+            ..Default::default()
+        };
         let settings = cfg.tls_settings().unwrap();
         assert_eq!(
             settings.fingerprint.map(|fp| fp.to_string()).as_deref(),
@@ -739,11 +747,13 @@ mod tests {
         assert_eq!(settings.known_hosts, Some(PathBuf::from("/tmp/kh.toml")));
         assert_eq!(settings.ca_cert, None);
 
-        let mut cfg = GuiConfig::default();
-        cfg.tls_fingerprint = "   ".to_string();
-        cfg.tls_ca_cert = " ".to_string();
-        cfg.tls_server_name = "\t".to_string();
-        cfg.tls_known_hosts = String::new();
+        let cfg = GuiConfig {
+            tls_fingerprint: "   ".to_string(),
+            tls_ca_cert: " ".to_string(),
+            tls_server_name: "\t".to_string(),
+            tls_known_hosts: String::new(),
+            ..Default::default()
+        };
         let settings = cfg.tls_settings().unwrap();
         assert_eq!(settings.fingerprint, None);
         assert_eq!(settings.ca_cert, None);
