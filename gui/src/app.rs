@@ -664,7 +664,7 @@ impl GuiApp {
                 )),
                 None => {
                     self.client_status = format!(
-                        "bad desktop format {:?} (use jpeg or png)",
+                        "bad desktop format {:?} (use diff, jpeg or png)",
                         self.cfg.desktop_format
                     );
                     return;
@@ -1209,7 +1209,7 @@ impl GuiApp {
         }
         let Some(format) = DesktopFormat::parse(self.cfg.desktop_format.trim()) else {
             self.desktop_error = format!(
-                "bad desktop format {:?} (use jpeg or png)",
+                "bad desktop format {:?} (use diff, jpeg or png)",
                 self.cfg.desktop_format
             );
             return;
@@ -3455,7 +3455,7 @@ impl GuiApp {
             egui::ComboBox::from_label("format")
                 .selected_text(self.cfg.desktop_format.clone())
                 .show_ui(ui, |ui| {
-                    for name in ["jpeg", "png"] {
+                    for name in ["diff", "jpeg", "png"] {
                         ui.selectable_value(&mut self.cfg.desktop_format, name.to_string(), name);
                     }
                 });
@@ -3470,7 +3470,7 @@ impl GuiApp {
         if !format_ok {
             ui.label(
                 egui::RichText::new(format!(
-                    "bad desktop format {:?} in settings — pick jpeg or png above",
+                    "bad desktop format {:?} in settings — pick diff, jpeg or png above",
                     self.cfg.desktop_format
                 ))
                 .color(egui::Color32::LIGHT_RED),

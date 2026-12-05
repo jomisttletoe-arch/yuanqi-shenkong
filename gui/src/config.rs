@@ -168,7 +168,7 @@ fn default_desktop_quality() -> u8 {
     70
 }
 fn default_desktop_format() -> String {
-    "jpeg".to_string()
+    "diff".to_string()
 }
 fn default_shell() -> String {
     "auto".to_string()

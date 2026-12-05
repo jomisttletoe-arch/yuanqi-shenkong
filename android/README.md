@@ -129,10 +129,14 @@ and confirm the new fingerprint.
   files (opt-in on), access is confined to an app-private `shared/`
   root; uploads are verified (size + SHA-256) before being renamed
   into place, through a bounded queue.
-- **Desktop** — watch the selected client's screen over the phase-3
-  desktop protocol (frame range `0x30–0x3F`): full PNG/JPEG frames at
-  the requested fps/quality, tap = left click, drag = move pointer,
-  type box sends key presses. Key-map toggle: X11 keysyms (Linux) or
+- **Desktop** — watch the selected client's screen over the desktop
+  protocol (frame range `0x30–0x3F`): lossless diff frames by
+  default (format 2, changed rectangles only, reconstructed
+  pixel-exactly by `DiffDecoder.kt`; a dropped/corrupt delta keeps
+  the last good frame and requests a keyframe via `0x35`), or full
+  PNG/JPEG frames when either end chose them, at the requested
+  fps/quality. Tap = left click, drag = move pointer, type box
+  sends key presses. Key-map toggle: X11 keysyms (Linux) or
   Windows virtual-key codes (see `Keymap.kt`).
 
 ## Layout
@@ -358,9 +362,10 @@ What was **not** tested, and why:
 - **Live tunnel / shell / file / desktop interop** — failed as above;
   the desktop check never got to run because the operator connection
   failed first. The desktop UI code itself is written against the
-  phase-3 protocol as documented in `protocol.rs` (`0x30–0x3F`,
+  desktop protocol as documented in `protocol.rs` (`0x30–0x3F`,
   `DesktopStart` / `DesktopStartAck` / `DesktopFrame` /
-  `DesktopInput` / `DesktopStop`), which is fully present in the
+  `DesktopInput` / `DesktopStop` / `DesktopKeyframeRequest`), which
+  is fully present in the
   working tree — but no desktop frame has been received by this code
   yet.
 - **Gradle build** — never attempted without the SDK (would fail at

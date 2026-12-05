@@ -1056,3 +1056,105 @@ Connect screen fields), no APK.
   record.
 - Dashboard is plain HTTP by design; remote exposure needs a
   token plus firewall/VPN/SSH forwarding (documented).
+
+## P4 桌面差分帧阶段 · P4 desktop diff-frame phase (2026-12-05)
+
+Lossless differential desktop encoding (format byte 2, new frame
+`0x35` DesktopKeyframeRequest): 32x32-tile change detection,
+merged rectangles, predictor filter + original byte-LZ (raw
+fallback per rect), CRC-32-verified pixel-exact reconstruction.
+Diff runs only when the operator requests it and the client owner
+selected `diff` (both default to `diff` now); any other
+combination, including an older peer, falls back to full
+PNG/JPEG frames with the actual format in every frame header.
+Keyframes: first frame, reconnect, resolution change, >3/5 tiles
+changed, at most 300 deltas between keyframes, and on request
+after a dropped/corrupt delta (discarded whole, last good frame
+kept). GUI and Android source decode diff; CLI saves
+reconstructed PNG. Keyboard/mouse injection unchanged.
+
+### 验证 · Verification (2026-12-05, this VM)
+
+- `cargo test --release --workspace`: 168 passed, 0 failed
+  (lib 102, GUI 32, e2e_breadth 9, e2e_mtls 6, e2e_operator 9,
+  e2e_tls 6, e2e_tunnel 4; was 153). New coverage: diff
+  keyframe/static-delta (12-byte payload)/small+large change
+  pixel-exact reconstruction, dropped-delta desync + keyframe
+  recovery, corrupt/truncated/trailing/bad-version/bad-flags
+  rejection with the held frame preserved, stale keyframe,
+  delta-before-keyframe, resolution-change and 300-delta
+  periodic keyframes, uncommitted (queue-dropped) frame not
+  breaking the chain, LZ round-trips incl. noise raw fallback,
+  format-negotiation matrix, keyframe-request protocol
+  round-trip + strict decode, mailbox overwrite reporting, GUI
+  backend diff decode/desync, and e2e through the real server:
+  fake diff client -> operator reconstruction pixel-exact with a
+  withheld delta recovered via keyframe request, plus diff
+  request to a pre-diff client falling back to PNG full frames.
+- `cargo clippy --release --workspace --all-targets --
+  -D warnings`: clean. `rustfmt --edition 2021 --check` on the
+  CI-listed test/bench files: clean.
+- Windows GNU cross-compile
+  (`cargo build --release --workspace --target
+  x86_64-pc-windows-gnu`): CLI + GUI both built clean.
+  Cross-compiled only, not run on real Windows.
+- Localhost/Xvfb real chain (real server + client with
+  `--desktop`, CLI operator, both defaulting to diff, TLS with
+  pinned fingerprint, 1280x800 Xvfb screen, 5 fps, 7 s):
+  31 frames saved, all format `diff`; keyframe 1049 B on the
+  wire (flat root colour), 29 static deltas at exactly 12 B
+  payload each, root-colour change arrived as one 1049 B delta;
+  reconstructed PNG centre pixel matched both colours exactly
+  ((32,64,96) -> (192,48,40)); scripted mouse-move + key input
+  sent after the first frame as before.
+- Bandwidth (`YQ_BENCH_DIFF_ONLY=1 ./target/release/examples/bench`,
+  synthetic 1920x1080 screen: gradient + noise patches on a third
+  of the tiles + bars, so lossless numbers are not flattered;
+  30 frames static/small-change, 10 large-change; this VM,
+  4 logical CPUs):
+
+  | scene | diff keyframe | diff delta avg | diff encode | diff decode | JPEG q70 full (same frames) |
+  | --- | --- | --- | --- | --- | --- |
+  | static | 1,867,791 B | 12 B/frame | 31.1 fps | 35.1 fps | 460.1 KiB/frame |
+  | small change (640x24 text band) | 1,867,791 B | 21,131 B/frame | 29.4 fps | 34.7 fps | 458.5 KiB/frame |
+  | large change (half-screen fresh noise) | 1,867,791 B | 3,110,425 B/frame | 9.1 fps | 31.9 fps | 821.6 KiB/frame |
+
+  PNG full frame of the same screen: 6076.6 KiB/frame. At the
+  5 fps default a static screen is ~60 B/s of diff payload vs
+  ~2.3 MB/s of JPEG; the small-change scene is ~106 KB/s vs
+  ~2.3 MB/s. The large-noise scene is the honest worst case:
+  lossless diff costs ~3.7x the JPEG bytes there, which is why
+  `jpeg` remains an explicit choice. The keyframe is large on
+  this synthetic screen because a third of it is random noise;
+  a flat 1280x800 keyframe measured 1049 B in the Xvfb run.
+  Full bench (tunnel rows included) completed once this phase
+  (latency via tunnel median 0.058 ms, 1-stream 245.8 MiB/s,
+  4-stream 209.3 MiB/s); two later full runs stalled in the
+  4-stream throughput row on this throttled VM and were cut off
+  by timeout — tunnel code is untouched by this phase, and the
+  diff rows above are from the diff-only mode.
+- Android: pure-Kotlin core (all of `core/`, incl. new
+  `DiffDecoder.kt`) compiles with standalone kotlinc 1.9.24;
+  JVM harness fed with payloads from the production Rust
+  encoder passes 15 checks: delta-before-keyframe rejection,
+  request throttle, keyframe/static/delta pixel-exact
+  reconstruction, corrupt-delta rejection with held frame
+  preserved, stale keyframe, and `0x35` encoding byte-identical
+  to the Rust layout + round-trip. No APK built, no device run;
+  app-layer (DesktopFragment) compile against the Android SDK
+  remains source-level only. Manifest still declares only
+  `INTERNET`.
+
+### Still open after this pass
+
+- Android: no APK, no device/emulator verification.
+- Windows: cross-compiled only, never run on real Windows
+  (diff capture path included).
+- GUI diff viewing not screenshot-verified on a live desktop
+  (backend unit tests + build only).
+- Real-network loss/jitter behaviour of keyframe recovery is
+  covered by design + localhost tests, not measured on a WAN.
+- Diff encode of a full-noise 1080p screen runs ~9 fps on this
+  VM; the 5 fps default is comfortable, 30 fps on noisy content
+  will drop frames (latest-frame policy + keyframe recovery
+  apply) rather than queue stale pictures.

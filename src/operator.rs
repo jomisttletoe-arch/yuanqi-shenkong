@@ -19,7 +19,8 @@
 
 use crate::client::{check_download_chunk, random_suffix, IdGen, MAX_FILE_SIZE};
 use crate::config::{sanitize_for_log, validate_token};
-use crate::desktop::{parse_keyspec, DesktopFormat};
+use crate::desktop::{encode_png, parse_keyspec, DesktopFormat};
+use crate::diff::{DiffDecoder, DiffError};
 use crate::protocol::{read_frame, read_frame_limited, ClientInfo, Frame, DATA_CHUNK_SIZE};
 use crate::sink::{spawn_writer, FrameSink};
 use crate::stats::TrafficCounters;
@@ -775,7 +776,10 @@ pub async fn run_upload(
 //
 // `desktop` asks a client to share its screen, saves the frames it
 // receives as image files (so the stream is verifiably real), and can
-// send scripted input events after the first frame arrives.
+// send scripted input events after the first frame arrives. Diff
+// frames (format 2, the default request) are reconstructed and
+// saved as PNG; a client that falls back to full PNG/JPEG frames
+// is saved as-is.
 // ---------------------------------------------------------------------------
 
 /// One scripted input event, parsed from a `--input` flag:
@@ -923,6 +927,10 @@ pub async fn run_desktop(
     let mut saved: u32 = 0;
     let mut total_bytes: u64 = 0;
     let mut last_seq: Option<u32> = None;
+    // Diff reconstruction state (format 2). Full frames reset it:
+    // a client that fell back to PNG/JPEG (older build, or owner
+    // format choice) simply never feeds it.
+    let mut diff_decoder = DiffDecoder::new();
     let mut inputs_sent = false;
     let mut stopped_by_client = false;
     let mut failure: Option<anyhow::Error> = None;
@@ -988,23 +996,74 @@ pub async fn run_desktop(
                     ));
                     break;
                 }
+                let Some(fmt) = DesktopFormat::from_u8(frame_format) else {
+                    failure = Some(anyhow::anyhow!(
+                        "unknown desktop frame format {}",
+                        frame_format
+                    ));
+                    break;
+                };
+                // Diff frames are reconstructed pixel-exactly and
+                // saved as PNG; a discarded delta (dropped or
+                // corrupt upstream) saves nothing and asks the
+                // client for a keyframe instead of writing a torn
+                // picture.
+                let file_bytes: Vec<u8> = if fmt == DesktopFormat::Diff {
+                    match diff_decoder.apply(seq, width, height, &data) {
+                        Ok(_keyframe) => {
+                            let rgb = diff_decoder
+                                .current_rgb()
+                                .expect("applied frame is current")
+                                .to_vec();
+                            encode_png(width, height, &rgb)
+                        }
+                        Err(DiffError::Stale) => continue,
+                        Err(e) => {
+                            println!("discarded diff frame seq {}: {}", seq, e);
+                            if diff_decoder.should_request_keyframe() {
+                                let _ = conn
+                                    .sink
+                                    .send_control(Frame::DesktopKeyframeRequest {
+                                        session_id,
+                                        last_good_seq: diff_decoder
+                                            .current_seq()
+                                            .unwrap_or(0),
+                                    })
+                                    .await;
+                            }
+                            continue;
+                        }
+                    }
+                } else {
+                    diff_decoder.reset();
+                    data.clone()
+                };
+                if file_bytes.len() > MAX_DESKTOP_FRAME_FILE {
+                    failure = Some(anyhow::anyhow!(
+                        "desktop frame file too large: {} bytes (max {})",
+                        file_bytes.len(),
+                        MAX_DESKTOP_FRAME_FILE
+                    ));
+                    break;
+                }
                 last_seq = Some(seq);
-                let fmt = DesktopFormat::from_u8(frame_format).unwrap_or(format);
                 let name = format!("frame-{:06}.{}", seq, fmt.extension());
                 let path = out_dir.join(&name);
-                if let Err(e) = fs::write(&path, &data).await {
+                if let Err(e) = fs::write(&path, &file_bytes).await {
                     failure =
                         Some(anyhow::Error::from(e).context(format!("cannot write {:?}", path)));
                     break;
                 }
                 saved += 1;
                 println!(
-                    "saved {} ({}x{}, {} bytes, seq {})",
+                    "saved {} ({}x{}, {} bytes on disk, {} on wire, seq {}, format {})",
                     path.display(),
                     width,
                     height,
+                    file_bytes.len(),
                     data.len(),
-                    seq
+                    seq,
+                    fmt.as_str()
                 );
                 if !inputs_sent {
                     inputs_sent = true;

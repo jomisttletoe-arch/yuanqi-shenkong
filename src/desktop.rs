@@ -21,8 +21,8 @@
 //! (wired in `main.rs`, entry point [`run_helper`] here). The parent
 //! ([`DesktopService`]) talks to the helper over its stdin/stdout
 //! using the ordinary wire frames (`DesktopStart` / `DesktopStop` /
-//! `DesktopInput` in, `DesktopStartAck` / `DesktopFrame` /
-//! `DesktopStop` out). If the helper dies for any reason the parent
+//! `DesktopInput` / `DesktopKeyframeRequest` in, `DesktopStartAck` /
+//! `DesktopFrame` / `DesktopStop` out). If the helper dies for any reason the parent
 //! ends the desktop sessions, tells the operator, and respawns the
 //! helper on the next start; the tunnel, shell and file service are
 //! unaffected. Inside the helper, an `XSetErrorHandler` that records
@@ -39,10 +39,13 @@
 //!   and documented there field by field; a new platform only has to
 //!   implement the three platform hooks in this file (`open_capture`,
 //!   `grab_frame`, `inject_input`) and reuse everything else.
-//! * Frames are always full frames: RGB24 pixels, encoded as PNG
-//!   (format 0, lossless) or JPEG (format 1, `quality` 1-100). No
-//!   diffing in this phase; the operator's viewer just shows the
-//!   newest frame it has.
+//! * Frames are RGB24 pixels in one of three formats: PNG full
+//!   frames (format 0, lossless), JPEG full frames (format 1,
+//!   lossy, `quality` 1-100), or differential frames (format 2,
+//!   lossless, only changed rectangles; see `diff.rs`). Diff is
+//!   used only when operator and client owner both selected it
+//!   (see [`negotiate_format`]); any older end falls back to full
+//!   frames, and the frame's format byte always says which.
 //! * Input coordinates are absolute screen pixels in the captured
 //!   frame's coordinate space, origin top-left. The client validates
 //!   every event against the screen size it last captured and drops
@@ -67,11 +70,13 @@ use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, Notify};
 
 /// Image format of a DesktopFrame, as carried in the frame's `format`
-/// byte: 0 = PNG, 1 = JPEG.
+/// byte: 0 = PNG full frame, 1 = JPEG full frame, 2 = lossless
+/// differential frame (see `diff.rs`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DesktopFormat {
     Png = 0,
     Jpeg = 1,
+    Diff = 2,
 }
 
 impl DesktopFormat {
@@ -79,15 +84,17 @@ impl DesktopFormat {
         match v {
             0 => Some(DesktopFormat::Png),
             1 => Some(DesktopFormat::Jpeg),
+            2 => Some(DesktopFormat::Diff),
             _ => None,
         }
     }
 
-    /// Parse "png" / "jpeg" / "jpg" (case-insensitive).
+    /// Parse "png" / "jpeg" / "jpg" / "diff" (case-insensitive).
     pub fn parse(s: &str) -> Option<DesktopFormat> {
         match s.to_ascii_lowercase().as_str() {
             "png" => Some(DesktopFormat::Png),
             "jpeg" | "jpg" => Some(DesktopFormat::Jpeg),
+            "diff" => Some(DesktopFormat::Diff),
             _ => None,
         }
     }
@@ -96,14 +103,17 @@ impl DesktopFormat {
         match self {
             DesktopFormat::Png => "png",
             DesktopFormat::Jpeg => "jpeg",
+            DesktopFormat::Diff => "diff",
         }
     }
 
-    /// File extension for a saved frame.
+    /// File extension for a saved frame. Diff frames are saved
+    /// after reconstruction, as PNG.
     pub fn extension(&self) -> &'static str {
         match self {
             DesktopFormat::Png => "png",
             DesktopFormat::Jpeg => "jpg",
+            DesktopFormat::Diff => "png",
         }
     }
 }
@@ -117,7 +127,8 @@ impl DesktopFormat {
 pub struct DesktopConfig {
     /// Frames per second to capture (1-30, default 5).
     pub fps: u8,
-    /// JPEG quality 1-100 (default 70). Ignored for PNG.
+    /// JPEG quality 1-100 (default 70). Ignored for PNG and diff
+    /// (both lossless).
     pub quality: u8,
     pub format: DesktopFormat,
 }
@@ -134,6 +145,85 @@ impl DesktopConfig {
     /// How long to wait between capture starts.
     pub fn frame_interval(&self) -> Duration {
         Duration::from_millis(1000 / self.fps.max(1) as u64)
+    }
+}
+
+/// Negotiate the effective desktop format for one session.
+///
+/// Diff frames need a decoder on the operator side and an encoder
+/// on the client side, so format 2 is used only when the operator
+/// requested it *and* the client owner selected it. Every other
+/// combination falls back to full frames, which every build since
+/// phase 3 understands:
+///
+/// * operator PNG/JPEG: that format (the historical behaviour);
+/// * operator diff, owner PNG/JPEG: the owner's format (the
+///   owner's bandwidth choice wins, as with fps/quality caps);
+/// * operator unknown format byte (a newer operator, or an older
+///   client that does not know format 2 and substituted its owner
+///   format before this function ever ran): the owner's format.
+///
+/// The operator learns the outcome from the first frame's format
+/// byte; nothing is ever sent in a format the request did not
+/// allow. An older operator therefore never receives diff frames,
+/// and a newer operator watching an older client simply receives
+/// the full frames that client has always sent.
+pub fn negotiate_format(requested: u8, owner: DesktopFormat) -> DesktopFormat {
+    match DesktopFormat::from_u8(requested) {
+        Some(DesktopFormat::Diff) if owner == DesktopFormat::Diff => DesktopFormat::Diff,
+        Some(DesktopFormat::Diff) => owner,
+        Some(format) => format,
+        None => owner,
+    }
+}
+
+/// Stateful per-session frame encoder used by the capture loops:
+/// full-frame formats encode statelessly, diff keeps a reference
+/// frame (see `diff.rs`). The caller commits a diff frame only
+/// once it was actually queued, so a queue drop does not break
+/// the delta chain.
+pub struct FrameEncoder {
+    cfg: DesktopConfig,
+    diff: crate::diff::DiffEncoder,
+}
+
+impl FrameEncoder {
+    pub fn new(cfg: DesktopConfig) -> FrameEncoder {
+        FrameEncoder {
+            cfg,
+            diff: crate::diff::DiffEncoder::new(),
+        }
+    }
+
+    /// Encode one captured frame. Returns the payload and, for
+    /// diff, the commit token to pass to
+    /// [`FrameEncoder::commit`] after queueing.
+    pub fn encode(
+        &mut self,
+        seq: u32,
+        width: u16,
+        height: u16,
+        rgb: &[u8],
+        force_keyframe: bool,
+    ) -> Result<(Vec<u8>, Option<crate::diff::EncodedDiff>), String> {
+        match self.cfg.format {
+            DesktopFormat::Diff => {
+                let encoded = self.diff.encode(seq, width, height, rgb, force_keyframe)?;
+                Ok((encoded.payload.clone(), Some(encoded)))
+            }
+            format => Ok((
+                encode_frame(format, self.cfg.quality, width, height, rgb)?,
+                None,
+            )),
+        }
+    }
+
+    /// Mark a diff frame as queued: its pixels become the
+    /// reference for the next delta. No-op for full frames.
+    pub fn commit(&mut self, token: Option<crate::diff::EncodedDiff>, rgb: Vec<u8>) {
+        if let Some(token) = token {
+            self.diff.commit(&token, rgb);
+        }
     }
 }
 
@@ -161,6 +251,12 @@ pub fn encode_frame(
     match format {
         DesktopFormat::Png => Ok(encode_png(width, height, rgb)),
         DesktopFormat::Jpeg => encode_jpeg(quality, width, height, rgb),
+        // One-shot diff encode is a keyframe (no reference yet).
+        // Streaming sessions use FrameEncoder so deltas can build
+        // on the previous frame.
+        DesktopFormat::Diff => Ok(crate::diff::DiffEncoder::new()
+            .encode(0, width, height, rgb, true)?
+            .payload),
     }
 }
 
@@ -218,7 +314,7 @@ fn crc32_update(mut c: u32, data: &[u8]) -> u32 {
     c
 }
 
-fn crc32(data: &[u8]) -> u32 {
+pub(crate) fn crc32(data: &[u8]) -> u32 {
     crc32_update(0xffff_ffff, data) ^ 0xffff_ffff
 }
 
@@ -860,11 +956,12 @@ mod platform {
         cfg: DesktopConfig,
         screen_size: std::sync::Arc<std::sync::Mutex<Option<(u16, u16)>>>,
         stop: Receiver<()>,
+        keyframe: std::sync::Arc<std::sync::atomic::AtomicBool>,
     ) {
         let tx2 = tx.clone();
         let size2 = screen_size.clone();
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            capture_loop_inner(tx, session_id, cfg, screen_size, stop)
+            capture_loop_inner(tx, session_id, cfg, screen_size, stop, keyframe)
         }));
         if result.is_err() {
             tracing::error!(
@@ -884,6 +981,7 @@ mod platform {
         cfg: DesktopConfig,
         screen_size: std::sync::Arc<std::sync::Mutex<Option<(u16, u16)>>>,
         stop: Receiver<()>,
+        keyframe: std::sync::Arc<std::sync::atomic::AtomicBool>,
     ) {
         let display = {
             let _guard = x_lock();
@@ -954,6 +1052,7 @@ mod platform {
 
         let interval = cfg.frame_interval();
         let mut seq: u32 = 0;
+        let mut encoder = super::FrameEncoder::new(cfg);
         let mut cur_w = width;
         let mut cur_h = height;
         loop {
@@ -1074,14 +1173,15 @@ mod platform {
                     continue;
                 }
             };
-            let encoded = match super::encode_frame(
-                cfg.format,
-                cfg.quality,
+            let force_keyframe = keyframe.swap(false, std::sync::atomic::Ordering::SeqCst);
+            let (encoded, commit) = match encoder.encode(
+                seq,
                 raw.width as u16,
                 raw.height as u16,
                 &rgb,
+                force_keyframe,
             ) {
-                Ok(b) => b,
+                Ok(v) => v,
                 Err(e) => {
                     tracing::info!(
                         "desktop session {}: encode failed: {}; stopping",
@@ -1092,8 +1192,11 @@ mod platform {
                 }
             };
             if encoded.len() > crate::protocol::MAX_FRAME_SIZE {
-                // A full PNG of a large screen can pass the 16 MiB
-                // frame cap; skip it rather than breaking the channel.
+                // A full PNG (or a lossless diff keyframe) of a
+                // large screen can pass the 16 MiB frame cap; skip
+                // it rather than breaking the channel. The diff
+                // reference is not advanced, so the next delta
+                // still builds on the last queued frame.
                 tracing::info!(
                     "desktop session {}: frame {} too large ({} bytes); skipped",
                     session_id,
@@ -1114,8 +1217,10 @@ mod platform {
             seq = seq.wrapping_add(1);
             // Latest-frame policy: if the parent is behind, drop
             // this frame instead of queueing stale screen data.
+            // A dropped diff frame is not committed, so the delta
+            // chain stays intact (see diff.rs).
             match tx.try_send(frame) {
-                Ok(()) => {}
+                Ok(()) => encoder.commit(commit, rgb),
                 Err(std::sync::mpsc::TrySendError::Full(_)) => {}
                 Err(std::sync::mpsc::TrySendError::Disconnected(_)) => break,
             }
@@ -1499,11 +1604,12 @@ mod platform {
         cfg: DesktopConfig,
         screen_size: std::sync::Arc<std::sync::Mutex<Option<(u16, u16)>>>,
         stop: Receiver<()>,
+        keyframe: std::sync::Arc<std::sync::atomic::AtomicBool>,
     ) {
         let tx2 = tx.clone();
         let size2 = screen_size.clone();
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            capture_loop_inner(tx, session_id, cfg, screen_size, stop)
+            capture_loop_inner(tx, session_id, cfg, screen_size, stop, keyframe)
         }));
         if result.is_err() {
             tracing::error!(
@@ -1523,6 +1629,7 @@ mod platform {
         cfg: DesktopConfig,
         screen_size: std::sync::Arc<std::sync::Mutex<Option<(u16, u16)>>>,
         stop: Receiver<()>,
+        keyframe: std::sync::Arc<std::sync::atomic::AtomicBool>,
     ) {
         // Probe the screen once so the ack carries the real size.
         let (width, height, _) = match grab_screen() {
@@ -1562,6 +1669,7 @@ mod platform {
 
         let interval = cfg.frame_interval();
         let mut seq: u32 = 0;
+        let mut encoder = super::FrameEncoder::new(cfg);
         loop {
             match stop.recv_timeout(interval) {
                 Ok(()) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
@@ -1582,8 +1690,9 @@ mod platform {
                 let mut size = screen_size.lock().unwrap();
                 *size = Some((w, h));
             }
-            let encoded = match super::encode_frame(cfg.format, cfg.quality, w, h, &rgb) {
-                Ok(b) => b,
+            let force_keyframe = keyframe.swap(false, std::sync::atomic::Ordering::SeqCst);
+            let (encoded, commit) = match encoder.encode(seq, w, h, &rgb, force_keyframe) {
+                Ok(v) => v,
                 Err(e) => {
                     tracing::info!(
                         "desktop session {}: encode failed: {}; stopping",
@@ -1594,6 +1703,8 @@ mod platform {
                 }
             };
             if encoded.len() > crate::protocol::MAX_FRAME_SIZE {
+                // See the Linux loop: skip, do not commit the
+                // diff reference, keep the channel alive.
                 tracing::info!(
                     "desktop session {}: frame {} too large ({} bytes); skipped",
                     session_id,
@@ -1613,7 +1724,7 @@ mod platform {
             };
             seq = seq.wrapping_add(1);
             match tx.try_send(frame) {
-                Ok(()) => {}
+                Ok(()) => encoder.commit(commit, rgb),
                 Err(std::sync::mpsc::TrySendError::Full(_)) => {}
                 Err(std::sync::mpsc::TrySendError::Disconnected(_)) => break,
             }
@@ -1703,7 +1814,7 @@ mod platform {
 }
 
 // ---------------------------------------------------------------------------
-// Platforms without a display backend yet (macOS, other Unix): capture
+// Platforms without a display backend yet: capture
 // and input report "unsupported" instead of pretending to work.
 // ---------------------------------------------------------------------------
 
@@ -1719,6 +1830,7 @@ mod platform {
         _cfg: DesktopConfig,
         _screen_size: std::sync::Arc<std::sync::Mutex<Option<(u16, u16)>>>,
         _stop: Receiver<()>,
+        _keyframe: std::sync::Arc<std::sync::atomic::AtomicBool>,
     ) {
         let _ = tx.send(Frame::DesktopStartAck {
             session_id,
@@ -1744,15 +1856,18 @@ mod platform {
 /// Start the blocking capture loop for one desktop session. Runs on a
 /// blocking thread (X11 / GDI calls block) inside the helper process.
 /// Frames go to the bounded `tx` with `try_send` (drop when full);
-/// ack/stop are blocking sends and are never dropped.
+/// ack/stop are blocking sends and are never dropped. Setting
+/// `keyframe` asks the loop to make the next diff frame a keyframe
+/// (operator recovery request; ignored for full-frame formats).
 pub fn capture_loop(
     tx: std::sync::mpsc::SyncSender<Frame>,
     session_id: u32,
     cfg: DesktopConfig,
     screen_size: std::sync::Arc<std::sync::Mutex<Option<(u16, u16)>>>,
     stop: std::sync::mpsc::Receiver<()>,
+    keyframe: std::sync::Arc<std::sync::atomic::AtomicBool>,
 ) {
-    platform::capture_loop(tx, session_id, cfg, screen_size, stop)
+    platform::capture_loop(tx, session_id, cfg, screen_size, stop, keyframe)
 }
 
 // ---------------------------------------------------------------------------
@@ -1859,6 +1974,8 @@ struct SessionEntry {
     forwarder: tokio::task::AbortHandle,
     acked: bool,
     stopping_since: Option<Instant>,
+    /// Last keyframe request forwarded to the helper (throttle).
+    last_keyframe_request: Option<Instant>,
 }
 
 struct HelperHandle {
@@ -1939,6 +2056,7 @@ impl DesktopService {
                     forwarder: fwd.abort_handle(),
                     acked: false,
                     stopping_since: None,
+                    last_keyframe_request: None,
                 },
             );
             cmd_tx
@@ -2072,6 +2190,16 @@ impl DesktopService {
         }
     }
 
+    /// Ask the helper to make the next diff frame of this session
+    /// a keyframe (operator recovery request, or a mailbox
+    /// overwrite here). Throttled per session: under sustained
+    /// overload every frame cannot be a keyframe, and the
+    /// operator re-requests while desynchronised; the periodic
+    /// keyframe bounds recovery regardless. Never blocks.
+    pub fn keyframe_request(&self, session_id: u32, last_good_seq: u32) {
+        request_keyframe(&self.inner, session_id, last_good_seq);
+    }
+
     /// End every session and the helper process. Bounded: the
     /// helper gets a short grace period to exit on stdin EOF, then
     /// is killed.
@@ -2192,6 +2320,41 @@ fn kill_child(child: &Arc<Mutex<Option<tokio::process::Child>>>) {
     }
 }
 
+/// Minimum spacing between keyframe requests forwarded to the
+/// helper for one session.
+const KEYFRAME_REQUEST_MIN_INTERVAL: Duration = Duration::from_millis(500);
+
+/// Forward one keyframe request to the helper, throttled per
+/// session (see [`DesktopService::keyframe_request`]). Unknown or
+/// stopping sessions are ignored.
+fn request_keyframe(inner: &Arc<Mutex<ServiceInner>>, session_id: u32, last_good_seq: u32) {
+    let cmd_tx = {
+        let mut inner = inner.lock().unwrap();
+        let Some(entry) = inner.sessions.get_mut(&session_id) else {
+            return;
+        };
+        if entry.stopping_since.is_some() {
+            return;
+        }
+        if let Some(last) = entry.last_keyframe_request {
+            if last.elapsed() < KEYFRAME_REQUEST_MIN_INTERVAL {
+                return;
+            }
+        }
+        entry.last_keyframe_request = Some(Instant::now());
+        inner.helper.as_ref().map(|h| h.cmd_tx.clone())
+    };
+    if let Some(cmd_tx) = cmd_tx {
+        // Droppable: a full helper command channel means input is
+        // already backing up; recovery retries and the periodic
+        // keyframe still apply.
+        let _ = cmd_tx.try_send(Frame::DesktopKeyframeRequest {
+            session_id,
+            last_good_seq,
+        });
+    }
+}
+
 /// Forward helper output frames to the control channel; on helper
 /// EOF/death, end every session cleanly (audit H6: the tunnel
 /// client survives, only desktop sessions end).
@@ -2219,8 +2382,12 @@ async fn helper_reader(
                 };
                 if live {
                     // Latest-frame mailbox: never blocks, stale
-                    // frames are overwritten in the sink.
-                    sink.send_desktop(frame);
+                    // frames are overwritten in the sink. An
+                    // overwritten diff frame may be the base of
+                    // the next delta, so ask for a keyframe.
+                    if sink.send_desktop(frame) {
+                        request_keyframe(&inner, session_id, 0);
+                    }
                 }
             }
             Frame::DesktopStartAck {
@@ -2412,6 +2579,9 @@ pub fn run_helper() -> anyhow::Result<()> {
 struct HelperSession {
     stop_tx: std::sync::mpsc::Sender<()>,
     size: Arc<Mutex<Option<(u16, u16)>>>,
+    /// Set by a keyframe request (or a dropped frame below); the
+    /// capture loop consumes it on the next frame.
+    keyframe: Arc<AtomicBool>,
 }
 
 async fn helper_main() -> anyhow::Result<()> {
@@ -2480,21 +2650,28 @@ async fn helper_main() -> anyhow::Result<()> {
                         let (stop_tx, stop_rx) = std::sync::mpsc::channel::<()>();
                         let size: Arc<Mutex<Option<(u16, u16)>>> =
                             Arc::new(Mutex::new(None));
+                        let keyframe = Arc::new(AtomicBool::new(false));
                         sessions.insert(session_id, HelperSession {
                             stop_tx,
                             size: size.clone(),
+                            keyframe: keyframe.clone(),
                         });
                         let cap_tx = cap_tx.clone();
                         std::thread::Builder::new()
                             .name(format!("desktop-capture-{}", session_id))
                             .spawn(move || {
-                                capture_loop(cap_tx, session_id, cfg, size, stop_rx);
+                                capture_loop(cap_tx, session_id, cfg, size, stop_rx, keyframe);
                             })
                             .ok();
                     }
                     Some(Some(Frame::DesktopStop { session_id })) => {
                         if let Some(s) = sessions.get(&session_id) {
                             let _ = s.stop_tx.send(());
+                        }
+                    }
+                    Some(Some(Frame::DesktopKeyframeRequest { session_id, .. })) => {
+                        if let Some(s) = sessions.get(&session_id) {
+                            s.keyframe.store(true, Ordering::SeqCst);
                         }
                     }
                     Some(Some(Frame::DesktopInput { session_id, kind, x, y, key, pressed })) => {
@@ -2533,13 +2710,22 @@ async fn helper_main() -> anyhow::Result<()> {
             }
             frame = out_rx.recv() => {
                 let Some(frame) = frame else { break };
-                let is_desktop_frame = matches!(frame, Frame::DesktopFrame { .. });
+                if let Frame::DesktopFrame { session_id, .. } = frame {
+                    // Latest-frame policy towards the parent. A
+                    // dropped diff frame may be the base of the
+                    // next delta (the encoder already committed
+                    // it), so the next frame must be a keyframe.
+                    if wr_tx.try_send(frame).is_err() {
+                        if let Some(s) = sessions.get(&session_id) {
+                            s.keyframe.store(true, Ordering::SeqCst);
+                        }
+                    }
+                    continue;
+                }
                 if let Frame::DesktopStop { session_id } = frame {
                     sessions.remove(&session_id);
                 }
-                if is_desktop_frame {
-                    let _ = wr_tx.try_send(frame);
-                } else if wr_tx.send(frame).await.is_err() {
+                if wr_tx.send(frame).await.is_err() {
                     break;
                 }
             }
@@ -2673,6 +2859,32 @@ mod tests {
         assert!(validate_input(Some((800, 600)), 1, 10, 10, 4, 1).is_ok());
         assert!(validate_input(Some((800, 600)), 1, 10, 10, 5, 1).is_ok());
         assert!(validate_input(Some((800, 600)), 1, 10, 10, 6, 1).is_err());
+    }
+
+    #[test]
+    fn format_negotiation_matrix() {
+        use DesktopFormat::*;
+        // Diff only when both ends selected it.
+        assert_eq!(negotiate_format(2, Diff), Diff);
+        // Operator asks diff, owner chose a full-frame format:
+        // owner's format wins (full-frame fallback).
+        assert_eq!(negotiate_format(2, Jpeg), Jpeg);
+        assert_eq!(negotiate_format(2, Png), Png);
+        // Older operator (PNG/JPEG request): that format, even
+        // when the owner prefers diff.
+        assert_eq!(negotiate_format(0, Diff), Png);
+        assert_eq!(negotiate_format(1, Diff), Jpeg);
+        assert_eq!(negotiate_format(0, Jpeg), Png);
+        assert_eq!(negotiate_format(1, Png), Jpeg);
+        // Unknown format byte: owner's format.
+        assert_eq!(negotiate_format(9, Diff), Diff);
+        assert_eq!(negotiate_format(9, Jpeg), Jpeg);
+        // Parse / names round-trip.
+        assert_eq!(DesktopFormat::parse("diff"), Some(Diff));
+        assert_eq!(DesktopFormat::parse("DIFF"), Some(Diff));
+        assert_eq!(Diff.as_str(), "diff");
+        assert_eq!(Diff.extension(), "png");
+        assert_eq!(DesktopFormat::from_u8(2), Some(Diff));
     }
 
     #[test]

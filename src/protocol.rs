@@ -73,6 +73,7 @@ fn max_frame_size_for(ty: u8) -> usize {
         | FRAME_DESKTOP_START_ACK
         | FRAME_DESKTOP_INPUT
         | FRAME_DESKTOP_STOP
+        | FRAME_DESKTOP_KEYFRAME_REQUEST
         | FRAME_REGISTER_UDP_FORWARD
         | FRAME_UDP_FORWARD_ACK
         | FRAME_UDP_SESSION_CLOSE
@@ -125,6 +126,11 @@ pub const FRAME_DESKTOP_START_ACK: u8 = 0x31;
 pub const FRAME_DESKTOP_FRAME: u8 = 0x32;
 pub const FRAME_DESKTOP_INPUT: u8 = 0x33;
 pub const FRAME_DESKTOP_STOP: u8 = 0x34;
+/// Operator -> client: the diff decoder lost sync (dropped or
+/// corrupted delta); make the next frame a keyframe. Older peers
+/// decode it as Unknown and ignore it, and the periodic keyframe
+/// still bounds recovery.
+pub const FRAME_DESKTOP_KEYFRAME_REQUEST: u8 = 0x35;
 // --- tunnel breadth (frame range 0x40-0x4F) ---
 pub const FRAME_REGISTER_UDP_FORWARD: u8 = 0x40;
 pub const FRAME_UDP_FORWARD_ACK: u8 = 0x41;
@@ -395,15 +401,18 @@ pub enum Frame {
     //
     //   DesktopStart     : session_id u32, client_id u32, fps u8,
     //                      quality u8 (JPEG 1-100), format u8
-    //                      (0 = PNG, 1 = JPEG)
+    //                      (0 = PNG full frame, 1 = JPEG full frame,
+    //                      2 = lossless differential frames)
     //   DesktopStartAck  : session_id u32, ok u8, message (u16-prefixed
     //                      UTF-8; it comes before width/height so it
     //                      cannot be the rest of the frame), width u32,
     //                      height u32
     //   DesktopFrame     : session_id u32, seq u32 (counts up from 0,
     //                      wraps at u32::MAX), width u16, height u16,
-    //                      format u8 (0 = PNG, 1 = JPEG), data (rest
-    //                      of frame: the encoded image bytes)
+    //                      format u8 (0 = PNG, 1 = JPEG, 2 = diff),
+    //                      data (rest of frame: the encoded image
+    //                      bytes, or a diff payload for format 2;
+    //                      see diff.rs for that layout)
     //   DesktopInput     : session_id u32, kind u8, x u16, y u16,
     //                      key u32, pressed u8
     //                      kind: 0 = mouse move (x, y; key ignored),
@@ -424,15 +433,34 @@ pub enum Frame {
     //                      captured frame's coordinate space, origin at
     //                      the top-left pixel.
     //   DesktopStop      : session_id u32
+    //   DesktopKeyframeRequest : session_id u32, last_good_seq u32
+    //                      (the newest frame the operator holds;
+    //                      informational, for logging)
     //
-    // Frames are full frames (no diffing in this phase): the client
-    // encodes the whole screen at the requested fps/quality. The
-    // operator must tolerate a frame arriving before the ack (it does
-    // not: the client sends the ack first), out-of-order seq numbers
-    // (dropped/retransmitted frames are not a thing on TCP, but a
-    // viewer may still skip a frame whose seq is older than the last
-    // one it showed), and a session that ends without a DesktopStop
-    // (client disconnect / operator disconnect).
+    // Format negotiation: diff frames (format 2) are sent only
+    // when the operator requested format 2 and the client owner
+    // also selected diff (see desktop::negotiate_format). An older
+    // operator only ever requests 0/1 and only ever receives full
+    // frames; an older client does not know format 2, substitutes
+    // its owner's full-frame format, and the newer operator sees
+    // that from the first frame's format byte. Either way the
+    // session works, at full-frame bandwidth.
+    //
+    // Diff recovery: deltas name their reference (base_seq inside
+    // the payload) and carry a CRC of the reconstructed frame, so
+    // a delta dropped by the latest-frame mailbox, reordered, or
+    // corrupted is discarded whole by the decoder, which keeps
+    // showing the last good frame and sends
+    // DesktopKeyframeRequest. Keyframes also arrive on their own:
+    // first frame, resolution change, reconnect, near-total
+    // change, and at least every 300 delta frames.
+    //
+    // The operator must tolerate a frame arriving before the ack
+    // (it does not: the client sends the ack first), out-of-order
+    // seq numbers (a viewer may skip a frame whose seq is older
+    // than the last one it showed), and a session that ends
+    // without a DesktopStop (client disconnect / operator
+    // disconnect).
     DesktopStart {
         session_id: u32,
         client_id: u32,
@@ -465,6 +493,15 @@ pub enum Frame {
     },
     DesktopStop {
         session_id: u32,
+    },
+    /// Operator -> server -> client. The operator's diff decoder
+    /// discarded a delta (base mismatch or CRC failure) and needs
+    /// the next frame to be a keyframe. Droppable under pressure:
+    /// the operator re-requests (throttled) and keyframes also
+    /// arrive periodically.
+    DesktopKeyframeRequest {
+        session_id: u32,
+        last_good_seq: u32,
     },
     // --- tunnel breadth (frame range 0x40-0x4F) ---
     //
@@ -743,6 +780,11 @@ impl std::fmt::Debug for Frame {
             Frame::DesktopStop { session_id } => {
                 write!(f, "DesktopStop {{ session_id: {} }}", session_id)
             }
+            Frame::DesktopKeyframeRequest { session_id, last_good_seq } => write!(
+                f,
+                "DesktopKeyframeRequest {{ session_id: {}, last_good_seq: {} }}",
+                session_id, last_good_seq
+            ),
             Frame::RegisterUdpForward { remote_port, local_host, local_port } => write!(
                 f,
                 "RegisterUdpForward {{ remote_port: {}, local_host_len: {}, local_port: {} }}",
@@ -1012,6 +1054,7 @@ impl Frame {
             Frame::DesktopFrame { .. } => FRAME_DESKTOP_FRAME,
             Frame::DesktopInput { .. } => FRAME_DESKTOP_INPUT,
             Frame::DesktopStop { .. } => FRAME_DESKTOP_STOP,
+            Frame::DesktopKeyframeRequest { .. } => FRAME_DESKTOP_KEYFRAME_REQUEST,
             Frame::RegisterUdpForward { .. } => FRAME_REGISTER_UDP_FORWARD,
             Frame::UdpForwardAck { .. } => FRAME_UDP_FORWARD_ACK,
             Frame::UdpPacket { .. } => FRAME_UDP_PACKET,
@@ -1316,6 +1359,14 @@ impl Frame {
             Frame::DesktopStop { session_id } => {
                 buf.push(FRAME_DESKTOP_STOP);
                 put_u32(&mut buf, *session_id);
+            }
+            Frame::DesktopKeyframeRequest {
+                session_id,
+                last_good_seq,
+            } => {
+                buf.push(FRAME_DESKTOP_KEYFRAME_REQUEST);
+                put_u32(&mut buf, *session_id);
+                put_u32(&mut buf, *last_good_seq);
             }
             Frame::RegisterUdpForward {
                 remote_port,
@@ -1771,6 +1822,15 @@ impl Frame {
                 ensure_end(payload, pos)?;
                 Frame::DesktopStop { session_id }
             }
+            FRAME_DESKTOP_KEYFRAME_REQUEST => {
+                let session_id = get_u32(payload, &mut pos)?;
+                let last_good_seq = get_u32(payload, &mut pos)?;
+                ensure_end(payload, pos)?;
+                Frame::DesktopKeyframeRequest {
+                    session_id,
+                    last_good_seq,
+                }
+            }
             FRAME_REGISTER_UDP_FORWARD => {
                 let remote_port = get_u16(payload, &mut pos)?;
                 let local_port = get_u16(payload, &mut pos)?;
@@ -2133,15 +2193,36 @@ mod tests {
             Frame::DesktopStop { session_id } => assert_eq!(session_id, 7),
             other => panic!("wrong frame: {:?}", other),
         }
+        // DesktopKeyframeRequest (diff recovery), strict decode.
+        let f = Frame::DesktopKeyframeRequest {
+            session_id: 7,
+            last_good_seq: 41,
+        };
+        assert_eq!(f.frame_type(), FRAME_DESKTOP_KEYFRAME_REQUEST);
+        assert!(f.is_control());
+        match round_trip(&f) {
+            Frame::DesktopKeyframeRequest {
+                session_id,
+                last_good_seq,
+            } => assert_eq!((session_id, last_good_seq), (7, 41)),
+            other => panic!("wrong frame: {:?}", other),
+        }
+        let mut p = vec![FRAME_DESKTOP_KEYFRAME_REQUEST];
+        p.extend_from_slice(&7u32.to_be_bytes());
+        p.extend_from_slice(&41u32.to_be_bytes());
+        assert!(Frame::decode_payload(&p).is_ok());
+        p.push(0);
+        assert!(Frame::decode_payload(&p).is_err(), "trailing byte rejected");
+        assert!(Frame::decode_payload(&p[..5]).is_err(), "short frame rejected");
     }
 
     #[test]
     fn unknown_desktop_type_is_ignored_not_an_error() {
-        // A future 0x35 frame must decode as Unknown, never fail.
-        let payload = vec![0x35u8, 1, 2, 3];
+        // A future 0x36 frame must decode as Unknown, never fail.
+        let payload = vec![0x36u8, 1, 2, 3];
         match Frame::decode_payload(&payload).expect("decode") {
             Frame::Unknown { ty, payload } => {
-                assert_eq!(ty, 0x35);
+                assert_eq!(ty, 0x36);
                 assert_eq!(payload, vec![1, 2, 3]);
             }
             other => panic!("wrong frame: {:?}", other),

@@ -27,7 +27,7 @@
 //! Desktop frames go through the sink's latest-frame mailbox.
 
 use crate::config::{sanitize_for_log, validate_token, DomainForward, FileConfig, Forward};
-use crate::desktop::{DesktopConfig, DesktopFormat, DesktopService};
+use crate::desktop::{negotiate_format, DesktopConfig, DesktopService};
 use crate::protocol::{
     read_frame, read_frame_limited, FileEntry, ForwardKind, Frame, DATA_CHUNK_SIZE,
     MAX_UDP_PACKET_SIZE,
@@ -2643,8 +2643,10 @@ async fn dispatch_loop(
                     continue;
                 };
                 // Owner caps win: fps/quality are min(owner,
-                // operator) (audit H1/M4).
-                let fmt = DesktopFormat::from_u8(format).unwrap_or(owner_cfg.format);
+                // operator) (audit H1/M4). Format negotiation:
+                // diff only when operator and owner both chose
+                // it, full-frame fallback otherwise (diff.rs).
+                let fmt = negotiate_format(format, owner_cfg.format);
                 let cfg =
                     DesktopConfig::new(owner_cfg.fps.min(fps), owner_cfg.quality.min(quality), fmt);
                 if let Err(message) = desktop_service.start(session_id, cfg).await {
@@ -2673,6 +2675,12 @@ async fn dispatch_loop(
                 pressed,
             } => {
                 desktop_service.input(session_id, kind, x, y, key, pressed);
+            }
+            Frame::DesktopKeyframeRequest {
+                session_id,
+                last_good_seq,
+            } => {
+                desktop_service.keyframe_request(session_id, last_good_seq);
             }
             Frame::Ping => {
                 if let Err(e) = send_ctrl(sink, Frame::Pong).await {

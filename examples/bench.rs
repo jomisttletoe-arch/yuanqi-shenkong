@@ -11,12 +11,17 @@
 //! - desktop frame encoding: production `encode_frame` on a
 //!   synthetic 1920x1080 / 1280x720 screen (gradient + noise +
 //!   bars, so JPEG sizes are not flattered by a flat image):
-//!   frames/s and average encoded KiB per frame.
+//!   frames/s and average encoded KiB per frame;
+//! - desktop diff encoding (format 2) on the same 1920x1080
+//!   screen: keyframe, static screen, a small text-line edit and
+//!   a half-screen noise change, bytes/frame + encode/decode fps,
+//!   against JPEG full frames of the very same mutated frames.
 //!
 //! Numbers are only comparable on the same machine under the same
 //! conditions; TESTING.md records the reference run with its
 //! hardware and method. `YQ_BENCH_QUICK=1` shrinks every workload
-//! for a smoke run.
+//! for a smoke run; `YQ_BENCH_DIFF_ONLY=1` runs only the desktop
+//! frame/diff rows (no tunnel stack).
 
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
@@ -28,6 +33,7 @@ use tokio::net::{TcpListener, TcpStream};
 use yuanqi_shenkong::client::{run_client_with_status, ClientEvent, ClientOptions};
 use yuanqi_shenkong::config::Forward;
 use yuanqi_shenkong::desktop::{encode_frame, DesktopFormat};
+use yuanqi_shenkong::diff::{DiffDecoder, DiffEncoder};
 use yuanqi_shenkong::server::{run_server, ServerOptions};
 use yuanqi_shenkong::tls::{load_server_identity, ClientTlsOptions, ServerTlsOptions};
 
@@ -276,6 +282,110 @@ fn frame_bench(format: DesktopFormat, quality: u8, width: u16, height: u16, fram
     );
 }
 
+/// One diff scene: start from the synthetic screen, apply `mutate`
+/// before each of `frames` frames, and report payload bytes plus
+/// encode/decode fps. JPEG full frames of the same mutated frames
+/// are measured alongside for a same-scene comparison.
+fn diff_bench(
+    scene: &str,
+    width: u16,
+    height: u16,
+    frames: usize,
+    mutate: fn(&mut [u8], u16, u16, u32),
+) {
+    let mut rgb = synthetic_screen(width, height);
+    let mut encoder = DiffEncoder::new();
+    let mut payloads: Vec<Vec<u8>> = Vec::new();
+    let mut jpeg_total = 0usize;
+    let start = Instant::now();
+    for seq in 0..frames as u32 {
+        if seq > 0 {
+            mutate(&mut rgb, width, height, seq);
+        }
+        let encoded = encoder.encode(seq, width, height, &rgb, false).unwrap();
+        encoder.commit(&encoded, rgb.clone());
+        payloads.push(encoded.payload);
+    }
+    let encode_secs = start.elapsed().as_secs_f64();
+    // Same frames as JPEG full frames (size only; timing above is
+    // diff-only, the JPEG encode fps is the frame_bench row).
+    let mut rgb = synthetic_screen(width, height);
+    for seq in 0..frames as u32 {
+        if seq > 0 {
+            mutate(&mut rgb, width, height, seq);
+        }
+        jpeg_total += encode_frame(DesktopFormat::Jpeg, 70, width, height, &rgb)
+            .unwrap()
+            .len();
+    }
+    let mut decoder = DiffDecoder::new();
+    let start = Instant::now();
+    for (seq, payload) in payloads.iter().enumerate() {
+        decoder.apply(seq as u32, width, height, payload).unwrap();
+    }
+    let decode_secs = start.elapsed().as_secs_f64();
+    assert_eq!(
+        decoder.current_rgb().unwrap(),
+        rgb.as_slice(),
+        "diff reconstruction must be pixel-exact"
+    );
+    let total: usize = payloads.iter().map(|p| p.len()).sum();
+    let delta_avg = if frames > 1 {
+        (total - payloads[0].len()) as f64 / (frames - 1) as f64
+    } else {
+        0.0
+    };
+    println!(
+        "| desktop diff {} {}x{} | {:.1} fps encode | keyframe {} B | delta {:.1} B/frame avg | {:.1} fps decode | jpeg full {:.1} KiB/frame |",
+        scene,
+        width,
+        height,
+        frames as f64 / encode_secs,
+        payloads[0].len(),
+        delta_avg,
+        frames as f64 / decode_secs,
+        jpeg_total as f64 / frames as f64 / 1024.0
+    );
+}
+
+fn mutate_none(_rgb: &mut [u8], _w: u16, _h: u16, _seq: u32) {}
+
+/// Small change: one 640x24 text-line band rewrites each frame.
+fn mutate_small(rgb: &mut [u8], width: u16, _h: u16, seq: u32) {
+    let w = width as usize;
+    for y in 400..424usize {
+        for x in 300..940usize {
+            let i = (y * w + x) * 3;
+            let v = if (x / 8 + seq as usize).is_multiple_of(2) {
+                235
+            } else {
+                25
+            };
+            rgb[i] = v;
+            rgb[i + 1] = v;
+            rgb[i + 2] = v;
+        }
+    }
+}
+
+/// Large change: the right half of the screen is fresh noise
+/// (photo/video-like, the worst case for a lossless codec).
+fn mutate_large(rgb: &mut [u8], width: u16, height: u16, seq: u32) {
+    let (w, h) = (width as usize, height as usize);
+    let mut state = 0x9e37_79b9u32 ^ seq.wrapping_mul(0x85eb_ca6b);
+    for y in 0..h {
+        for x in w / 2..w {
+            let i = (y * w + x) * 3;
+            for c in 0..3 {
+                state ^= state << 13;
+                state ^= state >> 17;
+                state ^= state << 5;
+                rgb[i + c] = (state >> 24) as u8;
+            }
+        }
+    }
+}
+
 #[tokio::main]
 async fn main() {
     let quick = std::env::var_os("YQ_BENCH_QUICK").is_some();
@@ -293,6 +403,27 @@ async fn main() {
             .unwrap_or(0),
         if quick { ", QUICK mode" } else { "" }
     );
+
+    if std::env::var_os("YQ_BENCH_DIFF_ONLY").is_some() {
+        frame_bench(DesktopFormat::Jpeg, 70, 1920, 1080, jpeg_frames);
+        frame_bench(
+            DesktopFormat::Png,
+            80,
+            1920,
+            1080,
+            if quick { 2 } else { 5 },
+        );
+        diff_bench("static", 1920, 1080, jpeg_frames, mutate_none);
+        diff_bench("small-change", 1920, 1080, jpeg_frames, mutate_small);
+        diff_bench(
+            "large-change",
+            1920,
+            1080,
+            if quick { 3 } else { 10 },
+            mutate_large,
+        );
+        return;
+    }
 
     let dir: PathBuf = std::env::temp_dir().join(format!("yuanqi-bench-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
@@ -343,6 +474,16 @@ async fn main() {
         1920,
         1080,
         if quick { 2 } else { 5 },
+    );
+    // Diff scenes: first frame is the keyframe, the rest deltas.
+    diff_bench("static", 1920, 1080, jpeg_frames, mutate_none);
+    diff_bench("small-change", 1920, 1080, jpeg_frames, mutate_small);
+    diff_bench(
+        "large-change",
+        1920,
+        1080,
+        if quick { 3 } else { 10 },
+        mutate_large,
     );
 
     let _ = std::fs::remove_dir_all(&dir);

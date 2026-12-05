@@ -415,8 +415,8 @@ The client does not share its screen by default. To let an operator watch this m
 yuanqi-shenkong client --server YOUR-SERVER:7000 --token YOUR-SECRET-TOKEN \
   --name my-laptop --desktop
 # --desktop-fps N       采集帧率 1-30（默认 5） / capture rate 1-30 fps (default 5)
-# --desktop-quality N   JPEG 质量 1-100（默认 70） / JPEG quality 1-100 (default 70)
-# --desktop-format F    jpeg（默认）或 png / jpeg (default) or png
+# --desktop-quality N   JPEG 质量 1-100（默认 70，png/diff 不用） / JPEG quality 1-100 (default 70; ignored for png/diff)
+# --desktop-format F    diff（默认，无损差分）、jpeg 或 png / diff (default, lossless), jpeg or png
 ```
 
 Linux 上远程桌面需要 X11 与 libXtst（桌面系统一般自带；最小化系统可用 `apt install libxtst6`）。没有显示设备（无 X server、无 Xvfb）的机器上，客户端会拒绝桌面会话并说明原因。
@@ -452,7 +452,7 @@ enable_files = false      # 远程文件开关（默认 false） / remote file o
 desktop = true            # 是否共享屏幕（默认 false） / share the screen (default false)
 desktop_fps = 5
 desktop_quality = 70
-desktop_format = "jpeg"
+desktop_format = "diff"
 # tls_fingerprint = "SHA256:..."  # 可选 预期服务端指纹，精确匹配才连 / optional expected server fingerprint, exact match only
 # tls_known_hosts = "path/to/known_hosts.toml"  # 可选 pin保存文件 / optional pin store
 # tls_ca_cert = "path/to/ca.pem"  # 可选 自定义CA，严格校验不兜底 / optional custom CA, strict, no fallback
@@ -689,9 +689,9 @@ The file-access boundary, once more: listing, downloading, and uploading can onl
 
 ### 远程桌面（命令行）· Remote Desktop (CLI)
 
-前提：目标客户端启动时加了 `--desktop`（没开的客户端会拒绝会话并说明原因）。命令行操作端没有实时查看窗口：每一帧都是完整画面（不做差分），按顺序存成图片文件，供核查与调试；实时查看窗口在桌面端图形界面里。
+前提：目标客户端启动时加了 `--desktop`（没开的客户端会拒绝会话并说明原因）。命令行操作端没有实时查看窗口：帧按顺序存成图片文件，供核查与调试；实时查看窗口在桌面端图形界面里。默认格式是无损差分（`diff`）：只传变化的矩形区域，静态画面一帧只有 12 字节载荷，重建画面与原画面逐像素一致，存盘时重建为 PNG。首帧、重连、分辨率变化是关键帧，最多连续 300 帧增量强制一个关键帧；增量被丢弃或损坏时整帧丢弃、保留上一幅完整画面并请求关键帧，绝不存撕裂的画面。差分只在操作端请求且客户端主人也选了 `diff` 时启用；任一端选了全帧格式、或对端是旧版本，就自动回退全帧（主人选的格式优先），帧头标明实际格式。
 
-Prerequisite: the target client was started with `--desktop` (a client without it refuses the session with a reason). The CLI operator has no live viewer window: every frame is a full frame (no diffing), saved in order as image files for verification and debugging; the live viewer is in the desktop GUI.
+Prerequisite: the target client was started with `--desktop` (a client without it refuses the session with a reason). The CLI operator has no live viewer window: frames are saved in order as image files for verification and debugging; the live viewer is in the desktop GUI. The default format is lossless diff (`diff`): only changed rectangles are sent — a static screen is a 12-byte payload per frame — reconstruction is pixel-exact, and saved diff frames land as PNG. The first frame, a reconnect and a resolution change are keyframes, a keyframe is forced after at most 300 deltas, and a dropped or corrupted delta is discarded whole while the last complete picture is kept and a keyframe requested; a torn picture is never saved. Diff is used only when the operator requests it and the client owner also selected `diff`; if either end chose a full-frame format, or the peer is an older build, the session falls back to full frames (the owner's format wins), with the actual format stated in every frame header.
 
 ```sh
 yuanqi-shenkong desktop --server YOUR-SERVER:7000 --operator-token YOUR-OPERATOR-TOKEN \
@@ -703,13 +703,13 @@ yuanqi-shenkong desktop --server YOUR-SERVER:7000 --operator-token YOUR-OPERATOR
 # --out-dir DIR  帧保存目录（默认 desktop-frames）
 #                where frames land (default "desktop-frames")
 # --fps N        请求帧率 1-30（默认 5） / requested fps 1-30 (default 5)
-# --quality N    JPEG 质量 1-100（默认 70） / JPEG quality 1-100 (default 70)
-# --format F     jpeg（默认）或 png / jpeg (default) or png
+# --quality N    JPEG 质量 1-100（默认 70，png/diff 不用） / JPEG quality 1-100 (default 70; ignored for png/diff)
+# --format F     diff（默认，无损差分）、jpeg 或 png / diff (default, lossless), jpeg or png
 ```
 
-`--frames` 和 `--duration` 至少要有一个非零（两个都为 0 会报错）。帧文件按捕获顺序命名为 `frame-000000.jpg`、`frame-000001.jpg`……（png 格式则为 `.png`）。帧率与质量会被客户端钳制进合理范围（帧率 1-30，质量 1-100）；单帧超过 16 MiB 会被跳过，而不是拆断连接。PNG 是无损的但帧很大，大屏幕建议用 JPEG。
+`--frames` 和 `--duration` 至少要有一个非零（两个都为 0 会报错）。帧文件按捕获顺序命名为 `frame-000000.png`、`frame-000001.png`……（jpeg 格式则为 `.jpg`）。帧率与质量会被客户端钳制进合理范围（帧率 1-30，质量 1-100）；单帧超过 16 MiB 会被跳过，而不是拆断连接。`diff` 与 `png` 都是无损的；大面积噪声画面（视频、照片）无损差分可能比 JPEG 全帧更占带宽，这类场景显式选 `jpeg`（有损）。
 
-At least one of `--frames` / `--duration` must be non-zero (both zero is an error). Frame files are named `frame-000000.jpg`, `frame-000001.jpg`, ... in capture order (`.png` for PNG). FPS and quality are clamped by the client into sane ranges (fps 1-30, quality 1-100), and the effective value is the smaller of the client owner's setting and the operator's request — the operator cannot raise it past the owner's cap. A frame over 16 MiB is skipped instead of breaking the connection. PNG is lossless but frames are large; prefer JPEG for big screens.
+At least one of `--frames` / `--duration` must be non-zero (both zero is an error). Frame files are named `frame-000000.png`, `frame-000001.png`, ... in capture order (`.jpg` for JPEG). FPS and quality are clamped by the client into sane ranges (fps 1-30, quality 1-100), and the effective value is the smaller of the client owner's setting and the operator's request — the operator cannot raise it past the owner's cap. A frame over 16 MiB is skipped instead of breaking the connection. `diff` and `png` are lossless; large noisy areas (video, photos) can cost more lossless-diff bandwidth than JPEG full frames, so pick `jpeg` (lossy) explicitly for that workload.
 
 发输入事件用 `--input`（可重复，按顺序执行；第一帧到达后才发送）：
 
@@ -772,11 +772,11 @@ On first connection to a self-signed server, a modal shows the full fingerprint:
 
 - **Shell**：输入命令，在选中客户端上执行，输出和退出码直接显示在窗口里。选中客户端没开 `--enable-shell`（或图形界面里没勾 shell）时会显示拒绝原因。
 - **Files**：浏览选中客户端的文件（相对它的文件根目录），可以下载到本机、把本机文件上传上去。选中客户端没开 `--enable-files` 时会被拒绝并说明原因。上传下载同样做大小 + SHA-256 全程校验，先落临时文件、校验通过才改名，失败只删临时文件，不毁原有同名文件。
-- **Desktop**：实时看选中客户端的屏幕。点一下画面获得焦点后，鼠标点击和打字会发给远端。远端客户端必须用 `--desktop` 启动才分享屏幕；没开的会拒绝并说明原因。帧为 JPEG/PNG 全帧，默认 5 fps；大屏幕 PNG 帧可能很大，建议 JPEG。
+- **Desktop**：实时看选中客户端的屏幕。点一下画面获得焦点后，鼠标点击和打字会发给远端。远端客户端必须用 `--desktop` 启动才分享屏幕；没开的会拒绝并说明原因。帧默认无损差分（diff，只传变化区域），也可切 JPEG/PNG 全帧，默认 5 fps；大面积噪声画面可切 JPEG 省带宽。
 
 - **Shell**: type a command, run it on the selected client, and see the output and exit code right in the window. If the selected client has not enabled `--enable-shell` (or the shell checkbox in its GUI), the refusal reason is shown.
 - **Files**: browse the selected client's files (relative to its file root), download them here, or upload local files. If the selected client has not enabled `--enable-files`, requests are refused with a reason. Uploads and downloads are verified end to end (size + SHA-256) via a temp file renamed only after verification; a failed transfer deletes only the temp file and never destroys an existing file of the same name.
-- **Desktop**: watch the selected client's screen live. Click the picture to focus it, then mouse clicks and typing are sent to the remote machine. The remote client must have been started with `--desktop` to share; one without it refuses with a reason. Frames are full-frame JPEG/PNG at 5 fps by default; PNG frames of a big screen can be large, so prefer JPEG.
+- **Desktop**: watch the selected client's screen live. Click the picture to focus it, then mouse clicks and typing are sent to the remote machine. The remote client must have been started with `--desktop` to share; one without it refuses with a reason. Frames are lossless diff by default (changed rectangles only), switchable to full-frame JPEG/PNG, at 5 fps by default; switch to JPEG to save bandwidth on large noisy areas.
 
 ### 设置文件 · Settings File
 
@@ -803,7 +803,7 @@ files_enabled = false
 desktop_enabled = false
 desktop_fps = 5
 desktop_quality = 70
-desktop_format = "jpeg"
+desktop_format = "diff"
 shell = "auto"
 # tls_client_cert = "path/to/client-cert.pem" # mTLS客户端证书路径 / mTLS client certificate path
 # tls_client_key = "path/to/client-key.pem"   # mTLS客户端私钥路径 / mTLS client key path
@@ -853,7 +853,7 @@ The Connect screen has separate **client-token** and **operator-token** fields. 
 - **设备**：列出当前连在服务端上的客户端，点一台选中它，再一键进入终端、文件或桌面。
 - **终端**：在选中客户端上执行命令，可选 shell（`auto` / `sh` / `cmd` / `powershell`），stdout/stderr 流式显示，带退出码；目标未开启 shell 时明确显示拒绝原因。
 - **文件**：列选中客户端目录（相对其文件根目录），下载文件（大小 + SHA-256 校验），用系统文件选择器上传；目标未开启文件访问时明确拒绝。
-- **桌面**：看选中客户端的屏幕（对方须开启桌面共享）。全帧 JPEG/PNG；点按、拖动和输入框按键发送到远端。键位映射可切换 Linux X11 keysym / Windows 虚拟键码。
+- **桌面**：看选中客户端的屏幕（对方须开启桌面共享）。默认无损差分（Diff），可切 JPEG/PNG 全帧；点按、拖动和输入框按键发送到远端。键位映射可切换 Linux X11 keysym / Windows 虚拟键码。
 
 The Connect tab has a TLS card showing TLS status and the server certificate's full fingerprint, with an expected-fingerprint field (if set, it must match exactly) and a forget button next to the saved fingerprint. The card also holds the mTLS client certificate: when the server has mutual TLS on, tap "import client certificate (.p12)", pick the file in the system file picker, and enter its password (leave empty if it has none). Convert a PEM pair to .p12 on a computer first: `openssl pkcs12 -export -inkey client-key.pem -in client-cert.pem -out client.p12`. After import the private key lives only in the device system key store, non-exportable, and the file password is not stored; the card shows the certificate subject, fingerprint, and expiry, and after connecting whether the server verified it. "Clear client certificate" removes it at any time. The certificate is a second factor; the token is still required. Import uses the system file picker and needs no new permission. First connection to a self-signed server pops a confirmation dialog: compare the fingerprint character by character with the server's startup log and confirm only on an exact match; confirming stores the pin and reconnects with pin verification, and the token is sent only on that connection. A mismatch against the saved pin shows a warning that can only be closed — no "connect anyway"; after confirming a legitimate server certificate rotation, forget the old pin and reconnect to re-confirm. When system-CA and hostname verification both pass (a public-CA certificate), it connects automatically with no dialog; for a private-CA certificate, use the expected fingerprint or first-use pin confirmation. The tunnel client and operator share these TLS settings and pins; an old plaintext server cannot talk to the new app, nor the new app to an old server — upgrade together.
 
@@ -861,7 +861,7 @@ The Connect tab has a TLS card showing TLS status and the server certificate's f
 - **Devices**: list clients currently connected to the server, tap one to select it, then jump to Terminal, Files, or Desktop in one tap.
 - **Terminal**: run a command on the selected client with shell choice (`auto` / `sh` / `cmd` / `powershell`), streamed stdout/stderr, and exit code; a target without shell enabled shows the refusal reason.
 - **Files**: list a selected client's directory relative to its file root, download with size + SHA-256 verification, and upload through the system file picker; a target without file access enabled is refused explicitly.
-- **Desktop**: watch the selected client's screen (the target must enable desktop sharing). Full JPEG/PNG frames; tap, drag, and typed keys are sent remotely. The key map can switch between Linux X11 keysyms and Windows virtual-key codes.
+- **Desktop**: watch the selected client's screen (the target must enable desktop sharing). Lossless Diff by default, switchable to full JPEG/PNG frames; tap, drag, and typed keys are sent remotely. The key map can switch between Linux X11 keysyms and Windows virtual-key codes.
 
 ### 安卓权限 · Android Permissions
 
@@ -1007,7 +1007,7 @@ The limitations below are stated plainly:
 - **Windows 二进制只交叉编译、未实机运行。**CLI 和 GUI 都已编出（PE32+），但没有在真实 Windows 上跑过；Windows 远程桌面路径（GDI 抓屏、SendInput 注入）只编译未执行。
 - **安卓 APK 未发布、未真机验证。**应用源代码在 `android/` 里，界面与协议实现齐全，但还没有打包成 APK，也没有在真机或模拟器上运行过；安卓核心与 Rust 服务端的联调曾出现连接超时，原因未定位。
 - **图形界面两处未验证。**Desktop 页的键盘输入修过一个焦点 bug，但复测没有拿到确证；Files 页的上传文件选择框在某些环境下可能不弹出（下载也偶有失败）。上传/下载的后端校验逻辑本身是实现的。
-- **远程桌面是全帧传输。**不做差分编码，大屏幕、高帧率时带宽占用明显；帧率默认 5 fps 就是为此。慢速或丢包链路下没有专门优化。
+- **远程桌面差分是无损的。**静态与小变化画面带宽接近零，但大面积噪声画面（视频、照片）无损差分可能比 JPEG 全帧更占带宽；这类场景显式选 `jpeg`。慢速或丢包链路下靠关键帧请求与周期关键帧恢复，没有专门的抗丢包编码。
 - **命令行桌面没有实时窗口。**帧存成图片文件；实时查看用图形界面。
 - **单文件 100 MiB 上限，shell 输出 10 MiB 上限、默认 60 秒超时（最长 3600 秒）。**超了会被杀掉并说明原因；大文件、长命令请拆分或调参。
 - **文件权限不随传输保留。**上传/下载落盘的文件用默认权限，执行位等不保留；需要时在目标机器上自己 `chmod`。
@@ -1018,7 +1018,7 @@ The limitations below are stated plainly:
 - **Windows binaries are cross-compiled only, never run on real Windows.** Both CLI and GUI are built (PE32+), but neither has run on a real Windows machine; the Windows desktop path (GDI capture, SendInput injection) is compiled but never executed.
 - **No Android APK published, no on-device verification.** The app source is in `android/` with UI and protocol implemented, but it has not been packaged into an APK nor run on a real device or emulator; an earlier Kotlin-to-Rust-server interop test hit a connection timeout whose cause was not located.
 - **Two GUI flows are unverified.** Keyboard input into the Desktop tab had a focus bug fixed, but the retest produced no positive evidence; the Files tab upload file-picker may not pop up in some environments (downloads also failed occasionally). The verified-transfer backend itself is implemented.
-- **Remote desktop sends full frames.** No diff encoding, so big screens at high fps use noticeable bandwidth; the 5 fps default exists for this reason. Slow or lossy links have no special handling.
+- **Remote-desktop diff is lossless.** Static and small-change screens cost almost no bandwidth, but large noisy areas (video, photos) can cost more than JPEG full frames; pick `jpeg` explicitly there. Lossy links recover via keyframe requests and periodic keyframes; there is no dedicated loss-resilient coding.
 - **The CLI desktop has no live window.** Frames are saved as image files; use the GUI for live viewing.
 - **100 MiB per-file cap; shell output cap 10 MiB, 60-second default timeout (3600 maximum).** Past either, the run is killed with a reason; split big files and long commands, or tune the parameters.
 - **File permissions are not preserved across transfers.** Uploaded/downloaded files land with default permissions; the executable bit and friends do not travel. `chmod` on the target machine if needed.

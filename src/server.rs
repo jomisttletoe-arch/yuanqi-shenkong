@@ -1876,7 +1876,16 @@ async fn relay_to_operator(
 
     match &frame {
         Frame::DesktopFrame { .. } => {
-            entry.operator_tx.send_desktop(frame);
+            // Latest-frame mailbox towards the operator. An
+            // overwritten diff frame may be the base of the next
+            // delta, so ask the client for a keyframe (droppable;
+            // the client throttles and the operator also asks).
+            if entry.operator_tx.send_desktop(frame) {
+                let _ = session.tx.try_send_data(Frame::DesktopKeyframeRequest {
+                    session_id: wire_id,
+                    last_good_seq: 0,
+                });
+            }
         }
         Frame::ShellOutput { .. }
         | Frame::FileData { .. }
@@ -4331,6 +4340,27 @@ async fn run_operator_loop(
                         y,
                         key,
                         pressed,
+                    });
+                }
+            }
+            Frame::DesktopKeyframeRequest {
+                session_id,
+                last_good_seq,
+            } => {
+                let target = op_state
+                    .desktop_sessions
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get(&session_id)
+                    .cloned();
+                if let Some((session, wire_id)) = target {
+                    touch_pending(&session, PendingKind::Desktop, wire_id).await;
+                    // Droppable like input: the operator
+                    // re-requests while desynchronised and
+                    // keyframes also arrive periodically.
+                    let _ = session.tx.try_send_data(Frame::DesktopKeyframeRequest {
+                        session_id: wire_id,
+                        last_good_seq,
                     });
                 }
             }

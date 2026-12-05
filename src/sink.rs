@@ -92,14 +92,21 @@ impl Mailbox {
         }
     }
 
-    fn put(&self, session_id: u32, frame: Frame) {
-        self.frames
+    /// Returns true when an unsent frame for the session was
+    /// overwritten (dropped). Diff-frame producers use this to
+    /// request a keyframe, since the overwritten frame may be the
+    /// base of the next delta.
+    fn put(&self, session_id: u32, frame: Frame) -> bool {
+        let overwritten = self
+            .frames
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .insert(session_id, frame);
+            .insert(session_id, frame)
+            .is_some();
         // notify_one stores a permit when nobody is waiting yet, so
         // a frame put before the writer parks is not missed.
         self.notify.notify_one();
+        overwritten
     }
 
     fn clear(&self, session_id: u32) {
@@ -262,13 +269,17 @@ impl FrameSink {
     /// Queue a desktop frame in the latest-only mailbox for its
     /// session. Never blocks; an unsent older frame for the same
     /// session is overwritten. Non-DesktopFrame frames are ignored.
-    pub fn send_desktop(&self, frame: Frame) {
+    /// Returns true when an unsent frame was overwritten, so diff
+    /// producers can request a keyframe (the overwritten frame may
+    /// be the base of the next delta; see diff.rs).
+    pub fn send_desktop(&self, frame: Frame) -> bool {
         if self.close_state.is_closed() {
-            return;
+            return false;
         }
         if let Frame::DesktopFrame { session_id, .. } = frame {
-            self.mailbox.put(session_id, frame);
+            return self.mailbox.put(session_id, frame);
         }
+        false
     }
 
     /// Stop accepting new frames. The writer flushes already-queued
@@ -446,9 +457,12 @@ mod tests {
     #[test]
     fn desktop_mailbox_keeps_latest_only() {
         let (sink, _c, _d) = detached_sink();
-        sink.send_desktop(desktop_frame(7, 1));
-        sink.send_desktop(desktop_frame(7, 2));
-        sink.send_desktop(desktop_frame(8, 1));
+        assert!(!sink.send_desktop(desktop_frame(7, 1)));
+        assert!(
+            sink.send_desktop(desktop_frame(7, 2)),
+            "overwriting an unsent frame reports the drop"
+        );
+        assert!(!sink.send_desktop(desktop_frame(8, 1)));
         match sink.mailbox.take_one() {
             Some(Frame::DesktopFrame { session_id, seq, .. }) => {
                 assert_eq!((session_id, seq), (7, 2));

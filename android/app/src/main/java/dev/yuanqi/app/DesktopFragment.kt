@@ -1,9 +1,12 @@
 // 元启深空 (yuanqi-shenkong) — Android client: Desktop tab.
 //
 // Original code written for this project. Watches a connected client's
-// screen over the phase-3 desktop protocol (frame range 0x30-0x3F in
-// protocol.rs): DesktopStart, then full PNG/JPEG frames at the requested
-// rate, with mouse and keyboard events going back as DesktopInput.
+// screen over the desktop protocol (frame range 0x30-0x3F in
+// protocol.rs): DesktopStart, then lossless diff frames by default
+// (only changed rectangles; full PNG/JPEG when either end chose
+// them) at the requested rate, with mouse and keyboard events
+// going back as DesktopInput. Diff reconstruction lives in
+// DiffDecoder; a discarded delta keeps the last good frame up.
 //
 // Touch on the picture is the mouse: tap is a left click, dragging
 // moves the pointer. The type box sends key presses; the key-map toggle
@@ -16,6 +19,7 @@
 
 package dev.yuanqi.app
 
+import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.os.Bundle
 import android.view.LayoutInflater
@@ -25,6 +29,7 @@ import android.view.ViewGroup
 import android.widget.ArrayAdapter
 import androidx.fragment.app.Fragment
 import dev.yuanqi.app.databinding.FragmentDesktopBinding
+import dev.yuanqi.core.DESKTOP_FORMAT_DIFF
 import dev.yuanqi.core.DESKTOP_FORMAT_JPEG
 import dev.yuanqi.core.DESKTOP_FORMAT_PNG
 import dev.yuanqi.core.DESKTOP_INPUT_KEY
@@ -55,7 +60,7 @@ class DesktopFragment : Fragment() {
     }
 
     override fun onViewCreated(view: View, savedInstanceState: Bundle?) {
-        binding.spinnerFormat.adapter = spinnerAdapter(listOf("JPEG", "PNG"))
+        binding.spinnerFormat.adapter = spinnerAdapter(listOf("Diff (lossless)", "JPEG", "PNG"))
         binding.spinnerKeymap.adapter = spinnerAdapter(listOf("X11 (Linux)", "Windows"))
         binding.buttonStart.setOnClickListener { startDesktop() }
         binding.buttonStop.setOnClickListener { stopDesktop("已停止观看") }
@@ -107,10 +112,10 @@ class DesktopFragment : Fragment() {
         }
         val fps = binding.editFps.text.toString().toIntOrNull()?.coerceIn(1, 30) ?: 5
         val quality = binding.editQuality.text.toString().toIntOrNull()?.coerceIn(1, 100) ?: 70
-        val format = if (binding.spinnerFormat.selectedItem.toString() == "PNG") {
-            DESKTOP_FORMAT_PNG
-        } else {
-            DESKTOP_FORMAT_JPEG
+        val format = when (binding.spinnerFormat.selectedItem.toString()) {
+            "PNG" -> DESKTOP_FORMAT_PNG
+            "JPEG" -> DESKTOP_FORMAT_JPEG
+            else -> DESKTOP_FORMAT_DIFF
         }
         showError(null)
         binding.textStatus.text = "正在启动桌面会话…"
@@ -138,6 +143,30 @@ class DesktopFragment : Fragment() {
                         override fun onFrame(seq: Int, width: Int, height: Int, format: Int, data: ByteArray) {
                             val bitmap = BitmapFactory.decodeByteArray(data, 0, data.size)
                                 ?: return
+                            showBitmap(bitmap, width, height)
+                        }
+
+                        override fun onRgbFrame(seq: Int, width: Int, height: Int, rgb: ByteArray) {
+                            // Reconstructed diff frame: packed
+                            // RGB24 -> ARGB bitmap, off the UI
+                            // thread like the PNG/JPEG decode.
+                            if (rgb.size < width * height * 3) return
+                            val pixels = IntArray(width * height)
+                            var src = 0
+                            for (i in pixels.indices) {
+                                val r = rgb[src].toInt() and 0xFF
+                                val g = rgb[src + 1].toInt() and 0xFF
+                                val b = rgb[src + 2].toInt() and 0xFF
+                                pixels[i] = (0xFF shl 24) or (r shl 16) or (g shl 8) or b
+                                src += 3
+                            }
+                            val bitmap = Bitmap.createBitmap(
+                                pixels, width, height, Bitmap.Config.ARGB_8888
+                            )
+                            showBitmap(bitmap, width, height)
+                        }
+
+                        private fun showBitmap(bitmap: Bitmap, width: Int, height: Int) {
                             frameWidth = width
                             frameHeight = height
                             activity().runOnUiThread {

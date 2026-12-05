@@ -223,10 +223,14 @@ enum Command {
         /// Desktop capture rate in frames per second (1-30, default 5).
         #[arg(long)]
         desktop_fps: Option<u8>,
-        /// Desktop JPEG quality 1-100 (default 70; ignored for PNG).
+        /// Desktop JPEG quality 1-100 (default 70; ignored for
+        /// png/diff, which are lossless).
         #[arg(long)]
         desktop_quality: Option<u8>,
-        /// Desktop frame format: jpeg or png (default jpeg).
+        /// Desktop frame format: diff (lossless differential,
+        /// default), jpeg (lossy full frames) or png (lossless
+        /// full frames). Diff is used only when the operator also
+        /// requests it; otherwise full frames are sent.
         #[arg(long)]
         desktop_format: Option<String>,
         /// Serve remote shell requests from operators. Off by
@@ -351,11 +355,15 @@ enum Command {
         /// Frames per second to request (1-30, default 5).
         #[arg(long, default_value_t = 5)]
         fps: u8,
-        /// JPEG quality 1-100 (default 70; ignored for PNG).
+        /// JPEG quality 1-100 (default 70; ignored for png/diff,
+        /// which are lossless).
         #[arg(long, default_value_t = 70)]
         quality: u8,
-        /// Frame format to request: jpeg or png (default jpeg).
-        #[arg(long, default_value = "jpeg")]
+        /// Frame format to request: diff (lossless differential,
+        /// default), jpeg or png. A client whose owner chose a
+        /// full-frame format (or an older client) answers with
+        /// full frames instead; saved diff frames land as PNG.
+        #[arg(long, default_value = "diff")]
         format: String,
         /// How many frames to save, then stop (0 = no frame limit).
         #[arg(long, default_value_t = 10)]
@@ -799,9 +807,9 @@ async fn main() -> Result<()> {
                     .unwrap_or(70);
                 let fmt = desktop_format
                     .or_else(|| cli_cfg.and_then(|c| c.desktop_format.clone()))
-                    .unwrap_or_else(|| "jpeg".to_string());
+                    .unwrap_or_else(|| "diff".to_string());
                 let format = desktop::DesktopFormat::parse(&fmt).ok_or_else(|| {
-                    anyhow::anyhow!("bad --desktop-format {:?}: use jpeg or png", fmt)
+                    anyhow::anyhow!("bad --desktop-format {:?}: use diff, jpeg or png", fmt)
                 })?;
                 Some(desktop::DesktopConfig::new(fps, quality, format))
             } else {
@@ -942,8 +950,9 @@ async fn main() -> Result<()> {
         } => {
             let (server, token, tls_options) =
                 operator_auth(&file_cfg, server, operator_token, &tls_args)?;
-            let format = desktop::DesktopFormat::parse(&format)
-                .ok_or_else(|| anyhow::anyhow!("bad --format {:?}: use jpeg or png", format))?;
+            let format = desktop::DesktopFormat::parse(&format).ok_or_else(|| {
+                anyhow::anyhow!("bad --format {:?}: use diff, jpeg or png", format)
+            })?;
             let saved = operator::run_desktop(
                 &server,
                 &token,

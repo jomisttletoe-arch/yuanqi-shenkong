@@ -59,6 +59,8 @@ const val FRAME_DESKTOP_START_ACK = 0x31
 const val FRAME_DESKTOP_FRAME = 0x32
 const val FRAME_DESKTOP_INPUT = 0x33
 const val FRAME_DESKTOP_STOP = 0x34
+/** Operator -> client: diff decoder lost sync; next frame a keyframe. */
+const val FRAME_DESKTOP_KEYFRAME_REQUEST = 0x35
 const val FRAME_REGISTER_UDP_FORWARD = 0x40
 const val FRAME_UDP_FORWARD_ACK = 0x41
 const val FRAME_UDP_PACKET = 0x42
@@ -85,9 +87,10 @@ enum class ForwardKind(val wire: Int) {
     }
 }
 
-/** Desktop frame image format byte: 0 = PNG, 1 = JPEG. */
+/** Desktop frame format byte: 0 = PNG, 1 = JPEG, 2 = lossless diff. */
 const val DESKTOP_FORMAT_PNG = 0
 const val DESKTOP_FORMAT_JPEG = 1
+const val DESKTOP_FORMAT_DIFF = 2
 
 /** Desktop input event kinds. */
 const val DESKTOP_INPUT_MOUSE_MOVE = 0
@@ -149,6 +152,7 @@ sealed class Frame {
     data class DesktopFrame(val sessionId: Int, val seq: Int, val width: Int, val height: Int, val format: Int, val data: ByteArray) : Frame()
     data class DesktopInput(val sessionId: Int, val kind: Int, val x: Int, val y: Int, val key: Int, val pressed: Int) : Frame()
     data class DesktopStop(val sessionId: Int) : Frame()
+    data class DesktopKeyframeRequest(val sessionId: Int, val lastGoodSeq: Int) : Frame()
     data class RegisterUdpForward(val remotePort: Int, val localHost: String, val localPort: Int) : Frame()
     data class UdpForwardAck(val remotePort: Int, val ok: Boolean, val message: String) : Frame()
     /** One UDP datagram for [sessionId] on the forward [remotePort]. */
@@ -358,6 +362,11 @@ object FrameCodec {
                 out.u8(FRAME_DESKTOP_STOP)
                 out.u32(frame.sessionId)
             }
+            is Frame.DesktopKeyframeRequest -> {
+                out.u8(FRAME_DESKTOP_KEYFRAME_REQUEST)
+                out.u32(frame.sessionId)
+                out.u32(frame.lastGoodSeq)
+            }
             is Frame.RegisterUdpForward -> {
                 out.u8(FRAME_REGISTER_UDP_FORWARD)
                 out.u16(frame.remotePort)
@@ -551,6 +560,14 @@ object FrameCodec {
             }
             FRAME_DESKTOP_INPUT -> Frame.DesktopInput(r.u32(), r.u8(), r.u16(), r.u16(), r.u32(), r.u8())
             FRAME_DESKTOP_STOP -> Frame.DesktopStop(r.u32())
+            FRAME_DESKTOP_KEYFRAME_REQUEST -> {
+                val sessionId = r.u32()
+                val lastGoodSeq = r.u32()
+                if (r.restBytes().isNotEmpty()) {
+                    throw IOException("trailing bytes in DesktopKeyframeRequest frame")
+                }
+                Frame.DesktopKeyframeRequest(sessionId, lastGoodSeq)
+            }
             FRAME_REGISTER_UDP_FORWARD -> {
                 val remotePort = r.u16()
                 val localPort = r.u16()

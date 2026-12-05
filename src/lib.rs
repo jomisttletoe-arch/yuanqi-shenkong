@@ -10,6 +10,7 @@ pub mod client;
 pub mod config;
 pub mod dashboard;
 pub mod desktop;
+pub mod diff;
 pub mod operator;
 pub mod protocol;
 pub mod ratelimit;

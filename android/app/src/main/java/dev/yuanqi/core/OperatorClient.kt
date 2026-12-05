@@ -65,8 +65,15 @@ class OperatorClient(
     interface DesktopListener {
         /** The client answered DesktopStart. */
         fun onAck(ok: Boolean, message: String, width: Int, height: Int)
-        /** One screen frame; [format] is 0 (PNG) or 1 (JPEG). */
+        /** One full screen frame; [format] is 0 (PNG) or 1 (JPEG). */
         fun onFrame(seq: Int, width: Int, height: Int, format: Int, data: ByteArray)
+        /**
+         * One reconstructed diff frame as packed RGB24 pixels
+         * (format 2, lossless; see DiffDecoder). A discarded
+         * delta never reaches here: the last good frame stays up
+         * and a keyframe is requested instead.
+         */
+        fun onRgbFrame(seq: Int, width: Int, height: Int, rgb: ByteArray) {}
     }
 
     /** Frame-byte counters for the traffic graph (decrypted, headers included). */
@@ -112,6 +119,9 @@ class OperatorClient(
 
     /** Last desktop frame seq shown, by session id (stale frames are skipped). */
     private val desktopLastSeq = ConcurrentHashMap<Int, Long>()
+
+    /** Diff reconstruction state, by session id. */
+    private val desktopDiffDecoders = ConcurrentHashMap<Int, DiffDecoder>()
 
     /** True while the operator connection is up. */
     fun isConnected(): Boolean = socket?.isConnected == true && socket?.isClosed == false
@@ -411,8 +421,10 @@ class OperatorClient(
     /**
      * Start watching client [clientId]'s screen. Returns the session id.
      * Frames arrive on [listener] until [stopDesktop] is called or the
-     * session ends. [fps] 1-30, [quality] 1-100 (JPEG), [format] 0 (PNG)
-     * or 1 (JPEG).
+     * session ends. [fps] 1-30, [quality] 1-100 (JPEG), [format] 2
+     * (lossless diff, default choice), 0 (PNG) or 1 (JPEG). Diff is
+     * used only when the client owner also selected it; otherwise
+     * full frames arrive on [DesktopListener.onFrame] instead.
      */
     @Throws(IOException::class)
     fun startDesktop(
@@ -426,11 +438,13 @@ class OperatorClient(
         val sessionId = nextId.getAndIncrement()
         desktopListeners[sessionId] = listener
         desktopLastSeq[sessionId] = -1L
+        desktopDiffDecoders[sessionId] = DiffDecoder()
         try {
             send(Frame.DesktopStart(sessionId, clientId, fps, quality, format))
         } catch (e: IOException) {
             desktopListeners.remove(sessionId)
             desktopLastSeq.remove(sessionId)
+            desktopDiffDecoders.remove(sessionId)
             throw e
         }
         return sessionId
@@ -447,6 +461,7 @@ class OperatorClient(
     fun stopDesktop(sessionId: Int) {
         desktopListeners.remove(sessionId)
         desktopLastSeq.remove(sessionId)
+        desktopDiffDecoders.remove(sessionId)
         try {
             send(Frame.DesktopStop(sessionId))
         } catch (ignored: IOException) {
@@ -508,10 +523,48 @@ class OperatorClient(
                 if (!frame.ok) {
                     desktopListeners.remove(frame.sessionId)
                     desktopLastSeq.remove(frame.sessionId)
+                    desktopDiffDecoders.remove(frame.sessionId)
                 }
             }
             is Frame.DesktopFrame -> {
                 val listener = desktopListeners[frame.sessionId] ?: return
+                if (frame.format == DESKTOP_FORMAT_DIFF) {
+                    // Diff frames are judged by the decoder (base
+                    // seq + CRC), not the stale-seq check: a
+                    // discarded delta keeps the last good picture
+                    // up and asks the client for a keyframe.
+                    val decoder = desktopDiffDecoders.getOrPut(frame.sessionId) {
+                        DiffDecoder()
+                    }
+                    try {
+                        decoder.apply(frame.seq, frame.width, frame.height, frame.data)
+                        desktopLastSeq[frame.sessionId] =
+                            frame.seq.toLong() and 0xFFFFFFFFL
+                        val rgb = decoder.currentRgb()
+                        if (rgb != null) {
+                            listener.onRgbFrame(
+                                frame.seq, frame.width, frame.height, rgb.copyOf()
+                            )
+                        }
+                    } catch (e: DiffError.Stale) {
+                        // Older keyframe; ignore silently.
+                    } catch (e: DiffError) {
+                        if (decoder.shouldRequestKeyframe()) {
+                            try {
+                                send(
+                                    Frame.DesktopKeyframeRequest(
+                                        frame.sessionId, decoder.currentSeq() ?: 0
+                                    )
+                                )
+                            } catch (ignored: IOException) {
+                            }
+                        }
+                    }
+                    return
+                }
+                // Full-frame mode (incl. fallback from a client
+                // that does not do diff): diff state is moot.
+                desktopDiffDecoders[frame.sessionId]?.reset()
                 // Skip a frame whose seq is older than the last one shown
                 // (seq wraps at u32::MAX; unsigned compare handles it).
                 val last = desktopLastSeq[frame.sessionId] ?: -1L
@@ -527,6 +580,7 @@ class OperatorClient(
             is Frame.DesktopStop -> {
                 desktopListeners.remove(frame.sessionId)
                 desktopLastSeq.remove(frame.sessionId)
+                desktopDiffDecoders.remove(frame.sessionId)
             }
             else -> { /* tunnel-only or unknown frame; ignore */ }
         }

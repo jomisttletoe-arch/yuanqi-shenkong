@@ -131,7 +131,8 @@ pub enum SessionEvent {
     },
     /// The client refused to share its screen.
     DesktopFailed { session_id: u32, message: String },
-    /// One encoded screen frame (JPEG or PNG bytes, see `format`).
+    /// One encoded screen frame (`format`: 0 = PNG, 1 = JPEG,
+    /// 2 = lossless diff payload, see diff.rs).
     DesktopFrame {
         session_id: u32,
         seq: u32,
@@ -186,6 +187,10 @@ enum SessionCmd {
     },
     DesktopStop {
         session_id: u32,
+    },
+    DesktopKeyframeRequest {
+        session_id: u32,
+        last_good_seq: u32,
     },
     CancelShell {
         session_id: u32,
@@ -412,6 +417,22 @@ impl OperatorSession {
     /// End a desktop session.
     pub fn stop_desktop(&self, session_id: u32) -> Result<()> {
         self.send(SessionCmd::DesktopStop { session_id })
+    }
+
+    /// Ask the client to make the next diff frame a keyframe
+    /// (the local decoder discarded a delta; see diff.rs).
+    /// `last_good_seq` is the newest frame held, for logging.
+    /// Droppable by design: callers throttle and re-ask while
+    /// desynchronised.
+    pub fn request_desktop_keyframe(
+        &self,
+        session_id: u32,
+        last_good_seq: u32,
+    ) -> Result<()> {
+        self.send(SessionCmd::DesktopKeyframeRequest {
+            session_id,
+            last_good_seq,
+        })
     }
 
     /// Stop tracking a shell run locally: further output is dropped
@@ -744,6 +765,19 @@ async fn dispatcher(
                             pending_desktop = None;
                         }
                         send_event(&event_tx, SessionEvent::DesktopStopped { session_id }).await;
+                    }
+                    SessionCmd::DesktopKeyframeRequest { session_id, last_good_seq } => {
+                        if desktop_sessions.contains_key(&session_id) {
+                            let frame = Frame::DesktopKeyframeRequest {
+                                session_id,
+                                last_good_seq,
+                            };
+                            let _ = timeout(
+                                Duration::from_millis(500),
+                                sink.send_control(frame),
+                            )
+                            .await;
+                        }
                     }
                     SessionCmd::CancelShell { session_id } => {
                         if shell_sessions.remove(&session_id).is_some() {

@@ -30,6 +30,7 @@ use tokio::sync::mpsc;
 use yuanqi_shenkong::client::{run_client_with_status, ClientEvent, ClientOptions};
 use yuanqi_shenkong::config::{validate_token, DomainForward, Forward};
 use yuanqi_shenkong::desktop::{DesktopConfig, DesktopFormat};
+use yuanqi_shenkong::diff::{DiffDecoder, DiffError};
 use yuanqi_shenkong::session::{connect_with_stats, OperatorSession, SessionEvent};
 use yuanqi_shenkong::stats::{TrafficCounters, TrafficSnapshot};
 use yuanqi_shenkong::tls::ClientTlsOptions;
@@ -363,7 +364,23 @@ pub fn spawn_backend() -> BackendHandle {
 }
 
 type ConnectResult = Result<(OperatorSession, mpsc::Receiver<SessionEvent>), String>;
-type DecodeResult = (u32, Result<(u32, u32, Vec<u8>), String>);
+/// One frame waiting for the decoder:
+/// (session, seq, width, height, format, data).
+type PendingFrame = (u32, u32, u16, u16, u8, Vec<u8>);
+
+/// What one decode produced. A discarded diff delta is not an
+/// error for the UI (the last good picture stays up); it only
+/// asks the backend to request a keyframe.
+enum DecodeOutcome {
+    Frame(u32, u32, Vec<u8>),
+    Skipped {
+        request_keyframe: bool,
+        last_good_seq: u32,
+    },
+    Error(String),
+}
+
+type DecodeResult = (u32, DecodeOutcome);
 
 struct Backend {
     event_tx: mpsc::Sender<BackendEvent>,
@@ -377,8 +394,12 @@ struct Backend {
     /// DesktopStarted); frames for any other id are dropped here
     /// so stale sessions never reach the decoder.
     desktop_session: Option<u32>,
-    /// Latest frame waiting for the decoder (replaced by newer).
-    pending_frame: Option<(u32, u8, Vec<u8>)>,
+    /// Frames waiting for the decoder. Full frames coalesce
+    /// latest-only; diff frames queue (bounded) because dropping
+    /// one breaks the delta chain and forces a keyframe.
+    pending_frames: std::collections::VecDeque<PendingFrame>,
+    /// Diff reconstruction state for the live desktop session.
+    diff_decoder: Arc<std::sync::Mutex<DiffDecoder>>,
     decode_task: Option<tokio::task::JoinHandle<DecodeResult>>,
     /// Latest decoded frame that did not fit the event channel yet.
     pending_decoded: Option<BackendEvent>,
@@ -414,9 +435,15 @@ impl Backend {
         if self.decode_task.is_some() {
             return;
         }
-        if let Some((session_id, format, data)) = self.pending_frame.take() {
+        if let Some((session_id, seq, width, height, format, data)) =
+            self.pending_frames.pop_front()
+        {
+            let decoder = self.diff_decoder.clone();
             self.decode_task = Some(tokio::task::spawn_blocking(move || {
-                (session_id, decode_frame(format, &data))
+                (
+                    session_id,
+                    decode_frame(seq, width, height, format, &data, &decoder),
+                )
             }));
         }
     }
@@ -424,7 +451,11 @@ impl Backend {
     fn clear_desktop(&mut self, session_id: Option<u32>) {
         if session_id.is_none() || self.desktop_session == session_id {
             self.desktop_session = None;
-            self.pending_frame = None;
+            self.pending_frames.clear();
+            self.diff_decoder
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .reset();
             // A decode already running finishes into the void: its
             // result is checked against desktop_session on arrival.
         }
@@ -468,7 +499,8 @@ async fn backend_main(
         client_stopping: false,
         client_ev_rx: None,
         desktop_session: None,
-        pending_frame: None,
+        pending_frames: std::collections::VecDeque::new(),
+        diff_decoder: Arc::new(std::sync::Mutex::new(DiffDecoder::new())),
         decode_task: None,
         pending_decoded: None,
         operator_stats: TrafficCounters::new(),
@@ -582,25 +614,49 @@ async fn backend_main(
                 if let Ok((session_id, result)) = done {
                     if be.desktop_session == Some(session_id) {
                         let ev = match result {
-                            Ok((width, height, rgb)) => BackendEvent::DesktopFrameDecoded {
-                                session_id,
-                                width,
-                                height,
-                                rgb,
-                            },
-                            Err(message) => BackendEvent::DesktopFrameError {
-                                session_id,
-                                message,
-                            },
-                        };
-                        // Latest-only: replace any unsent decoded
-                        // frame instead of queueing behind it.
-                        match be.event_tx.try_send(ev) {
-                            Ok(()) => {}
-                            Err(mpsc::error::TrySendError::Full(ev)) => {
-                                be.pending_decoded = Some(ev);
+                            DecodeOutcome::Frame(width, height, rgb) => {
+                                Some(BackendEvent::DesktopFrameDecoded {
+                                    session_id,
+                                    width,
+                                    height,
+                                    rgb,
+                                })
                             }
-                            Err(mpsc::error::TrySendError::Closed(_)) => break,
+                            DecodeOutcome::Skipped {
+                                request_keyframe,
+                                last_good_seq,
+                            } => {
+                                // Discarded delta: keep showing
+                                // the last good frame and ask the
+                                // client for a keyframe.
+                                if request_keyframe {
+                                    if let Some(sess) = &be.session {
+                                        let _ = sess.request_desktop_keyframe(
+                                            session_id,
+                                            last_good_seq,
+                                        );
+                                    }
+                                }
+                                None
+                            }
+                            DecodeOutcome::Error(message) => {
+                                Some(BackendEvent::DesktopFrameError {
+                                    session_id,
+                                    message,
+                                })
+                            }
+                        };
+                        if let Some(ev) = ev {
+                            // Latest-only: replace any unsent
+                            // decoded frame instead of queueing
+                            // behind it.
+                            match be.event_tx.try_send(ev) {
+                                Ok(()) => {}
+                                Err(mpsc::error::TrySendError::Full(ev)) => {
+                                    be.pending_decoded = Some(ev);
+                                }
+                                Err(mpsc::error::TrySendError::Closed(_)) => break,
+                            }
                         }
                     }
                 }
@@ -660,18 +716,41 @@ async fn handle_session_event(be: &mut Backend, ev: SessionEvent) {
     match ev {
         SessionEvent::DesktopFrame {
             session_id,
+            seq,
+            width,
+            height,
             format,
             data,
-            ..
         } => {
-            // Coalesce: only the newest frame is ever decoded.
             if be.desktop_session == Some(session_id) {
-                be.pending_frame = Some((session_id, format, data));
+                if format == DesktopFormat::Diff as u8 {
+                    // Diff frames queue in order (bounded): each
+                    // delta builds on the previous one. Overflow
+                    // drops the oldest, which desynchronises the
+                    // decoder and triggers a keyframe request —
+                    // bounded memory, never a torn picture.
+                    if be.pending_frames.len() >= 8 {
+                        be.pending_frames.pop_front();
+                    }
+                    be.pending_frames
+                        .push_back((session_id, seq, width, height, format, data));
+                } else {
+                    // Full frames coalesce: only the newest is
+                    // ever decoded.
+                    be.pending_frames.clear();
+                    be.pending_frames
+                        .push_back((session_id, seq, width, height, format, data));
+                }
                 be.kick_decoder();
             }
         }
         SessionEvent::DesktopStarted { session_id, .. } => {
             be.desktop_session = Some(session_id);
+            be.pending_frames.clear();
+            be.diff_decoder
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .reset();
             be.emit(BackendEvent::Session(ev)).await;
         }
         SessionEvent::DesktopStopped { session_id } => {
@@ -968,19 +1047,58 @@ where
     }
 }
 
-/// Decode one desktop frame (format byte: 0 = PNG, 1 = JPEG) to
-/// RGB8 with explicit limits (M16): the format byte is validated
-/// instead of sniffed, dimensions are capped at 8192, and decoder
-/// allocation at 64 MiB, so a hostile or broken client cannot make
-/// the GUI allocate gigabytes for a tiny compressed frame.
-fn decode_frame(format: u8, data: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
+/// Decode one desktop frame to RGB8. Format byte: 0 = PNG,
+/// 1 = JPEG (both full frames, explicit limits M16: validated
+/// instead of sniffed, dimensions capped at 8192, decoder
+/// allocation at 64 MiB), 2 = lossless diff payload reconstructed
+/// through `decoder` (pixel-exact; a discarded delta yields
+/// [`DecodeOutcome::Skipped`], never a torn picture).
+fn decode_frame(
+    seq: u32,
+    width: u16,
+    height: u16,
+    format: u8,
+    data: &[u8],
+    decoder: &std::sync::Mutex<DiffDecoder>,
+) -> DecodeOutcome {
+    if format == DesktopFormat::Diff as u8 {
+        let mut decoder = decoder.lock().unwrap_or_else(|e| e.into_inner());
+        return match decoder.apply(seq, width, height, data) {
+            Ok(_keyframe) => {
+                let rgb = decoder
+                    .current_rgb()
+                    .expect("applied frame is current")
+                    .to_vec();
+                DecodeOutcome::Frame(width as u32, height as u32, rgb)
+            }
+            Err(DiffError::Stale) => DecodeOutcome::Skipped {
+                request_keyframe: false,
+                last_good_seq: decoder.current_seq().unwrap_or(0),
+            },
+            Err(_) => DecodeOutcome::Skipped {
+                request_keyframe: decoder.should_request_keyframe(),
+                last_good_seq: decoder.current_seq().unwrap_or(0),
+            },
+        };
+    }
+    // Full-frame mode (including fallback from a client that does
+    // not do diff): any diff state is meaningless now.
+    decoder
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .reset();
     let image_format = match format {
         0 => image::ImageFormat::Png,
         1 => image::ImageFormat::Jpeg,
-        other => return Err(format!("unknown desktop frame format {}", other)),
+        other => {
+            return DecodeOutcome::Error(format!(
+                "unknown desktop frame format {}",
+                other
+            ))
+        }
     };
     if data.is_empty() {
-        return Err("empty desktop frame".to_string());
+        return DecodeOutcome::Error("empty desktop frame".to_string());
     }
     let mut reader = image::ImageReader::with_format(std::io::Cursor::new(data), image_format);
     let mut limits = image::Limits::default();
@@ -988,16 +1106,19 @@ fn decode_frame(format: u8, data: &[u8]) -> Result<(u32, u32, Vec<u8>), String> 
     limits.max_image_height = Some(8192);
     limits.max_alloc = Some(64 * 1024 * 1024);
     reader.limits(limits);
-    let img = reader.decode().map_err(|e| e.to_string())?;
+    let img = match reader.decode() {
+        Ok(img) => img,
+        Err(e) => return DecodeOutcome::Error(e.to_string()),
+    };
     let rgb = match img {
         image::DynamicImage::ImageRgb8(buf) => buf,
         other => other.to_rgb8(),
     };
     let (w, h) = rgb.dimensions();
     if w == 0 || h == 0 {
-        return Err("desktop frame has zero size".to_string());
+        return DecodeOutcome::Error("desktop frame has zero size".to_string());
     }
-    Ok((w, h, rgb.into_raw()))
+    DecodeOutcome::Frame(w, h, rgb.into_raw())
 }
 
 #[cfg(test)]
@@ -1006,9 +1127,56 @@ mod tests {
 
     #[test]
     fn decode_rejects_bad_format_byte_and_garbage() {
-        assert!(decode_frame(7, b"whatever").is_err());
-        assert!(decode_frame(1, b"not a jpeg").is_err());
-        assert!(decode_frame(0, b"").is_err());
+        let decoder = std::sync::Mutex::new(DiffDecoder::new());
+        assert!(matches!(
+            decode_frame(0, 8, 8, 7, b"whatever", &decoder),
+            DecodeOutcome::Error(_)
+        ));
+        assert!(matches!(
+            decode_frame(0, 8, 8, 1, b"not a jpeg", &decoder),
+            DecodeOutcome::Error(_)
+        ));
+        assert!(matches!(
+            decode_frame(0, 8, 8, 0, b"", &decoder),
+            DecodeOutcome::Error(_)
+        ));
+    }
+
+    #[test]
+    fn decode_diff_keyframe_delta_and_desync() {
+        use yuanqi_shenkong::diff::DiffEncoder;
+        let (w, h) = (64u16, 48u16);
+        let mut rgb = vec![0u8; w as usize * h as usize * 3];
+        for (i, byte) in rgb.iter_mut().enumerate() {
+            *byte = (i % 251) as u8;
+        }
+        let mut enc = DiffEncoder::new();
+        let key = enc.encode(0, w, h, &rgb, false).unwrap();
+        enc.commit(&key, rgb.clone());
+        rgb[0] = 255;
+        let delta = enc.encode(1, w, h, &rgb, false).unwrap();
+        enc.commit(&delta, rgb.clone());
+        let decoder = std::sync::Mutex::new(DiffDecoder::new());
+        // Delta before keyframe: skipped, keyframe requested.
+        match decode_frame(1, w, h, 2, &delta.payload, &decoder) {
+            DecodeOutcome::Skipped {
+                request_keyframe,
+                ..
+            } => assert!(request_keyframe),
+            _ => panic!("delta before keyframe must be skipped"),
+        }
+        match decode_frame(0, w, h, 2, &key.payload, &decoder) {
+            DecodeOutcome::Frame(fw, fh, pixels) => {
+                assert_eq!((fw, fh), (64, 48));
+                assert_eq!(pixels.len(), rgb.len());
+                assert_eq!(pixels[0], 0);
+            }
+            _ => panic!("keyframe must decode"),
+        }
+        match decode_frame(1, w, h, 2, &delta.payload, &decoder) {
+            DecodeOutcome::Frame(_, _, pixels) => assert_eq!(pixels, rgb),
+            _ => panic!("delta must reconstruct pixel-exact"),
+        }
     }
 
     #[test]
