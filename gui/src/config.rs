@@ -82,6 +82,15 @@ pub struct GuiConfig {
     /// also turn it on per session.
     #[serde(default)]
     pub clipboard_enabled: bool,
+    /// Opt in to P2P direct links from operators while this
+    /// machine runs as a client. Default off; the operator must
+    /// also opt in. Failure falls back to relay.
+    #[serde(default)]
+    pub p2p_client_enabled: bool,
+    /// Opt in to P2P direct links to clients while operating.
+    /// Default off; the client must also opt in.
+    #[serde(default)]
+    pub p2p_operator_enabled: bool,
     /// Desktop capture rate (1-30 fps) when sharing / viewing.
     #[serde(default = "default_desktop_fps")]
     pub desktop_fps: u8,
@@ -144,6 +153,8 @@ impl std::fmt::Debug for GuiConfig {
             .field("files_enabled", &self.files_enabled)
             .field("desktop_enabled", &self.desktop_enabled)
             .field("clipboard_enabled", &self.clipboard_enabled)
+            .field("p2p_client_enabled", &self.p2p_client_enabled)
+            .field("p2p_operator_enabled", &self.p2p_operator_enabled)
             .field("desktop_fps", &self.desktop_fps)
             .field("desktop_quality", &self.desktop_quality)
             .field("desktop_format", &self.desktop_format)
@@ -205,6 +216,8 @@ impl Default for GuiConfig {
             files_enabled: false,
             desktop_enabled: false,
             clipboard_enabled: false,
+            p2p_client_enabled: false,
+            p2p_operator_enabled: false,
             desktop_fps: default_desktop_fps(),
             desktop_quality: default_desktop_quality(),
             desktop_format: default_desktop_format(),
@@ -236,6 +249,8 @@ const KNOWN_KEYS: &[&str] = &[
     "files_enabled",
     "desktop_enabled",
     "clipboard_enabled",
+    "p2p_client_enabled",
+    "p2p_operator_enabled",
     "desktop_fps",
     "desktop_quality",
     "desktop_format",

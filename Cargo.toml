@@ -59,6 +59,11 @@ rcgen = { version = "0.14", default-features = false, features = ["pem", "ring",
 webpki-roots = "1"
 # OS config directory for the default known-hosts file.
 dirs = "6"
+# Direct-link (P2P) cryptography: ephemeral X25519 agreement,
+# HKDF-SHA256 key derivation and AES-256-GCM packet sealing.
+# ring is already in the tree via rustls/rcgen; this only makes
+# the dependency explicit. No new C code is introduced.
+ring = { version = "0.17", default-features = false, features = ["alloc", "std"] }
 
 [target.'cfg(unix)'.dependencies]
 # Process-group management for shell runs (setsid / killpg).

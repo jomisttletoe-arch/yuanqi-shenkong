@@ -1141,6 +1141,22 @@ fn pending_error_frame(
     }
 }
 
+/// One pending P2P signalling exchange. Created when an
+/// operator asks for a direct link, destroyed when the client's
+/// answer is forwarded or the TTL passes — the punch token is
+/// single-use by construction.
+struct P2pPending {
+    operator_id: u32,
+    operator_tx: FrameSink,
+    request_id: u32,
+    client_id: u32,
+    token: [u8; 32],
+    expires: Instant,
+}
+
+/// Pending P2P signalling cap per operator / per client.
+const MAX_P2P_PENDING: usize = 4;
+
 /// Registry of connected tunnel clients and claimed domains.
 struct Hub {
     clients: Mutex<HashMap<u32, Arc<Session>>>,
@@ -1148,6 +1164,8 @@ struct Hub {
     /// claimant wins; conflicts are rejected, never stolen. An
     /// entry is released when its owning session ends.
     domains: Mutex<HashMap<(ForwardKind, String), Arc<DomainEntry>>>,
+    /// Live P2P signalling exchanges by session id.
+    p2p_pending: Mutex<HashMap<[u8; 16], P2pPending>>,
     next_client_id: AtomicU32,
     next_operator_id: AtomicU32,
 }
@@ -1157,6 +1175,7 @@ impl Hub {
         Hub {
             clients: Mutex::new(HashMap::new()),
             domains: Mutex::new(HashMap::new()),
+            p2p_pending: Mutex::new(HashMap::new()),
             next_client_id: AtomicU32::new(1),
             next_operator_id: AtomicU32::new(1),
         }
@@ -1537,6 +1556,26 @@ pub async fn run_server(opts: ServerOptions) -> Result<()> {
         let live = state.live.read().await.clone();
         apply_gateways_and_dashboard(&state, &live).await?;
     }
+    // UDP reflector on the control port's UDP twin: P2P ends
+    // learn their server-observed address from it. Best effort —
+    // if the UDP port is taken or firewalled, candidates fall
+    // back to the observed-IP guess and punching may still work.
+    match crate::p2p::bind_reuse_udp_addr(opts.listen) {
+        Ok(socket) => {
+            tracing::info!(
+                "p2p udp reflector listening on udp/{}",
+                opts.listen.port()
+            );
+            tokio::spawn(crate::p2p::run_reflector(socket));
+        }
+        Err(e) => {
+            tracing::warn!(
+                "p2p udp reflector unavailable on udp/{}: {}",
+                opts.listen.port(),
+                e
+            );
+        }
+    }
     tracing::info!("server listening for TLS clients on {}", opts.listen);
     tracing::info!("forwarded ports will bind on {}", opts.bind_host);
     if state.credentials.has_operator() {
@@ -1566,6 +1605,12 @@ pub async fn run_server(opts: ServerOptions) -> Result<()> {
             loop {
                 tick.tick().await;
                 state.hub.sweep_pending_ttl().await;
+                state
+                    .hub
+                    .p2p_pending
+                    .lock()
+                    .await
+                    .retain(|_, p| p.expires > Instant::now());
                 state.auth_limiter.prune();
             }
         });
@@ -2578,6 +2623,74 @@ async fn run_tunnel_loop(
                     false,
                 )
                 .await;
+            }
+            Frame::P2pAnswer {
+                session_id,
+                ok,
+                public_key,
+                candidates,
+                message,
+                ..
+            } => {
+                // Forward the answer to the waiting operator and
+                // forget the session: the token is single-use,
+                // a replayed answer finds nothing here.
+                let pending = state.hub.p2p_pending.lock().await.remove(&session_id);
+                match pending {
+                    Some(p) if p.client_id == session.id && p.expires > Instant::now() => {
+                        let parsed = crate::p2p::parse_candidates(&candidates);
+                        let (ok, token, answer_candidates, message) = if ok && !parsed.is_empty() {
+                            (
+                                true,
+                                p.token,
+                                crate::p2p::format_candidates(
+                                    &crate::p2p::with_observed(&parsed, peer.ip()),
+                                ),
+                                message,
+                            )
+                        } else if ok {
+                            (
+                                false,
+                                [0u8; 32],
+                                Vec::new(),
+                                "client sent no usable p2p candidates".to_string(),
+                            )
+                        } else {
+                            (false, [0u8; 32], Vec::new(), message)
+                        };
+                        tracing::info!(
+                            "client {} p2p answer ok={} for operator {}",
+                            session.id,
+                            ok,
+                            p.operator_id
+                        );
+                        send_operator(
+                            &p.operator_tx,
+                            Frame::P2pAnswer {
+                                session_id,
+                                request_id: p.request_id,
+                                ok,
+                                token,
+                                public_key: if ok { public_key } else { [0u8; 32] },
+                                candidates: answer_candidates,
+                                message: trunc_msg(&message),
+                            },
+                        )
+                        .await;
+                    }
+                    Some(_) => {
+                        tracing::warn!(
+                            "client {} sent p2p answer for a session that is not theirs or expired; dropped",
+                            session.id
+                        );
+                    }
+                    None => {
+                        tracing::info!(
+                            "client {} sent p2p answer for unknown session; dropped (replay?)",
+                            session.id
+                        );
+                    }
+                }
             }
             Frame::Ping => {
                 let tx = session.tx.clone();
@@ -4718,6 +4831,113 @@ async fn run_operator_loop(
                         }),
                     )
                     .await;
+                }
+            }
+            Frame::P2pRequest {
+                request_id,
+                client_id,
+                public_key,
+                candidates,
+            } => {
+                // Signalling only: mint the one-time session +
+                // token, forward the offer, forget everything
+                // once the answer goes back. The data plane
+                // never touches the server.
+                let refuse = |message: &str| Frame::P2pAnswer {
+                    session_id: [0u8; 16],
+                    request_id,
+                    ok: false,
+                    token: [0u8; 32],
+                    public_key: [0u8; 32],
+                    candidates: Vec::new(),
+                    message: message.to_string(),
+                };
+                let parsed = crate::p2p::parse_candidates(&candidates);
+                match hub.get(client_id).await {
+                    None => {
+                        send_operator(
+                            &tx,
+                            refuse(&format!("no connected client with id {}", client_id)),
+                        )
+                        .await;
+                    }
+                    Some(_) if parsed.is_empty() => {
+                        send_operator(&tx, refuse("no usable p2p candidates")).await;
+                    }
+                    Some(session) => {
+                        let mut session_id = [0u8; 16];
+                        let mut token = [0u8; 32];
+                        let minted = crate::p2p::random_bytes(&mut session_id)
+                            .and_then(|_| crate::p2p::random_bytes(&mut token));
+                        if minted.is_err() {
+                            send_operator(&tx, refuse("server RNG unavailable")).await;
+                            continue;
+                        }
+                        let over_cap = {
+                            let mut pending = hub.p2p_pending.lock().await;
+                            pending.retain(|_, p| p.expires > Instant::now());
+                            let mine = pending
+                                .values()
+                                .filter(|p| p.operator_id == operator_id)
+                                .count();
+                            let theirs = pending
+                                .values()
+                                .filter(|p| p.client_id == client_id)
+                                .count();
+                            if mine >= MAX_P2P_PENDING || theirs >= MAX_P2P_PENDING {
+                                true
+                            } else {
+                                pending.insert(
+                                    session_id,
+                                    P2pPending {
+                                        operator_id,
+                                        operator_tx: tx.clone(),
+                                        request_id,
+                                        client_id,
+                                        token,
+                                        expires: Instant::now()
+                                            + Duration::from_secs(
+                                                crate::p2p::SIGNAL_TTL_SECS as u64,
+                                            ),
+                                    },
+                                );
+                                false
+                            }
+                        };
+                        if over_cap {
+                            send_operator(
+                                &tx,
+                                refuse("too many pending p2p requests"),
+                            )
+                            .await;
+                            continue;
+                        }
+                        let offer_candidates = crate::p2p::format_candidates(
+                            &crate::p2p::with_observed(&parsed, peer.ip()),
+                        );
+                        tracing::info!(
+                            "operator {} requests p2p direct link to client {}",
+                            peer,
+                            client_id
+                        );
+                        let sent = timeout(
+                            Duration::from_secs(5),
+                            session.tx.send_control(Frame::P2pOffer {
+                                session_id,
+                                token,
+                                ttl_secs: crate::p2p::SIGNAL_TTL_SECS,
+                                public_key,
+                                candidates: offer_candidates,
+                            }),
+                        )
+                        .await
+                        .map(|r| r.is_ok())
+                        .unwrap_or(false);
+                        if !sent {
+                            hub.p2p_pending.lock().await.remove(&session_id);
+                            send_operator(&tx, refuse("client unreachable")).await;
+                        }
+                    }
                 }
             }
             Frame::Ping => {

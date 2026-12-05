@@ -23,7 +23,7 @@ use crate::tls_ui::{
     trust_method_label, MismatchInfo, MismatchKind, Role, TrustPromptInfo, TRUST_PROMPT_TIMEOUT,
 };
 use crate::traffic::TrafficView;
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::mpsc as std_mpsc;
 use std::time::{Duration, Instant};
@@ -249,6 +249,12 @@ pub struct GuiApp {
     /// persisted) and its status line.
     clipboard_on: bool,
     clipboard_status: String,
+    /// Clients with a live P2P direct link: client_id -> peer
+    /// address. Absent = relay. Plus the latest status lines
+    /// for both roles (also pushed to the log column).
+    p2p_direct: HashMap<u32, String>,
+    p2p_status: String,
+    client_p2p_status: String,
     window_focused: bool,
     desktop_last_pos: Option<(u16, u16)>,
     desktop_last_move_sent: Option<Instant>,
@@ -356,6 +362,9 @@ impl GuiApp {
             desktop_monitor_status: String::new(),
             clipboard_on: false,
             clipboard_status: String::new(),
+            p2p_direct: HashMap::new(),
+            p2p_status: String::new(),
+            client_p2p_status: String::new(),
             window_focused: true,
             desktop_last_pos: None,
             desktop_last_move_sent: None,
@@ -662,6 +671,8 @@ impl GuiApp {
 
     fn reset_operator_state(&mut self, stop_remote: bool) {
         self.reset_target_state(stop_remote);
+        self.p2p_direct.clear();
+        self.p2p_status.clear();
         self.clients.clear();
         self.selected_client = None;
         self.last_refresh = None;
@@ -696,6 +707,7 @@ impl GuiApp {
         if self.send(BackendCmd::ConnectOperator {
             server: self.cfg.server.trim().to_string(),
             token,
+            p2p: self.cfg.p2p_operator_enabled,
             tls,
         }) {
             self.operator_state = OperatorState::Connecting {
@@ -850,6 +862,7 @@ impl GuiApp {
             enable_shell: self.cfg.shell_enabled,
             enable_files: self.cfg.files_enabled,
             clipboard_sync: self.cfg.clipboard_enabled,
+            p2p: self.cfg.p2p_client_enabled,
             tls,
         }) {
             self.client_state = ClientState::Starting;
@@ -2060,6 +2073,30 @@ impl GuiApp {
                     self.desktop_focused = false;
                 }
             }
+            SessionEvent::P2pState {
+                client_id,
+                direct,
+                peer,
+                message,
+            } => {
+                if direct {
+                    self.p2p_direct
+                        .insert(client_id, sanitize(&peer, 64));
+                    self.p2p_status = format!(
+                        "直连 direct: client {} via {}",
+                        client_id,
+                        sanitize(&peer, 64)
+                    );
+                } else {
+                    self.p2p_direct.remove(&client_id);
+                    self.p2p_status = format!(
+                        "中继 relay: client {} — {}",
+                        client_id,
+                        sanitize(&message, 512)
+                    );
+                }
+                self.push_log(format!("p2p: {}", self.p2p_status));
+            }
             SessionEvent::ClipboardSyncState { .. } | SessionEvent::ClipboardText { .. } => {
                 // Intercepted in the backend (engine + watcher
                 // live there); the UI only sees ClipboardStatus.
@@ -2256,6 +2293,18 @@ impl GuiApp {
                     sanitize(&message, 512)
                 );
                 self.push_log(self.client_status.clone());
+            }
+            ClientEvent::P2pState {
+                direct,
+                peer,
+                message,
+            } => {
+                self.client_p2p_status = if direct {
+                    format!("直连 direct: operator via {}", sanitize(&peer, 64))
+                } else {
+                    format!("中继 relay: {}", sanitize(&message, 512))
+                };
+                self.push_log(format!("p2p (client): {}", self.client_p2p_status));
             }
             ClientEvent::ForwardFailed {
                 remote_port,
@@ -2831,6 +2880,25 @@ impl GuiApp {
                 "两个 token 必须不同、各至少 32 字符。Operator token 留空时回退用 Client token（服务端已拆分凭证时会被拒绝）。",
             );
             ui.add_space(8.0);
+            let p2p_resp = ui.checkbox(
+                &mut self.cfg.p2p_operator_enabled,
+                "P2P直连 Direct link（--p2p，对方客户端也要开启；失败自动回退中继）",
+            );
+            if p2p_resp.changed() && self.operator_connected() {
+                let enabled = self.cfg.p2p_operator_enabled;
+                self.send(BackendCmd::SetP2p { enabled });
+            }
+            theme::hint(
+                ui,
+                "直连只走终端/文件/桌面/剪贴板，加密传输；对称NAT等环境可能打不通，会自动走中继。公网转发始终走中继。",
+            );
+            if !self.p2p_status.is_empty() {
+                ui.label(
+                    egui::RichText::new(&self.p2p_status)
+                        .weak()
+                        .small(),
+                );
+            }
             ui.horizontal(|ui| {
                 match self.operator_state {
                     OperatorState::Connected => {
@@ -2908,12 +2976,20 @@ impl GuiApp {
                     for i in range {
                         let c = &self.clients[i];
                         let selected = self.selected_client == Some(c.id);
+                        let route = if self.p2p_direct.contains_key(&c.id) {
+                            " [直连 direct]"
+                        } else if self.cfg.p2p_operator_enabled {
+                            " [中继 relay]"
+                        } else {
+                            ""
+                        };
                         let label = format!(
-                            "{} {}  (id {}, {})",
+                            "{} {}  (id {}, {}){}",
                             if selected { "●" } else { "○" },
                             sanitize(&c.name, 128),
                             c.id,
-                            sanitize(&c.peer, 64)
+                            sanitize(&c.peer, 64),
+                            route
                         );
                         let text = egui::RichText::new(label).color(if selected {
                             theme::CYAN
@@ -2978,6 +3054,17 @@ impl GuiApp {
                 &mut self.cfg.clipboard_enabled,
                 "剪贴板文本同步 Clipboard（--clipboard，对方也要开启）",
             );
+            ui.checkbox(
+                &mut self.cfg.p2p_client_enabled,
+                "P2P直连 Direct link（--p2p，操作端也要开启；失败自动回退中继）",
+            );
+            if !self.client_p2p_status.is_empty() {
+                ui.label(
+                    egui::RichText::new(&self.client_p2p_status)
+                        .weak()
+                        .small(),
+                );
+            }
             if self.cfg.shell_enabled
                 || self.cfg.files_enabled
                 || self.cfg.desktop_enabled

@@ -5,10 +5,10 @@
 A self-contained intranet penetration (tunnel) and remote control tool, written from scratch in Rust. One binary, no Cloudflare, no third-party tunnel service, no dependency on any existing tunnel program.
 
 > 出自微信公众号「元启深空」。
-> 由元启深空自研。第一阶段是穿透；第二阶段是远程控制（远程 shell + 文件访问）；第三阶段是远程桌面；隧道广度（UDP 转发、HTTP/HTTPS 域名路由、配置热重载、限速、仪表盘）也已完成。剪贴板文本双向同步也已加入（两端显式开启、默认关，见「剪贴板同步」）。客户端↔服务端、操作端↔服务端的所有控制连接默认走 TLS 1.2/1.3 加密，没有明文模式。
+> 由元启深空自研。第一阶段是穿透；第二阶段是远程控制（远程 shell + 文件访问）；第三阶段是远程桌面；隧道广度（UDP 转发、HTTP/HTTPS 域名路由、配置热重载、限速、仪表盘）也已完成。剪贴板文本双向同步也已加入（两端显式开启、默认关，见「剪贴板同步」）。P2P直连也已加入（操作端与客户端两端显式开启、默认关，UDP打洞失败自动回退中继，见「P2P直连」）。客户端↔服务端、操作端↔服务端的所有控制连接默认走 TLS 1.2/1.3 加密，没有明文模式。
 
 > From the WeChat Official Account 元启深空.
-> Developed in-house by Yuanqi Shenkong. Phase 1 is the tunnel; phase 2 is remote control (remote shell + file access); phase 3 is remote desktop; tunnel breadth (UDP forwarding, HTTP/HTTPS domain routing, config hot reload, rate limiting, dashboard) is done too. Bidirectional clipboard text sync is in as well (explicit opt-in at both ends, off by default; see "Clipboard Sync"). Every client↔server and operator↔server control connection uses TLS 1.2/1.3 by default; there is no plaintext mode.
+> Developed in-house by Yuanqi Shenkong. Phase 1 is the tunnel; phase 2 is remote control (remote shell + file access); phase 3 is remote desktop; tunnel breadth (UDP forwarding, HTTP/HTTPS domain routing, config hot reload, rate limiting, dashboard) is done too. Bidirectional clipboard text sync is in as well (explicit opt-in at both ends, off by default; see "Clipboard Sync"). P2P direct links are in too (explicit opt-in at both the operator and client ends, off by default, with automatic relay fallback when UDP hole punching fails; see "P2P Direct Link"). Every client↔server and operator↔server control connection uses TLS 1.2/1.3 by default; there is no plaintext mode.
 
 详细使用说明见 [USAGE.md](USAGE.md)（中英双语）：搭建、客户端、操作端、图形界面、安卓应用、安全说明与故障排查。
 
@@ -21,7 +21,7 @@ For the detailed usage guide, see [USAGE.md](USAGE.md) (Chinese + English): setu
 - 到达公网转发端口的每个连接，都会以编号流的形式复用在所属客户端的控制连接上；客户端拨通本地服务，双向转发字节。
 - 凭证是分开的：客户端用**客户端 token**（服务端 `--token`），操作端用**操作端 token**（服务端 `--operator-token`），两个 token 必须不同。角色由出示的是哪个 token 决定——拿客户端 token 以操作端身份连接会被拒绝，反之亦然。服务端没配置操作端 token 时，操作端一律连不上（安全默认）。控制连接断开后，客户端会按退避策略重连并重新注册转发。
 - **远程控制**走同一条控制连接：操作端（`shell` / `clients` / `ls` / `download` / `upload` / `desktop`）用操作端 token 连接服务端，按名称、id 或对端地址选中一台已连接的客户端，服务端把请求路由给该客户端并把应答传回。只有一台客户端在线时可以省略 `--client`；多于一台时必须显式写 `--client`，否则命令会报错并列出在线客户端。见下文。
-- 客户端的远程 shell、文件访问、远程桌面、剪贴板同步默认全部关闭，分别用 `--enable-shell`、`--enable-files`、`--desktop`、`--clipboard` 显式开启。没开启的功能被请求时，客户端会立即明确拒绝并说明原因，操作端不会干等。
+- 客户端的远程 shell、文件访问、远程桌面、剪贴板同步默认全部关闭，分别用 `--enable-shell`、`--enable-files`、`--desktop`、`--clipboard` 显式开启。没开启的功能被请求时，客户端会立即明确拒绝并说明原因，操作端不会干等。P2P直连同样默认关，操作端与客户端两端都要显式开启；未开启时不做信令、不开UDP打洞，行为与纯中继完全一致。
 - **控制连接一律 TLS**：客户端↔服务端、操作端↔服务端都走 TLS 1.2/1.3（支持时协商 ALPN `yuanqi-shenkong/2`，旧端用 `/1`），默认开启、没有明文模式也没有明文回退。**这是破坏性变更**：旧版明文客户端/操作端连不上新版服务端，新版也连不上旧版明文服务端，升级时所有端一起升。服务端身份靠证书指纹固定（pinning）或 CA 校验确认，token 仍然必填——TLS 负责加密和确认服务端身份，不替代 token。还可可选开启双向 TLS（mTLS，默认关）：服务端要求每台客户端/操作端出示客户端证书，作为 token 之外的第二重身份。细节见下文「TLS 与首次连接」。
 
 - **Server** runs on a machine with a public address. It listens for client control connections and exposes forwarded ports.
@@ -29,7 +29,7 @@ For the detailed usage guide, see [USAGE.md](USAGE.md) (Chinese + English): setu
 - Every connection that arrives on a public forwarded port is multiplexed over the owning client's control connection as a numbered stream; the client dials the local service and pipes bytes both ways.
 - Credentials are split: clients present the **client token** (server `--token`), operators present the **operator token** (server `--operator-token`), and the two must differ. The role is bound to which token matched — connecting as an operator with the client token is rejected, and vice versa. If the server has no operator token configured, operators cannot connect at all (the secure default). If the control connection drops, the client reconnects with backoff and re-registers its forwards.
 - **Remote control** rides the same control connection: an operator (`shell` / `clients` / `ls` / `download` / `upload` / `desktop`) connects to the server with the operator token, picks a connected client by name, id, or peer address, and the server routes the request to that client and relays the answer back. `--client` may be omitted only when exactly one client is connected; with more than one, it is required and the command otherwise fails listing the connected clients. See below.
-- Remote shell, file access, remote desktop, and clipboard sync on the client are all off by default and are opted into separately with `--enable-shell`, `--enable-files`, `--desktop`, and `--clipboard`. A request for a disabled feature is refused immediately with a reason; the operator never hangs waiting.
+- Remote shell, file access, remote desktop, and clipboard sync on the client are all off by default and are opted into separately with `--enable-shell`, `--enable-files`, `--desktop`, and `--clipboard`. A request for a disabled feature is refused immediately with a reason; the operator never hangs waiting. P2P direct links are likewise off by default and must be explicitly enabled at both the operator and client ends; while off there is no signalling and no UDP hole punching, and behaviour is exactly the relay-only behaviour.
 - **Control connections are always TLS**: client↔server and operator↔server both use TLS 1.2/1.3 (negotiating ALPN `yuanqi-shenkong/2` where supported, `/1` for older peers), on by default, with no plaintext mode and no plaintext fallback. **This is a breaking change**: old plaintext clients/operators cannot connect to a new server, and new peers cannot connect to an old plaintext server — upgrade every end together. The server's identity is confirmed by certificate-fingerprint pinning or CA verification, and the token is still required — TLS encrypts and authenticates the server; it does not replace the token. Mutual TLS (mTLS) can optionally be turned on (off by default): the server then requires every client/operator to present a client certificate as a second factor beside the token. See "TLS and First Connection" below.
 
 ## 快速开始 · Quick Start
@@ -470,6 +470,32 @@ yuanqi-shenkong client --server YOUR-SERVER:7000 --token YOUR-SECRET-TOKEN \
 
 Clipboards hold passwords. Enable sync only between operators and clients you trust, and turn it off when done. Logs and status lines record byte counts and reasons only, never clipboard text.
 
+## P2P直连 · P2P Direct Link
+
+P2P直连让**操作端与客户端之间**的远程控制帧尽量不绕服务端：远程 shell、文件列目录/下载/上传、远程桌面、显示器列表和剪贴板同步都可以走一条加密的UDP直连通道。两端都要显式开启，默认全关；任一端没开、打洞失败、超时或直连中途中断时，自动回退服务端中继。公网访客触发的TCP/UDP/域名转发始终走服务端中继，因为访客不是已认证的操作端，不能参与信令与身份绑定。安卓作为客户端时仍只提供shell/文件，桌面分享与剪贴板serving仍不支持；安卓作为操作端时，可以经直连访问支持桌面/剪贴板的Rust客户端。
+
+P2P direct links let remote-control frames **between an operator and a client** avoid the server when possible: remote shell, file list/download/upload, remote desktop, monitor listing, and clipboard sync can all ride one encrypted UDP direct channel. Both ends must explicitly opt in; everything is off by default. If either end has it off, hole punching fails or times out, or a direct link drops mid-session, traffic falls back to the server relay automatically. Public TCP/UDP/domain forwarding triggered by outside visitors always stays on the server relay, because a visitor is not an authenticated operator and cannot take part in signalling or identity binding. An Android client still serves only shell/files — desktop sharing and clipboard serving remain unsupported there — while Android as an operator can reach desktop/clipboard on a Rust client over a direct link.
+
+- **开启方式**：CLI客户端加`--p2p`，CLI操作端子命令（`shell` / `ls` / `download` / `upload` / `desktop`）加`--p2p`；配置文件写`[client] p2p = true`或`[operator] p2p = true`；桌面GUI在连接卡与「本机客户端」卡各有一个P2P开关；安卓应用有两个开关（本机客户端/操作端），随配置档案保存。客户端开关改动需要重启客户端，配置热重载不接受。GUI/安卓操作端开关可以实时开关，关掉会立即断开已有直连并回退中继。
+- **建链时机**：GUI、安卓与常驻操作会话在首次向某台客户端发远程控制请求时触发建链，触发的那次请求可能先走中继，链建好后的后续请求走直连。CLI一次性命令在发请求前先尝试建链，成功走直连，失败打印`[p2p] …; staying on relay`后照常走中继，不让命令失败。
+- **信令与加密**：信令复用已认证的TLS控制通道，服务端只交换候选地址并签发一次性、30秒有效、绑定会话的打洞令牌；两端再用临时X25519密钥协商，经HKDF-SHA256派生分方向的AES-256-GCM密钥。没有明文直连、没有降级，未通过验证的UDP包直接丢弃；服务端不掌握临时私钥或共享密钥，不能解密直连数据。令牌与会话只能用一次，重放会被拒绝。
+- **服务端UDP端口**：服务端会在控制端口的UDP twin上提供地址反射，帮助两端发现自己的公网映射地址。部署时请放行服务端控制端口的UDP（服务端在NAT后时也要转发同端口UDP）；不放行时只能靠服务端观察到的IP、局域网地址与loopback猜测，打洞成功率会下降。
+- **候选地址隐私**：开启P2P后，两端的候选IP地址会经服务端交换给对方。也就是说，服务端和对端能看到这些候选地址；介意暴露地址时不要开启。
+- **NAT限制**：锥形NAT、同一局域网和有公网地址的机器较容易打通；对称NAT、严格防火墙、运营商CGNAT、UDP被封，或只有IPv6可达时，大概率打不通并自动回退中继。候选地址目前只做IPv4。
+- **断链回退语义**：GUI/常驻会话与安卓操作端里，桌面与剪贴板会在直连断开后自动经中继按原会话重启；shell、文件列目录/下载/上传、显示器列表会明确失败并提示重跑，因为这些操作不能无损续传。CLI一次性命令建链失败回退中继，中途直连断开则报错重跑。
+- **状态标识**：GUI与安卓的客户端列表会显示`[直连 direct]`或`[中继 relay]`（操作端开关关闭时不显示中继标识），状态行与日志栏也会记录直连建立、回退中继与对端地址。
+- **旧版本与上限**：旧端会忽略不认识的P2P信令帧并保持连接，操作端等不到回应后保持中继；要直连，服务端、客户端、操作端都应升级。客户端开关关闭时会明确拒绝。每台客户端最多4条直连链路，服务端待处理信令每操作端/每客户端各最多4个。
+
+- **Turning it on**: add `--p2p` to the CLI client and to CLI operator subcommands (`shell` / `ls` / `download` / `upload` / `desktop`); set `p2p = true` under `[client]` or `[operator]` in the config file; use the two P2P switches in the desktop GUI (Connection card and This machine card); or use the two Android switches (this-device client / operator), saved per profile. Changing the client switch needs a client restart; config hot reload rejects it. The GUI/Android operator switch is live: turning it off drops existing direct links at once and falls back to relay.
+- **When the link is built**: the GUI, Android, and long-lived operator sessions start punching on the first remote-control request to a client; that triggering request may still ride the relay, and later requests use the direct link once it is up. One-shot CLI commands try to punch before sending the request; on success they go direct, on failure they print `[p2p] …; staying on relay` and proceed over the relay instead of failing the command.
+- **Signalling and encryption**: signalling reuses the authenticated TLS control channel. The server only exchanges candidate addresses and issues a one-time, 30-second, session-bound punch token; the two ends then run ephemeral X25519 key agreement and derive per-direction AES-256-GCM keys with HKDF-SHA256. There is no plaintext direct mode and no downgrade; UDP packets that fail verification are dropped. The server never holds the ephemeral private keys or the shared secret and cannot decrypt direct traffic. Tokens and sessions are single-use; replays are refused.
+- **Server UDP port**: the server also answers address-reflection probes on the UDP twin of its control port, helping each end learn its public mapped address. Allow UDP on the server control port when deploying (and forward the same UDP port if the server sits behind NAT); without it, punching can only guess from the server-observed IP, LAN addresses, and loopback, so success rates drop.
+- **Candidate-address privacy**: with P2P on, each end's candidate IP addresses are exchanged through the server to the other end. The server and the peer can therefore see those candidate addresses; leave P2P off if that exposure matters.
+- **NAT limits**: cone NAT, the same LAN, and machines with public addresses punch through most easily. Symmetric NAT, strict firewalls, carrier-grade NAT, blocked UDP, or IPv6-only reachability will usually fail and fall back to relay automatically. Candidates are IPv4-only for now.
+- **Drop/fallback semantics**: in the GUI, long-lived sessions, and the Android operator, desktop and clipboard restart automatically over the relay with the same session after a direct drop; shell, file list/download/upload, and monitor listing fail explicitly and must be run again, because they cannot resume losslessly. A one-shot CLI command falls back to relay if punching fails, and reports an error to re-run if the direct link drops mid-command.
+- **Status badges**: the GUI and Android client lists show `[直连 direct]` or `[中继 relay]` (no relay badge while the operator switch is off), and status lines and the log record direct-link establishment, relay fallback, and the peer address.
+- **Old peers and caps**: an old peer ignores unknown P2P signalling frames and stays connected; the operator keeps using the relay when no answer arrives. For direct links, upgrade server, client, and operator. A client with the switch off refuses explicitly. At most 4 direct links per client, and at most 4 pending signalling attempts per operator and per client on the server.
+
 ## 跨平台 · Cross-Platform
 
 | 平台 Platform | 状态 Status |
@@ -522,6 +548,7 @@ Inside the TLS connection, the control channel carries length-prefixed frames (`
 | `0x30-0x3F` | 远程桌面（屏幕、键盘、鼠标）/ remote desktop (screen, keyboard, mouse) | 3 |
 | `0x40-0x4F` | 隧道广度（UDP 转发、域名路由、转发注销）/ tunnel breadth (UDP forwards, domain routing, unregister) | 广度 breadth |
 | `0x50-0x5F` | 剪贴板文本同步（两端显式开启、默认关）/ clipboard text sync (opt-in at both ends, off by default) | 迭代 iteration |
+| `0x60-0x6F` | P2P直连信令（候选地址与一次性打洞令牌；数据面走加密UDP）/ P2P direct-link signalling (candidate addresses and one-time punch tokens; data rides encrypted UDP) | 迭代 iteration |
 | `0xF0-0xFF` | 保留 / reserved | — |
 
 转发流支持 TCP 半关闭：发送方关掉写端后仍能读到回复（HTTP/1.0 风格、管道式工具都靠这个），流在两个方向都结束后才关闭。
@@ -537,14 +564,14 @@ These limits are built in; the behaviour you may notice:
 - 鉴权失败按来源 IP 限速：失败响应会被延迟（指数退避，最长 30 秒），反复失败会触发该 IP 的临时封禁（10 分钟内失败 10 次，封 10 分钟）。token 写错时连接会越来越慢、然后暂时连不上——先核对 token，别反复重试。
 - 并发连接上限：服务端全局 1024 条、每个来源 IP 32 条，超出的连接会被拒绝。
 - 空闲超时：服务端 60 秒没收到任何帧就断开连接；客户端 45 秒没收到任何帧（包括 Pong）就结束会话并自动重连。正常连接有 20 秒一次的 Ping 保活，不会误断。
-- 每台客户端的资源上限：转发 64 条（TCP+UDP+域名合计）、并发流 512 条、并发 shell 8 个、并发文件传输 8 个、桌面会话 4 个、剪贴板同步会话 4 个；超出的请求会被拒绝并说明原因。待处理的操作请求 120 秒过期（剪贴板同步会话是长会话，不受此限，靠显式关闭或断线结束）。UDP 会话每条转发 256 个、每台客户端 1024 个，60 秒空闲回收，数据报上限 32 KiB、每会话每秒 1000 个。
+- 每台客户端的资源上限：转发 64 条（TCP+UDP+域名合计）、并发流 512 条、并发 shell 8 个、并发文件传输 8 个、桌面会话 4 个、剪贴板同步会话 4 个、P2P直连链路 4 条；服务端待处理P2P信令每操作端/每客户端各最多 4 个；超出的请求会被拒绝并说明原因。待处理的操作请求 120 秒过期（剪贴板同步会话是长会话，不受此限，靠显式关闭或断线结束）。UDP 会话每条转发 256 个、每台客户端 1024 个，60 秒空闲回收，数据报上限 32 KiB、每会话每秒 1000 个。
 - 背压：慢消费者不会让内存无限增长。转发/文件/shell 数据在队列满时暂停读取来源；中继路径队列满时关闭那一条流或传输并记日志，控制通道本身不受影响；桌面只保留最新一帧，旧帧直接丢弃。
 - 同名客户端重复连接时，新连接会顶掉旧会话（日志里有警告）；配了每客户端 token 时，名字与凭证绑定，冒充不了。
 
 - Auth failures are rate-limited per source IP: failure responses are delayed (exponential backoff, up to 30 seconds), and repeated failures trigger a temporary ban of that IP (10 failures within 10 minutes bans it for 10 minutes). With a wrong token, connects get slower and then stop working for a while — check the token instead of retrying.
 - Concurrent connection caps: 1024 globally on the server, 32 per source IP; connections beyond that are refused.
 - Idle timeouts: the server drops a connection after 60 seconds without any frame; the client ends the session and reconnects after 45 seconds without any frame (Pong included). Healthy connections are kept alive by a Ping every 20 seconds and are not dropped.
-- Per-client resource caps: 64 forwards (TCP+UDP+domains combined), 512 concurrent streams, 8 concurrent shell runs, 8 concurrent file transfers, 4 desktop sessions, 4 clipboard sync sessions; requests beyond a cap are refused with a reason. Pending operator requests expire after 120 seconds (clipboard sync sessions are long-lived and exempt; they end on explicit stop or disconnect). UDP sessions cap at 256 per forward and 1024 per client, reap after 60s idle, and allow 32 KiB per datagram at 1000 datagrams/second per session.
+- Per-client resource caps: 64 forwards (TCP+UDP+domains combined), 512 concurrent streams, 8 concurrent shell runs, 8 concurrent file transfers, 4 desktop sessions, 4 clipboard sync sessions, 4 P2P direct links; pending P2P signalling is capped at 4 per operator and 4 per client on the server; requests beyond a cap are refused with a reason. Pending operator requests expire after 120 seconds (clipboard sync sessions are long-lived and exempt; they end on explicit stop or disconnect). UDP sessions cap at 256 per forward and 1024 per client, reap after 60s idle, and allow 32 KiB per datagram at 1000 datagrams/second per session.
 - Backpressure: a slow consumer cannot grow memory without bound. Forward/file/shell producers pause reading their source when the queue is full; on relay paths a full queue closes that one stream or transfer and logs it, leaving the control channel unaffected; desktop keeps only the latest frame and drops stale ones.
 - If a client reconnects under a name that is already connected, the new connection replaces the old session (logged as a warning); with per-client tokens the name is bound to the credential and cannot be impersonated.
 
@@ -556,6 +583,7 @@ These limits are built in; the behaviour you may notice:
 - **TLS（已完成）：**所有控制连接 TLS 1.2/1.3，服务端自签名身份自动生成并持久化，客户端/操作端指纹 pinning 首次确认，支持 CA 证书与自定义 CA；无明文模式，旧版明文端不兼容（见「TLS 与首次连接」）。
 - **双向 TLS（已完成，可选默认关）：**服务端 `--tls-client-ca` 要求客户端证书，`cert` 子命令生成 CA 与每台机器的证书，证书与 token 双重要求（见「双向 TLS」）。
 - **剪贴板同步（已完成）：**文本双向同步，两端显式开启、默认关，64 KiB 上限、防回环，图形界面与安卓有开关（见「剪贴板同步」）。
+- **P2P直连（已完成）：**操作端与客户端UDP打洞直连远程控制帧，两端显式开启、默认关，临时X25519 + AES-256-GCM加密，失败自动回退中继；公网转发仍走中继（见「P2P直连」）。
 - **隧道广度（已完成）：**UDP 转发、HTTP/HTTPS 域名路由、配置热重载、令牌桶限速、只读仪表盘（见「隧道广度」）。新功能默认关或最小权限：网关与仪表盘默认不开，限速默认不限，域名须已鉴权客户端声明。
 
 - **Phase 1 (done):** TCP port forwarding, token auth, auto-reconnect, multiple forwards, concurrent connections.
@@ -564,6 +592,7 @@ These limits are built in; the behaviour you may notice:
 - **TLS (done):** TLS 1.2/1.3 on every control connection, a generated persistent self-signed server identity, fingerprint pinning with first-use confirmation on clients/operators, and support for CA-issued certificates and custom CAs; no plaintext mode, and old plaintext peers are incompatible (see "TLS and First Connection").
 - **Mutual TLS (done, optional, off by default):** server `--tls-client-ca` requires client certificates, the `cert` subcommand generates the CA and per-machine certificates, and certificate + token are both required (see "Mutual TLS").
 - **Clipboard sync (done):** bidirectional text sync, opt-in at both ends, off by default, 64 KiB cap, loop suppression, switches in the GUI and Android app (see "Clipboard Sync").
+- **P2P direct links (done):** UDP hole-punched direct remote-control frames between operator and client, opt-in at both ends, off by default, ephemeral X25519 + AES-256-GCM encryption, automatic relay fallback; public forwarding still relays (see "P2P Direct Link").
 - **Tunnel breadth (done):** UDP forwarding, HTTP/HTTPS domain routing, config hot reload, token-bucket rate limiting, and a read-only dashboard (see "Tunnel Breadth"). New surfaces are off or minimum-privilege by default: gateways and dashboard off, rate limits unlimited, domains claimable only by authenticated clients.
 
 ## 安全说明 · Security Notes
@@ -586,6 +615,9 @@ These limits are built in; the behaviour you may notice:
 - Prefer passing tokens via the environment (`YUANQI_TOKEN` / `YUANQI_OPERATOR_TOKEN`) or a config file rather than the command line (command-line arguments may be visible to other users on the same machine). On Unix, keep config files owner-only (`chmod 600`); the program warns if they are group- or world-readable. Never commit a real token, key, or server address to this repository.
 - Logs never contain tokens, shell command text, file contents, desktop frame contents, or clipboard text (clipboard activity logs byte counts only); client names and file names are sanitized of control characters before logging.
 - File access is confined to the client's file root, but the shell runs with the client's own privileges, with the file root as its working directory — only connect a client to a server you trust, and only hand the operator token to people you trust with those machines.
+
+- P2P直连默认关，两端都要显式开启；开启后候选IP地址会经服务端交换给对端，服务端与对端都能看到。直连数据用临时X25519协商出的AES-256-GCM密钥加密并验证，没有明文模式或降级，服务端不能解密；打洞令牌一次性、30秒有效并绑定会话。只在信任对端且接受地址暴露时开启；对称NAT等环境打不通时会自动回退中继，不会为了直连降低安全。
+- P2P direct links are off by default and must be explicitly enabled at both ends; once on, candidate IP addresses are exchanged through the server to the peer, so both the server and the peer can see them. Direct data is encrypted and authenticated with AES-256-GCM keys from ephemeral X25519 agreement, with no plaintext mode or downgrade, and the server cannot decrypt it; punch tokens are one-time, valid for 30 seconds, and bound to the session. Enable it only with peers you trust and when address exposure is acceptable; where symmetric NAT or similar prevents punching, it falls back to relay rather than weakening security for a direct path.
 
 ## 开发与测试 · Development and Testing
 

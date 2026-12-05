@@ -92,6 +92,8 @@ class ConnectFragment : Fragment() {
         binding.editDomains.setText(state.domainsText)
         binding.switchShell.isChecked = state.enableShell
         binding.switchFiles.isChecked = state.enableFiles
+        binding.switchP2pClient.isChecked = state.p2pClient
+        binding.switchP2pOperator.isChecked = state.p2pOperator
         loadExpectedFingerprint(SessionState.endpointForText(state.server))
         binding.buttonForgetFingerprint.setOnClickListener { onForgetFingerprintClicked() }
         binding.buttonImportClientCert.setOnClickListener {
@@ -104,6 +106,15 @@ class ConnectFragment : Fragment() {
         }
         binding.switchFiles.setOnCheckedChangeListener { _, checked ->
             state.enableFiles = checked
+            refreshOptIns()
+        }
+        binding.switchP2pClient.setOnCheckedChangeListener { _, checked ->
+            state.p2pClient = checked
+            refreshOptIns()
+        }
+        binding.switchP2pOperator.setOnCheckedChangeListener { _, checked ->
+            state.p2pOperator = checked
+            state.operator?.setP2pEnabled(checked)
             refreshOptIns()
         }
         binding.buttonConnect.setOnClickListener { onConnectClicked() }
@@ -179,6 +190,8 @@ class ConnectFragment : Fragment() {
         binding.editDomains.setText(state.domainsText)
         binding.switchShell.isChecked = state.enableShell
         binding.switchFiles.isChecked = state.enableFiles
+        binding.switchP2pClient.isChecked = state.p2pClient
+        binding.switchP2pOperator.isChecked = state.p2pOperator
         binding.editProfileName.setText(state.activeProfileName())
         loadExpectedFingerprint(SessionState.endpointForText(state.server))
         refreshOptIns()
@@ -306,6 +319,8 @@ class ConnectFragment : Fragment() {
         state.domainsText = binding.editDomains.text.toString()
         state.enableShell = binding.switchShell.isChecked
         state.enableFiles = binding.switchFiles.isChecked
+        state.p2pClient = binding.switchP2pClient.isChecked
+        state.p2pOperator = binding.switchP2pOperator.isChecked
         // Expected fingerprint belongs to one endpoint: save it only
         // for the endpoint it was loaded for, or when the user edited
         // the field after changing the server address.
@@ -455,6 +470,16 @@ class ConnectFragment : Fragment() {
             if (state.enableShell) "已开启：操作端可以在本机运行命令" else "已关闭（默认）"
         binding.textOptFiles.text =
             if (state.enableFiles) "已开启：操作端可以访问本机共享目录" else "已关闭（默认）"
+        binding.textOptP2pClient.text = when {
+            state.p2pClientStatus.isNotEmpty() -> state.p2pClientStatus
+            state.p2pClient -> "已开启：操作端也要开启；失败自动回退中继（重连后生效）"
+            else -> "已关闭（默认）"
+        }
+        binding.textOptP2pOperator.text = when {
+            state.p2pOperatorStatus.isNotEmpty() -> state.p2pOperatorStatus
+            state.p2pOperator -> "已开启：对方客户端也要开启；对称NAT可能打不通，自动走中继"
+            else -> "已关闭（默认）"
+        }
     }
 
     private fun refresh() {

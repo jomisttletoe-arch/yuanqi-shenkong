@@ -63,6 +63,8 @@
 //! # rate_limit_bps = 1048576  # self limit, bytes/second, each direction
 //! enable_shell = false
 //! enable_files = false
+//! # p2p = true  # opt in to encrypted UDP direct links with
+//! # operators (both sides must opt in; falls back to relay)
 //!
 //! [operator]
 //! server = "example.com:7000"
@@ -70,6 +72,7 @@
 //! # tls_server_name / tls_client_cert / tls_client_key work here
 //! # exactly as in [client].
 //! operator_token = "YOUR-SECRET-OPERATOR-TOKEN-AT-LEAST-32"
+//! # p2p = true  # opt in to direct links (client must too)
 //! ```
 //!
 //! Unknown fields are rejected (`deny_unknown_fields`): a typo in a
@@ -247,6 +250,12 @@ pub struct ClientSection {
     /// without screen sharing, but only when the operator also
     /// turns it on for the session.
     pub clipboard: Option<bool>,
+    /// Opt in to P2P direct links with operators (default off).
+    /// Both sides must opt in; shell/file/desktop/clipboard
+    /// traffic then tries a UDP hole-punched, encrypted direct
+    /// link and falls back to relay when that fails. Public
+    /// forwards always stay on relay.
+    pub p2p: Option<bool>,
     /// Opt in to serving remote shell requests (default off).
     pub enable_shell: Option<bool>,
     /// Opt in to serving remote file requests (default off).
@@ -301,6 +310,9 @@ pub struct OperatorSection {
     /// mTLS client private key PEM. Must be set together with
     /// `tls_client_cert`.
     pub tls_client_key: Option<String>,
+    /// Opt in to P2P direct links to clients (default off).
+    /// The client must opt in too; failure falls back to relay.
+    pub p2p: Option<bool>,
 }
 
 // Manual Debug impls: config sections hold tokens, and a stray `{:?}`
@@ -367,6 +379,7 @@ impl fmt::Debug for ClientSection {
             .field("desktop_quality", &self.desktop_quality)
             .field("desktop_format", &self.desktop_format)
             .field("clipboard", &self.clipboard)
+            .field("p2p", &self.p2p)
             .field("enable_shell", &self.enable_shell)
             .field("enable_files", &self.enable_files)
             .field("tls_fingerprint", &self.tls_fingerprint)
@@ -395,6 +408,7 @@ impl fmt::Debug for OperatorSection {
             .field("tls_server_name", &self.tls_server_name)
             .field("tls_client_cert", &self.tls_client_cert)
             .field("tls_client_key", &self.tls_client_key)
+            .field("p2p", &self.p2p)
             .finish()
     }
 }

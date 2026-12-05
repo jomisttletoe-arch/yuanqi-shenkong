@@ -247,6 +247,14 @@ enum Command {
         /// (64 KiB cap). Works with or without --desktop.
         #[arg(long)]
         clipboard: bool,
+        /// Opt in to P2P direct links with operators: shell,
+        /// file, desktop and clipboard traffic tries an
+        /// encrypted UDP hole-punched link straight to the
+        /// operator and falls back to server relay when that
+        /// fails. Off by default; the operator must opt in too.
+        /// Public forwards always stay on relay.
+        #[arg(long)]
+        p2p: bool,
         #[command(flatten)]
         tls: TlsClientArgs,
     },
@@ -261,6 +269,11 @@ enum Command {
         operator_token: Option<String>,
         #[command(flatten)]
         tls: TlsClientArgs,
+        /// Opt in to a P2P direct link to the client (encrypted
+        /// UDP hole punching; the client must opt in too).
+        /// Failure falls back to server relay. Off by default.
+        #[arg(long)]
+        p2p: bool,
         /// Which client to run on: name, id, or peer address (default: first).
         #[arg(long)]
         client: Option<String>,
@@ -297,6 +310,11 @@ enum Command {
         operator_token: Option<String>,
         #[command(flatten)]
         tls: TlsClientArgs,
+        /// Opt in to a P2P direct link to the client (encrypted
+        /// UDP hole punching; the client must opt in too).
+        /// Failure falls back to server relay. Off by default.
+        #[arg(long)]
+        p2p: bool,
         /// Which client: name, id, or peer address (default: first).
         #[arg(long)]
         client: Option<String>,
@@ -314,6 +332,11 @@ enum Command {
         operator_token: Option<String>,
         #[command(flatten)]
         tls: TlsClientArgs,
+        /// Opt in to a P2P direct link to the client (encrypted
+        /// UDP hole punching; the client must opt in too).
+        /// Failure falls back to server relay. Off by default.
+        #[arg(long)]
+        p2p: bool,
         /// Which client: name, id, or peer address (default: first).
         #[arg(long)]
         client: Option<String>,
@@ -333,6 +356,11 @@ enum Command {
         operator_token: Option<String>,
         #[command(flatten)]
         tls: TlsClientArgs,
+        /// Opt in to a P2P direct link to the client (encrypted
+        /// UDP hole punching; the client must opt in too).
+        /// Failure falls back to server relay. Off by default.
+        #[arg(long)]
+        p2p: bool,
         /// Which client: name, id, or peer address (default: first).
         #[arg(long)]
         client: Option<String>,
@@ -355,6 +383,11 @@ enum Command {
         operator_token: Option<String>,
         #[command(flatten)]
         tls: TlsClientArgs,
+        /// Opt in to a P2P direct link to the client (encrypted
+        /// UDP hole punching; the client must opt in too).
+        /// Failure falls back to server relay. Off by default.
+        #[arg(long)]
+        p2p: bool,
         /// Which client: name, id, or peer address (default: first).
         #[arg(long)]
         client: Option<String>,
@@ -569,6 +602,15 @@ fn client_tls_options(
 /// Server + operator token for an operator subcommand.
 /// Resolution: CLI flag > YUANQI_OPERATOR_TOKEN > YUANQI_TOKEN >
 /// config [operator] operator_token > config [operator] token.
+/// `--p2p` flag or `[operator] p2p = true` in the config file.
+fn operator_p2p(file_cfg: &Option<FileConfig>, flag: bool) -> bool {
+    flag || file_cfg
+        .as_ref()
+        .and_then(|c| c.operator.as_ref())
+        .and_then(|o| o.p2p)
+        .unwrap_or(false)
+}
+
 fn operator_auth(
     file_cfg: &Option<FileConfig>,
     server: Option<String>,
@@ -749,6 +791,7 @@ async fn main() -> Result<()> {
             enable_shell,
             enable_files,
             clipboard,
+            p2p,
             tls: tls_args,
         } => {
             let cli_cfg = file_cfg.as_ref().and_then(|c| c.client.as_ref());
@@ -841,6 +884,7 @@ async fn main() -> Result<()> {
                 enable_files || cli_cfg.and_then(|c| c.enable_files).unwrap_or(false);
             let clipboard_sync =
                 clipboard || cli_cfg.and_then(|c| c.clipboard).unwrap_or(false);
+            let p2p = p2p || cli_cfg.and_then(|c| c.p2p).unwrap_or(false);
             let tls_options = client_tls_options(
                 &tls_args,
                 cli_cfg.and_then(|c| c.tls_fingerprint.as_ref()),
@@ -865,6 +909,7 @@ async fn main() -> Result<()> {
                 enable_shell,
                 enable_files,
                 clipboard_sync,
+                p2p,
                 clipboard_backend: None,
                 stats: None,
                 tls: tls_options,
@@ -875,6 +920,7 @@ async fn main() -> Result<()> {
             server,
             operator_token,
             tls: tls_args,
+            p2p,
             client,
             shell,
             timeout,
@@ -882,6 +928,7 @@ async fn main() -> Result<()> {
         } => {
             let (server, token, tls_options) =
                 operator_auth(&file_cfg, server, operator_token, &tls_args)?;
+            let p2p = operator_p2p(&file_cfg, p2p);
             let code = operator::run_shell_cmd(
                 &server,
                 &token,
@@ -890,6 +937,7 @@ async fn main() -> Result<()> {
                 &shell,
                 timeout,
                 &command,
+                p2p,
             )
             .await?;
             std::process::exit(shell_exit_code(code));
@@ -907,18 +955,20 @@ async fn main() -> Result<()> {
             server,
             operator_token,
             tls: tls_args,
+            p2p,
             client,
             path,
         } => {
             let (server, token, tls_options) =
                 operator_auth(&file_cfg, server, operator_token, &tls_args)?;
             let path = path.as_deref().unwrap_or(".");
-            operator::run_ls(&server, &token, &tls_options, &client, path).await
+            operator::run_ls(&server, &token, &tls_options, &client, path, operator_p2p(&file_cfg, p2p)).await
         }
         Command::Download {
             server,
             operator_token,
             tls: tls_args,
+            p2p,
             client,
             remote,
             local,
@@ -932,6 +982,7 @@ async fn main() -> Result<()> {
                 &client,
                 &remote,
                 local.as_deref(),
+                operator_p2p(&file_cfg, p2p),
             )
             .await
         }
@@ -939,6 +990,7 @@ async fn main() -> Result<()> {
             server,
             operator_token,
             tls: tls_args,
+            p2p,
             client,
             local,
             remote,
@@ -952,6 +1004,7 @@ async fn main() -> Result<()> {
                 &client,
                 &local,
                 remote.as_deref(),
+                operator_p2p(&file_cfg, p2p),
             )
             .await
         }
@@ -959,6 +1012,7 @@ async fn main() -> Result<()> {
             server,
             operator_token,
             tls: tls_args,
+            p2p,
             client,
             fps,
             quality,
@@ -995,6 +1049,7 @@ async fn main() -> Result<()> {
                 &input,
                 monitor,
                 list_monitors,
+                operator_p2p(&file_cfg, p2p),
             )
             .await?;
             println!("saved {} frame(s)", saved);

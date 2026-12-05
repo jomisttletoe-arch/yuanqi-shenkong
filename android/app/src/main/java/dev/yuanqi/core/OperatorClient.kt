@@ -98,8 +98,225 @@ class OperatorClient(
         fun onText(data: ByteArray)
     }
 
+    /** P2P direct-link state sink. Callbacks from background threads. */
+    interface P2pListener {
+        /**
+         * [direct] true when a punched link to [clientId] is
+         * carrying traffic ([peer] is the address reached);
+         * false when an attempt failed or a link ended and relay
+         * took over ([message] says why).
+         */
+        fun onState(clientId: Int, direct: Boolean, peer: String, message: String)
+    }
+
     /** Frame-byte counters for the traffic graph (decrypted, headers included). */
     val traffic = TrafficMeter()
+
+    /** P2P opt-in (default off; the client must opt in too). */
+    @Volatile
+    var p2pEnabled: Boolean = false
+        private set
+
+    @Volatile
+    var p2pListener: P2pListener? = null
+
+    /** Live direct links by client id; absent = relay. */
+    private val directLinks = ConcurrentHashMap<Int, P2pLink>()
+    private val p2pAttempts = ConcurrentHashMap.newKeySet<Int>()
+    /** Session/request id -> client id, for follow-up routing. */
+    private val routes = ConcurrentHashMap<Int, Int>()
+    /** Desktop start parameters, for relay restart on link death. */
+    private val desktopParams = ConcurrentHashMap<Int, DesktopParams>()
+    private val clipboardClients = ConcurrentHashMap<Int, Int>()
+
+    private class DesktopParams(
+        val clientId: Int, val fps: Int, val quality: Int, val format: Int
+    )
+
+    /** True when [clientId] currently rides a direct link. */
+    fun isDirect(clientId: Int): Boolean = directLinks[clientId]?.isClosed == false
+
+    /**
+     * Turn P2P on/off. Turning it off closes live direct links;
+     * desktop/clipboard sessions restart over relay, in-flight
+     * shell/file work fails explicitly and can be re-run.
+     */
+    fun setP2pEnabled(enabled: Boolean) {
+        p2pEnabled = enabled
+        if (!enabled) {
+            for (link in directLinks.values) link.close()
+        }
+    }
+
+    /**
+     * Start a direct-link attempt to [clientId] now (also happens
+     * automatically on the first request while P2P is on). The
+     * outcome arrives on [p2pListener]; requests issued before it
+     * lands still go over relay.
+     */
+    fun requestP2p(clientId: Int) {
+        maybeStartP2p(clientId)
+    }
+
+    private fun maybeStartP2p(clientId: Int) {
+        if (!p2pEnabled || !isConnected()) return
+        if (isDirect(clientId)) return
+        if (!p2pAttempts.add(clientId)) return
+        Thread({ runP2pAttempt(clientId) }, "ys-p2p-attempt").apply {
+            isDaemon = true
+        }.start()
+    }
+
+    private fun runP2pAttempt(clientId: Int) {
+        try {
+            val serverAddr = try {
+                java.net.InetSocketAddress(
+                    java.net.InetAddress.getByName(serverHost), serverPort
+                )
+            } catch (e: Exception) {
+                null
+            }
+            val (localPort, candidates) = P2pCandidates.gather(serverAddr)
+            val ephemeral = EphemeralKey.generate()
+            val requestId = nextId.getAndIncrement()
+            val future = CompletableFuture<Frame>()
+            pending[requestId] = future
+            val answer = try {
+                send(
+                    Frame.P2pRequest(
+                        requestId, clientId, ephemeral.publicKey,
+                        P2pCandidates.format(candidates)
+                    )
+                )
+                future.get(15, TimeUnit.SECONDS)
+            } catch (e: TimeoutException) {
+                p2pListener?.onState(
+                    clientId, false, "",
+                    "no answer from the client (p2p may not be supported " +
+                        "by that client or server version); staying on relay"
+                )
+                return
+            } finally {
+                pending.remove(requestId)
+            }
+            if (answer !is Frame.P2pAnswer) return
+            if (!answer.ok) {
+                p2pListener?.onState(
+                    clientId, false, "", "${answer.message}; staying on relay"
+                )
+                return
+            }
+            val peerCandidates = P2pCandidates.parse(answer.candidates)
+            if (peerCandidates.isEmpty()) {
+                p2pListener?.onState(
+                    clientId, false, "",
+                    "client sent no usable p2p candidates; staying on relay"
+                )
+                return
+            }
+            val keys = ephemeral.derive(
+                answer.publicKey, answer.token, answer.sessionId, P2pRole.OPERATOR
+            )
+            val link = p2pEstablish(
+                localPort, peerCandidates, keys, answer.sessionId, P2pRole.OPERATOR
+            )
+            if (!p2pEnabled || !isConnected()) {
+                link.close()
+                return
+            }
+            directLinks[clientId] = link
+            val peerText = P2pCandidates.format(listOf(link.peer)).first()
+            p2pListener?.onState(
+                clientId, true, peerText, "direct link established"
+            )
+            directReadLoop(clientId, link)
+        } catch (e: Exception) {
+            p2pListener?.onState(
+                clientId, false, "", "${e.message}; staying on relay"
+            )
+        } finally {
+            p2pAttempts.remove(clientId)
+        }
+    }
+
+    /** Forward direct-link frames into the same dispatch as relay. */
+    private fun directReadLoop(clientId: Int, link: P2pLink) {
+        try {
+            val input = java.io.DataInputStream(link.input)
+            while (true) {
+                val frame = FrameCodec.readFrame(input) ?: break
+                dispatch(frame, clientId)
+            }
+        } catch (ignored: Exception) {
+        } finally {
+            if (directLinks[clientId] === link) {
+                directLinks.remove(clientId)
+                onDirectLinkDead(clientId)
+            }
+        }
+    }
+
+    /**
+     * A direct link ended: desktop/clipboard restart over relay
+     * with the same session id; shell runs fail explicitly;
+     * pending one-shot requests fail so callers can retry.
+     */
+    private fun onDirectLinkDead(clientId: Int) {
+        p2pListener?.onState(
+            clientId, false, "", "direct link lost; back on relay"
+        )
+        for ((sessionId, params) in desktopParams) {
+            if (params.clientId == clientId && desktopListeners.containsKey(sessionId)) {
+                try {
+                    send(
+                        Frame.DesktopStart(
+                            sessionId, clientId, params.fps, params.quality, params.format
+                        )
+                    )
+                } catch (ignored: IOException) {
+                }
+            }
+        }
+        for ((sessionId, cid) in clipboardClients) {
+            if (cid == clientId && clipboardListeners.containsKey(sessionId)) {
+                try {
+                    send(Frame.ClipboardSyncStart(sessionId, clientId))
+                } catch (ignored: IOException) {
+                }
+            }
+        }
+        for ((id, cid) in routes) {
+            if (cid == clientId) {
+                queues[id]?.offer(
+                    Frame.ShellExit(
+                        id, -1,
+                        "direct link lost; run it again (relay is available)"
+                    )
+                )
+                pending[id]?.completeExceptionally(
+                    IOException("direct link lost; try again (relay is available)")
+                )
+            }
+        }
+    }
+
+    /** Send to [clientId] over its direct link when live, else relay. */
+    @Throws(IOException::class)
+    private fun sendTo(clientId: Int, frame: Frame) {
+        val link = directLinks[clientId]
+        if (link != null && !link.isClosed) {
+            synchronized(link) { FrameCodec.writeFrame(link.output, frame) }
+        } else {
+            send(frame)
+        }
+    }
+
+    /** Send a follow-up frame by its session/request route. */
+    @Throws(IOException::class)
+    private fun sendRouted(id: Int, frame: Frame) {
+        val clientId = routes[id]
+        if (clientId != null) sendTo(clientId, frame) else send(frame)
+    }
 
     init {
         validateToken(token, "operator token")
@@ -207,6 +424,8 @@ class OperatorClient(
     /** Close the operator connection. Pending calls fail with IOException. */
     fun disconnect() {
         generation++
+        for (link in directLinks.values) link.close()
+        directLinks.clear()
         closeQuietly(connectingSocket)
         connectingSocket = null
         closeQuietly(socket)
@@ -254,11 +473,13 @@ class OperatorClient(
         listener: ShellListener
     ): Int {
         ensureConnected()
+        maybeStartP2p(clientId)
         val sessionId = nextId.getAndIncrement()
+        routes[sessionId] = clientId
         val queue = LinkedBlockingQueue<Frame>(QUEUE_CAP)
         queues[sessionId] = queue
         try {
-            send(Frame.ShellRun(sessionId, clientId, shell, command, timeoutSecs))
+            sendTo(clientId, Frame.ShellRun(sessionId, clientId, shell, command, timeoutSecs))
             // The remote run has its own timeout; allow 30s of slack for
             // the answer to travel back.
             val deadlineMs = System.currentTimeMillis() + (timeoutSecs.coerceAtLeast(1) + 30L) * 1000
@@ -284,6 +505,7 @@ class OperatorClient(
             }
         } finally {
             queues.remove(sessionId)
+            routes.remove(sessionId)
         }
     }
 
@@ -293,11 +515,13 @@ class OperatorClient(
     @Throws(IOException::class)
     fun listFiles(clientId: Int, path: String): List<FileEntry> {
         ensureConnected()
+        maybeStartP2p(clientId)
         val requestId = nextId.getAndIncrement()
+        routes[requestId] = clientId
         val future = CompletableFuture<Frame>()
         pending[requestId] = future
         try {
-            send(Frame.FileList(requestId, clientId, path))
+            sendTo(clientId, Frame.FileList(requestId, clientId, path))
             val frame = future.get(30, TimeUnit.SECONDS)
             if (frame is Frame.FileListResult) {
                 if (!frame.ok) throw IOException("list failed: ${frame.message}")
@@ -308,6 +532,7 @@ class OperatorClient(
             throw IOException("timed out waiting for directory listing")
         } finally {
             pending.remove(requestId)
+            routes.remove(requestId)
         }
     }
 
@@ -324,13 +549,15 @@ class OperatorClient(
         onProgress: ((received: Long, total: Long) -> Unit)? = null
     ) {
         ensureConnected()
+        maybeStartP2p(clientId)
         val requestId = nextId.getAndIncrement()
+        routes[requestId] = clientId
         val queue = LinkedBlockingQueue<Frame>(QUEUE_CAP)
         queues[requestId] = queue
         val metaFuture = CompletableFuture<Frame>()
         pending[requestId] = metaFuture
         try {
-            send(Frame.FileGet(requestId, clientId, remotePath))
+            sendTo(clientId, Frame.FileGet(requestId, clientId, remotePath))
             val meta = try {
                 metaFuture.get(30, TimeUnit.SECONDS)
             } catch (e: TimeoutException) {
@@ -379,6 +606,7 @@ class OperatorClient(
         } finally {
             queues.remove(requestId)
             pending.remove(requestId)
+            routes.remove(requestId)
         }
     }
 
@@ -401,11 +629,13 @@ class OperatorClient(
             }
         }
         val sha256 = digest.digest()
+        maybeStartP2p(clientId)
         val requestId = nextId.getAndIncrement()
+        routes[requestId] = clientId
         val ackFuture = CompletableFuture<Frame>()
         pending[requestId] = ackFuture
         try {
-            send(Frame.FilePut(requestId, clientId, remotePath, size, sha256))
+            sendTo(clientId, Frame.FilePut(requestId, clientId, remotePath, size, sha256))
             val ack = try {
                 ackFuture.get(30, TimeUnit.SECONDS)
             } catch (e: TimeoutException) {
@@ -423,10 +653,10 @@ class OperatorClient(
             while (true) {
                 val n = input.read(buf)
                 if (n < 0) break
-                send(Frame.FileData(requestId, buf.copyOf(n)))
+                sendTo(clientId, Frame.FileData(requestId, buf.copyOf(n)))
             }
         }
-        send(Frame.FileDataEnd(requestId))
+        sendTo(clientId, Frame.FileDataEnd(requestId))
         val resultFuture = CompletableFuture<Frame>()
         pending[requestId] = resultFuture
         try {
@@ -439,6 +669,7 @@ class OperatorClient(
             if (!result.ok) throw IOException("upload failed: ${result.message}")
         } finally {
             pending.remove(requestId)
+            routes.remove(requestId)
         }
     }
 
@@ -461,16 +692,21 @@ class OperatorClient(
         listener: DesktopListener
     ): Int {
         ensureConnected()
+        maybeStartP2p(clientId)
         val sessionId = nextId.getAndIncrement()
+        routes[sessionId] = clientId
+        desktopParams[sessionId] = DesktopParams(clientId, fps, quality, format)
         desktopListeners[sessionId] = listener
         desktopLastSeq[sessionId] = -1L
         desktopDiffDecoders[sessionId] = DiffDecoder()
         try {
-            send(Frame.DesktopStart(sessionId, clientId, fps, quality, format))
+            sendTo(clientId, Frame.DesktopStart(sessionId, clientId, fps, quality, format))
         } catch (e: IOException) {
             desktopListeners.remove(sessionId)
             desktopLastSeq.remove(sessionId)
             desktopDiffDecoders.remove(sessionId)
+            desktopParams.remove(sessionId)
+            routes.remove(sessionId)
             throw e
         }
         return sessionId
@@ -480,7 +716,7 @@ class OperatorClient(
     @Throws(IOException::class)
     fun sendDesktopInput(sessionId: Int, kind: Int, x: Int, y: Int, key: Int, pressed: Int) {
         ensureConnected()
-        send(Frame.DesktopInput(sessionId, kind, x, y, key, pressed))
+        sendRouted(sessionId, Frame.DesktopInput(sessionId, kind, x, y, key, pressed))
     }
 
     /** Stop a desktop session started by [startDesktop]. */
@@ -488,10 +724,12 @@ class OperatorClient(
         desktopListeners.remove(sessionId)
         desktopLastSeq.remove(sessionId)
         desktopDiffDecoders.remove(sessionId)
+        desktopParams.remove(sessionId)
         try {
-            send(Frame.DesktopStop(sessionId))
+            sendRouted(sessionId, Frame.DesktopStop(sessionId))
         } catch (ignored: IOException) {
         }
+        routes.remove(sessionId)
     }
 
     /**
@@ -504,11 +742,13 @@ class OperatorClient(
     @Throws(IOException::class)
     fun listDesktopMonitors(clientId: Int): List<MonitorInfo> {
         ensureConnected()
+        maybeStartP2p(clientId)
         val requestId = nextId.getAndIncrement()
+        routes[requestId] = clientId
         val future = CompletableFuture<Frame>()
         pending[requestId] = future
         try {
-            send(Frame.DesktopMonitorsRequest(requestId, clientId))
+            sendTo(clientId, Frame.DesktopMonitorsRequest(requestId, clientId))
             val result = try {
                 future.get(5, TimeUnit.SECONDS)
             } catch (e: TimeoutException) {
@@ -537,7 +777,7 @@ class OperatorClient(
     @Throws(IOException::class)
     fun selectDesktopMonitor(sessionId: Int, monitor: Int) {
         ensureConnected()
-        send(Frame.DesktopSelectMonitor(sessionId, monitor))
+        sendRouted(sessionId, Frame.DesktopSelectMonitor(sessionId, monitor))
     }
 
     // -- clipboard ----------------------------------------------------------
@@ -553,12 +793,23 @@ class OperatorClient(
     @Throws(IOException::class)
     fun startClipboardSync(clientId: Int, listener: ClipboardListener): Int {
         ensureConnected()
+        maybeStartP2p(clientId)
         val sessionId = nextId.getAndIncrement()
+        routes[sessionId] = clientId
+        clipboardClients[sessionId] = clientId
         clipboardListeners[sessionId] = listener
         try {
-            send(Frame.ClipboardSyncStart(sessionId, clientId))
+            // Over relay the server routes by clientId; on a
+            // direct link the enable state frame is the start.
+            if (isDirect(clientId)) {
+                sendTo(clientId, Frame.ClipboardSyncState(sessionId, true, ""))
+            } else {
+                send(Frame.ClipboardSyncStart(sessionId, clientId))
+            }
         } catch (e: IOException) {
             clipboardListeners.remove(sessionId)
+            clipboardClients.remove(sessionId)
+            routes.remove(sessionId)
             throw e
         }
         return sessionId
@@ -572,16 +823,18 @@ class OperatorClient(
         if (data.size > MAX_CLIPBOARD_TEXT) {
             throw IOException("clipboard text exceeds the 64 KiB cap")
         }
-        send(Frame.ClipboardSet(sessionId, data))
+        sendRouted(sessionId, Frame.ClipboardSet(sessionId, data))
     }
 
     /** Stop a clipboard sync session started by [startClipboardSync]. */
     fun stopClipboardSync(sessionId: Int) {
         clipboardListeners.remove(sessionId)
+        clipboardClients.remove(sessionId)
         try {
-            send(Frame.ClipboardSyncState(sessionId, false, ""))
+            sendRouted(sessionId, Frame.ClipboardSyncState(sessionId, false, ""))
         } catch (ignored: IOException) {
         }
+        routes.remove(sessionId)
     }
 
     // -- internals ----------------------------------------------------------
@@ -616,14 +869,19 @@ class OperatorClient(
         }
     }
 
-    private fun dispatch(frame: Frame) {
+    private fun dispatch(frame: Frame, sourceClientId: Int? = null) {
         when (frame) {
             is Frame.Ping -> {
                 try {
-                    send(Frame.Pong)
+                    if (sourceClientId != null) {
+                        sendTo(sourceClientId, Frame.Pong)
+                    } else {
+                        send(Frame.Pong)
+                    }
                 } catch (ignored: IOException) {
                 }
             }
+            is Frame.P2pAnswer -> pending[frame.requestId]?.complete(frame)
             is Frame.Pong -> { /* keepalive answer; nothing to do */ }
             is Frame.ClientsList -> listClientsFuture?.complete(frame.clients)
             is Frame.ShellOutput -> offerBounded(frame.sessionId, frame)
@@ -667,7 +925,8 @@ class OperatorClient(
                     } catch (e: DiffError) {
                         if (decoder.shouldRequestKeyframe()) {
                             try {
-                                send(
+                                sendRouted(
+                                    frame.sessionId,
                                     Frame.DesktopKeyframeRequest(
                                         frame.sessionId, decoder.currentSeq() ?: 0
                                     )

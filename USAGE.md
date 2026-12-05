@@ -12,7 +12,7 @@ Developed in-house by Yuanqi Shenkong, from the WeChat Official Account 元启�
 - **客户端（client）**运行在局域网内的机器上（家里电脑、公司内网机器、没有公网 IP 的设备）。它主动向服务端发起一条持久的控制连接，并注册自己要暴露的端口转发。
 - **操作端（operator）**是你自己用的命令行或图形界面。它用操作端 token 连上服务端，选中一台已连接的客户端，就能在这台客户端上跑命令、传文件、看屏幕（前提是那台客户端开启了对应功能）。
 
-所有流量都走客户端与服务端之间那一条控制连接：到达公网转发端口的每个连接，都会以编号流的形式复用在这条连接上，客户端拨通本地服务后双向转发字节。远程控制（shell、文件、桌面）也走同一条连接，服务端只负责把请求路由给选中的客户端、把应答传回。
+默认所有流量都走客户端与服务端之间那一条控制连接：到达公网转发端口的每个连接，都会以编号流的形式复用在这条连接上，客户端拨通本地服务后双向转发字节。远程控制（shell、文件、桌面、剪贴板）默认也走同一条连接，服务端只负责把请求路由给选中的客户端、把应答传回。唯一例外是P2P直连：操作端与客户端两端都显式开启时，远程控制帧可以改走加密UDP直连，失败自动回退中继；公网访客触发的TCP/UDP/域名转发始终走中继。
 
 凭证是分开的，这是用之前先要弄清的一件事：
 
@@ -29,7 +29,7 @@ Yuanqi Shenkong is a self-contained intranet penetration (tunnel) and remote con
 - **Client** runs on a machine inside a LAN (a home computer, an office machine, anything without a public IP). It opens one persistent control connection out to the server and registers its port forwards.
 - **Operator** is the command line or GUI you use yourself. It connects to the server with the operator token, picks a connected client, and can then run commands, move files, and watch the screen on that client (provided that client has the matching feature enabled).
 
-Everything rides the one control connection between client and server: every connection that arrives on a public forwarded port is multiplexed over it as a numbered stream, and the client dials the local service and pipes bytes both ways. Remote control (shell, files, desktop) rides the same connection; the server only routes requests to the chosen client and relays answers back.
+By default everything rides the one control connection between client and server: every connection that arrives on a public forwarded port is multiplexed over it as a numbered stream, and the client dials the local service and pipes bytes both ways. Remote control (shell, files, desktop, clipboard) also rides that connection by default; the server only routes requests to the chosen client and relays answers back. The one exception is a P2P direct link: when both the operator and client ends explicitly enable it, remote-control frames may move to an encrypted UDP direct channel, with automatic relay fallback on failure. Public TCP/UDP/domain forwarding triggered by outside visitors always stays on the relay.
 
 Credentials are split, and this is the first thing to get straight:
 
@@ -396,11 +396,13 @@ Remote shell, file access, remote desktop, and clipboard sync are all off by def
 - `--enable-files`：允许操作端列目录、下载、上传（限定在文件根目录内）。没开时这些请求被立即拒绝并说明原因。
 - `--desktop`：允许操作端看屏幕、发键盘鼠标（见下）。
 - `--clipboard`：允许操作端与这台机器双向同步文本剪贴板（见下「剪贴板同步开关」）。没开时同步请求被立即拒绝，剪贴板不会被读也不会被写。
+- `--p2p`：允许操作端与这台机器尝试P2P直连（见下「P2P直连」）。默认关，操作端也要开启；没开时直连请求被明确拒绝，远程控制照常走中继。改这个开关需要重启客户端，配置热重载不接受。
 
 - `--enable-shell`: allow operators to run commands on this machine. Without it, a shell request is refused immediately; the operator sees the reason and the command exits non-zero (exit code 1) and never hangs.
 - `--enable-files`: allow operators to list, download, and upload (confined to the file root). Without it, those requests are refused immediately with a reason.
 - `--desktop`: allow operators to watch the screen and send keyboard/mouse input (see below).
 - `--clipboard`: allow an operator to sync text clipboard both ways with this machine (see "Clipboard Sync Switch" below). Without it, a sync request is refused immediately and the clipboard is neither read nor written.
+- `--p2p`: allow an operator to attempt a P2P direct link to this machine (see "P2P Direct Link" below). Off by default, and the operator must enable it too; without it, direct-link requests are refused explicitly and remote control keeps using the relay. Changing this switch needs a client restart; config hot reload rejects it.
 
 ```sh
 yuanqi-shenkong client --server YOUR-SERVER:7000 --token YOUR-SECRET-TOKEN \
@@ -626,6 +628,7 @@ server = "YOUR-SERVER:7000"
 operator_token = "YOUR-OPERATOR-TOKEN"
 # 旧键 token = "..." 仍可作回退，但填的必须是操作端 token
 # the old token = "..." key remains as a fallback, but must hold the operator token
+# p2p = false  # 可选 P2P直连（默认关，客户端也要开启）/ optional P2P direct link (off by default; client must enable it too)
 # tls_fingerprint = "SHA256:..."  # 可选 预期服务端指纹 / optional expected server fingerprint
 # tls_known_hosts = "path/to/known_hosts.toml"  # 可选 pin保存文件 / optional pin store
 # tls_ca_cert = "path/to/ca.pem"  # 可选 自定义CA / optional custom CA
@@ -789,6 +792,64 @@ yuanqi-shenkong desktop --server YOUR-SERVER:7000 --operator-token YOUR-OPERATOR
 
 Input coordinates are always in the current canvas: with one display selected, `move:100,200` means (100, 200) on that display, and the client adds the display's desktop position itself. With an older peer (client or server without multi-monitor support) the list request goes unanswered; the operator says so after a few seconds and keeps watching the default view — never a dropped connection. Picking a display that does not exist is refused with a reason and the view is unchanged. Linux enumeration uses XRandR (loaded at runtime; without that library the machine counts as single-display), and with no display at all both the list and the session are refused with a reason instead of crashing.
 
+## P2P直连 · P2P Direct Link
+
+P2P直连是可选的远程控制数据面：操作端与客户端两端都开启时，双方经服务端信令交换候选地址、尝试UDP打洞，成功后远程 shell、文件列目录/下载/上传、远程桌面、显示器列表与剪贴板同步走加密直连；失败、超时、任一端没开或直连中断时自动回退服务端中继。默认关闭，未开启时不发信令、不开UDP打洞，行为与纯中继完全一致。公网访客触发的TCP/UDP/域名转发不走直连，始终经服务端中继；安卓作为客户端仍只提供shell/文件，不提供桌面分享与剪贴板serving，安卓作为操作端则可直连支持这些功能的Rust客户端。
+
+A P2P direct link is an optional remote-control data plane: when both the operator and client ends enable it, the two ends exchange candidate addresses through server signalling and attempt UDP hole punching. On success, remote shell, file list/download/upload, remote desktop, monitor listing, and clipboard sync ride the encrypted direct channel; on failure, timeout, either end having it off, or a mid-session drop, traffic falls back to the server relay automatically. It is off by default, and while off there is no signalling and no UDP punching — behaviour is exactly relay-only. Public TCP/UDP/domain forwarding triggered by outside visitors never goes direct and always relays through the server. Android as a client still serves only shell/files, not desktop sharing or clipboard serving; Android as an operator can go direct to a Rust client that supports those features.
+
+### 开启方式 · Turning It On
+
+```sh
+# 客户端 / client
+yuanqi-shenkong client --server YOUR-SERVER:7000 --token YOUR-SECRET-TOKEN \
+  --name my-laptop --enable-shell --enable-files --p2p
+
+# CLI操作端：每个子命令各自加 --p2p / CLI operator: add --p2p per subcommand
+yuanqi-shenkong shell --server YOUR-SERVER:7000 \
+  --operator-token YOUR-OPERATOR-TOKEN --client my-laptop --p2p -- echo hello
+yuanqi-shenkong ls --server YOUR-SERVER:7000 \
+  --operator-token YOUR-OPERATOR-TOKEN --client my-laptop --p2p /
+yuanqi-shenkong desktop --server YOUR-SERVER:7000 \
+  --operator-token YOUR-OPERATOR-TOKEN --client my-laptop --p2p
+```
+
+```toml
+[client]
+p2p = true
+
+[operator]
+p2p = true
+```
+
+桌面GUI在连接卡（操作端）与「本机客户端」卡各有一个P2P开关，并显示状态行；安卓应用在连接页有两个开关（本机客户端/操作端），随配置档案保存。客户端一侧改开关需要重启客户端，配置热重载会拒绝；GUI/安卓操作端开关实时生效，关掉会立即断开已有直连并回退中继。客户端列表里`[直连 direct]`表示当前走直连，`[中继 relay]`表示操作端开关已开但当前仍走中继；操作端开关关闭时不显示中继标识。状态行与日志栏会记录直连建立、回退原因与对端地址。
+
+The desktop GUI has one P2P switch in the Connection card (operator) and one in the This machine card, plus a status line. The Android app has two switches on the Connect tab (this-device client / operator), saved per profile. Changing the client-side switch needs a client restart and config hot reload rejects it; the GUI/Android operator switch is live, and turning it off drops existing direct links immediately and falls back to relay. In client lists, `[直连 direct]` means traffic is currently direct and `[中继 relay]` means the operator switch is on but traffic is still relayed; no relay badge is shown while the operator switch is off. Status lines and the log record direct-link establishment, fallback reasons, and the peer address.
+
+### 建链、回退与断链语义 · Establishment, Fallback, and Drop Semantics
+
+GUI、安卓与常驻操作会话在首次向某台客户端发远程控制请求时触发建链；触发的那次请求可能先走中继，后续请求在链建好后走直连。CLI一次性命令在发请求前先尝试建链：成功打印`[p2p] direct link to client …`并走直连；失败打印`[p2p] …; staying on relay`并照常走中继，命令本身不因打洞失败而失败。
+
+直连中途断开时，GUI/常驻会话与安卓操作端会把桌面与剪贴板自动经中继按原会话重启；shell、文件列目录/下载/上传与显示器列表不能无损续传，会明确失败并提示重跑。CLI一次性命令中途断链会报错，需要重跑；它不会把已开始的shell或文件传输悄悄切到中继续传。
+
+The GUI, Android, and long-lived operator sessions start punching on the first remote-control request to a client; that triggering request may still ride the relay, and later requests go direct once the link is up. One-shot CLI commands punch before sending the request: on success they print `[p2p] direct link to client …` and go direct; on failure they print `[p2p] …; staying on relay` and proceed over the relay — the command does not fail just because punching did.
+
+If a direct link drops mid-session, the GUI, long-lived sessions, and the Android operator restart desktop and clipboard automatically over the relay with the same session. Shell, file list/download/upload, and monitor listing cannot resume losslessly, so they fail explicitly and must be run again. A one-shot CLI command whose direct link drops mid-command reports an error and must be re-run; it never silently continues a started shell or file transfer over the relay.
+
+### 安全、服务端UDP与NAT限制 · Security, Server UDP, and NAT Limits
+
+信令走已认证的TLS控制通道。服务端生成一次性会话与打洞令牌，令牌30秒有效、绑定会话、转发应答后立即失效；两端用临时X25519协商，经HKDF-SHA256派生分方向AES-256-GCM密钥，包头参与认证，未验证或重放的UDP包被丢弃。没有明文直连、没有安全降级；服务端只做信令协调，不掌握临时私钥或共享密钥，不能解密直连数据。每台客户端最多4条直连，服务端待处理信令每操作端/每客户端各最多4个。旧端会忽略不认识的P2P信令帧并保持连接，操作端等不到回应后保持中继；要直连，服务端、客户端、操作端都应升级，客户端开关关闭时会明确拒绝。
+
+服务端还会在控制端口的UDP twin上回答地址反射探针，帮助两端发现公网映射地址。部署时放行服务端控制端口的UDP；服务端在NAT后时，同样转发同端口UDP。不放行也能尝试，但只能靠服务端观察到的IP、局域网地址与loopback，打洞成功率下降。开启P2P会把两端候选IP地址经服务端交换给对端，服务端与对端都能看到这些地址；介意地址暴露就不要开启。
+
+锥形NAT、同一局域网、有公网地址的机器较容易打通。对称NAT、严格防火墙、运营商CGNAT、UDP被封，或只有IPv6可达时，大概率打不通并回退中继；候选地址目前只做IPv4。回退是正常结果，不是故障；先确认两端开关都开、服务端UDP端口放行，再看状态行/日志里的回退原因。
+
+Signalling rides the authenticated TLS control channel. The server mints a one-time session and punch token; the token is valid for 30 seconds, bound to the session, and invalidated as soon as the answer is relayed. The ends run ephemeral X25519 agreement and derive per-direction AES-256-GCM keys with HKDF-SHA256; packet headers are authenticated, and unverified or replayed UDP packets are dropped. There is no plaintext direct mode and no security downgrade. The server only coordinates signalling, never holds the ephemeral private keys or shared secret, and cannot decrypt direct traffic. At most 4 direct links per client, and at most 4 pending signalling attempts per operator and per client on the server. An old peer ignores unknown P2P signalling frames and stays connected, and the operator keeps relaying when no answer arrives; for direct links, upgrade server, client, and operator. A client with the switch off refuses explicitly.
+
+The server also answers address-reflection probes on the UDP twin of its control port, helping each end learn its public mapped address. Allow UDP on the server control port when deploying, and forward the same UDP port if the server is behind NAT. Punching is still attempted without it, but only from the server-observed IP, LAN addresses, and loopback, so success rates drop. Enabling P2P exchanges each end's candidate IP addresses through the server to the peer; both the server and the peer can see them. Leave it off if that exposure is unacceptable.
+
+Cone NAT, the same LAN, and machines with public addresses punch through most easily. Symmetric NAT, strict firewalls, carrier-grade NAT, blocked UDP, or IPv6-only reachability will usually fail and fall back to relay; candidates are IPv4-only for now. Fallback is a normal outcome, not a fault: first confirm both switches are on and the server UDP port is allowed, then read the fallback reason in the status line or log.
+
 ## 桌面端图形界面 · Desktop GUI
 
 图形界面程序叫 `yuanqi-gui`，Linux 和 Windows 包里都有（见“拿到软件”）。它提供与命令行相同的能力——隧道客户端、远程 shell、文件浏览、远程桌面查看——不用记命令。界面采用与 logo 一致的深蓝、青色和金色：顶部常驻操作端、本机客户端和当前目标状态；左侧依次是连接、已连接客户端、本机客户端与端口转发；右侧 Shell / Files / Desktop 三个大按钮一键切换。连接建立后，右侧常驻流量卡，显示最近 2 分钟上传/下载曲线、当前速率、本次合计、峰值，以及操作端/本机客户端分角色明细；未连接时流量卡也不会消失。桌面端流量按 TLS 密文在 socket 层计数（安卓按解密后的帧字节计数，两边数字口径不同，见安卓一节）。窗口图标和程序图标使用元启深空 logo。双击或在终端运行即可：
@@ -886,6 +947,10 @@ The window bottom has a **log column**: an in-memory ring buffer (64 KiB cap, ol
 
 Chinese text note: the app loads Noto Sans CJK from the system at startup; if none is found, Chinese labels show as boxes but everything still works.
 
+图形界面的P2P开关有两处：连接卡里的是操作端开关（已连接时改动实时生效，关掉立即断开直连回退中继），「本机客户端」卡里的是本机作为客户端时的开关（改动后重启本机客户端生效）。连接卡下方有P2P状态行，客户端列表每行显示`[直连 direct]`或`[中继 relay]`标识，日志栏也会记录建链与回退；细节与NAT限制见「P2P直连」。
+
+The GUI has two P2P switches: the Connection card switch is the operator switch (live while connected; turning it off drops direct links and falls back to relay at once), and the This machine card switch governs this machine as a client (takes effect when the local client restarts). A P2P status line sits under the Connection card, each client-list row shows a `[直连 direct]` or `[中继 relay]` badge, and the log records establishment and fallback; see "P2P Direct Link" for details and NAT limits.
+
 ## 安卓应用 · Android App
 
 安卓应用的源代码在仓库的 `android/` 目录里，目前还没有发布的 APK，也还没有在真机上运行过。这一节写的是应用本身的用法；等 APK 出来后，装上就能照着用。
@@ -956,6 +1021,10 @@ Two practical notes:
 - If a firewall, VPN, or data-saver on the phone can restrict networking per app, allow this app network access, or it will not be able to reach the server.
 - The app has no foreground service, so Android's or your ROM's battery optimization may pause or kill it in the background, dropping the tunnel connection. To keep the phone connected as a tunnel client, keep the app in the foreground; if your system allows it, you can also exempt the app from battery optimization / allow background activity in system Settings. Where that setting lives and how well it works varies by ROM.
 
+安卓应用连接页有两个P2P开关：「P2P直连（本机客户端）」决定这台手机作为客户端时是否接受直连（改动后重连生效），「P2P直连（操作端）」决定这台手机操作别的客户端时是否尝试直连（已连接时改动实时生效）。两个开关随配置档案保存；状态行显示直连/中继与回退原因，客户端列表显示`[直连 direct]` / `[中继 relay]`标识。安卓作为客户端仍只提供shell/文件，桌面分享与剪贴板serving不支持；作为操作端可直连支持桌面/剪贴板的Rust客户端。细节见「P2P直连」。
+
+The Android Connect tab has two P2P switches: "P2P直连（本机客户端）" controls whether this phone accepts direct links as a client (takes effect on reconnect), and "P2P直连（操作端）" controls whether this phone attempts direct links when operating other clients (live while connected). Both are saved per profile; the status line shows direct/relay state and fallback reasons, and the client list shows `[直连 direct]` / `[中继 relay]` badges. Android as a client still serves only shell/files — desktop sharing and clipboard serving are unsupported — while Android as an operator can go direct to a Rust client that supports desktop/clipboard. See "P2P Direct Link" for details.
+
 ## 从旧版单 token 迁移 · Migrating from the Old Single Token
 
 旧版客户端和操作端共用一个 token，shell 和文件在客户端默认常开。新版把凭证拆开、把远程功能改成默认关闭，迁移步骤：
@@ -1001,6 +1070,9 @@ Older versions used one token for both clients and operators, with shell and fil
 - Remote shell, files, desktop, and clipboard sync must each be explicitly enabled on the client (`--enable-shell` / `--enable-files` / `--desktop` / `--clipboard`, or the desktop GUI / Android switches). A client without the switch refuses the request with a reason; Android desktop sharing is always off.
 - Prefer passing tokens via the environment (`YUANQI_TOKEN` / `YUANQI_OPERATOR_TOKEN`) or a config file rather than the command line. Config files hold tokens: never commit them, never send them to anyone; on Unix keep them owner-only (`chmod 600`) — the program warns if they are group- or world-readable — and the GUI settings file is already written owner-only.
 - Logs never contain tokens, shell command text, file contents, desktop frame contents, or clipboard text (clipboard activity logs byte counts only); client names and file names are sanitized of control characters before logging. The server logs every operator request and the client logs every shell run and file transfer (metadata only). When something looks wrong, read the logs first.
+
+- P2P直连默认关，操作端与客户端两端都要显式开启。开启后候选IP地址会经服务端交换给对端，服务端与对端都能看到；只在信任对端且接受地址暴露时开启。直连数据用临时X25519协商的AES-256-GCM加密验证，无明文、无降级，服务端不能解密；打洞令牌一次性、30秒有效、绑定会话。部署服务端时放行控制端口UDP有助于打洞，但不要因此放宽控制端口的来源限制。
+- P2P direct links are off by default and must be explicitly enabled at both operator and client ends. Once on, candidate IP addresses are exchanged through the server to the peer, so the server and peer can see them; enable it only with trusted peers and acceptable address exposure. Direct data is encrypted and authenticated with AES-256-GCM keys from ephemeral X25519 agreement — no plaintext, no downgrade — and the server cannot decrypt it; punch tokens are one-time, valid for 30 seconds, and session-bound. Allowing UDP on the server control port helps punching, but do not loosen control-port source restrictions for it.
 
 ## 故障排查 · Troubleshooting / FAQ
 
@@ -1073,6 +1145,10 @@ Older versions used one token for both clients and operators, with shell and fil
 
 **Client certificate rejected.** The server has mTLS on (`--tls-client-ca`) and this machine presented no certificate, a certificate from a different CA, or an expired one. The error says plainly that it is a client-certificate problem and there is no automatic reconnect. Check each piece: are `--tls-client-cert` + `--tls-client-key` configured on the client/operator (both paths in the GUI connection card's TLS area; import the .p12 on the Android Connect tab)? Was the certificate issued by the server's CA (the `--ca-cert` used with `cert client` must be the same CA as the server's `--tls-client-ca`)? Has it expired (check the `--days` it was issued with and the system clock)? If all of that is right and it is still rejected, issue this machine a fresh certificate. Note that a correct token is still rejected without a valid certificate — certificate and token are both required.
 
+**P2P一直显示中继 / 打洞失败。**先确认操作端与客户端两端P2P开关都开着，且服务端、客户端、操作端都是支持P2P的版本；客户端开关改过要重启客户端。服务端控制端口的UDP要放行（服务端在NAT后还要转发同端口UDP）。对称NAT、严格防火墙、运营商CGNAT、UDP被封或只有IPv6可达时，打不通并回退中继是预期结果，远程控制仍可正常使用；看状态行/日志里的回退原因，不要为直连去关防火墙或降低安全设置。GUI/安卓首次请求可能先走中继，后续请求才走直连；CLI看stderr的`[p2p]`行确认本次走直连还是中继。
+
+**P2P stays on relay / punching fails.** First confirm the P2P switch is on at both the operator and client ends and that server, client, and operator are all P2P-capable builds; a changed client switch needs a client restart. UDP on the server control port must be allowed (and forwarded on the same port if the server is behind NAT). With symmetric NAT, strict firewalls, carrier-grade NAT, blocked UDP, or IPv6-only reachability, failing to punch and falling back to relay is the expected outcome and remote control still works; read the fallback reason in the status line or log, and do not disable firewalls or weaken security settings to chase a direct path. In the GUI/Android the first request may ride the relay and later ones go direct; for the CLI, check the `[p2p]` line on stderr to see which path a run used.
+
 ## 已知限制 · Known Limitations
 
 以下限制如实说明，不掩盖：
@@ -1102,6 +1178,9 @@ The limitations below are stated plainly:
 - **File permissions are not preserved across transfers.** Uploaded/downloaded files land with default permissions; the executable bit and friends do not travel. `chmod` on the target machine if needed.
 - **Clipboard sync is text only.** Images, files, and other non-text content do not sync; the cap is 64 KiB (UTF-8 bytes) and oversize text is dropped whole. Linux needs an X11 display (pure Wayland cannot serve it), Android works only while the app is in the foreground, and the Windows clipboard path is cross-compiled only, never verified on real Windows (see above).
 - **Android cannot share its own screen.** It can join as a tunnel client, serve bounded terminal/files when opted in, and operate a computer desktop, but it cannot share the phone screen or accept remote touch input.
+
+- **P2P直连受NAT类型限制，且只覆盖远程控制。**对称NAT、严格防火墙、运营商CGNAT、UDP被封或只有IPv6可达时大概率回退中继；候选地址只做IPv4。公网TCP/UDP/域名转发始终走中继。直连断开时桌面/剪贴板可自动经中继重启，shell/文件/显示器列表需重跑，CLI一次性命令中途断链也需重跑。
+- **P2P direct links are NAT-limited and cover remote control only.** Symmetric NAT, strict firewalls, carrier-grade NAT, blocked UDP, or IPv6-only reachability will usually fall back to relay; candidates are IPv4-only. Public TCP/UDP/domain forwarding always relays. On a direct drop, desktop/clipboard restart over the relay automatically, while shell/files/monitor listing must be re-run, as must a one-shot CLI command dropped mid-run.
 
 ## 开发与测试 · Development and Testing
 

@@ -76,7 +76,10 @@ data class DomainSpec(
 data class ServeOptions(
     val enableShell: Boolean = false,
     val enableFiles: Boolean = false,
-    val fileRoot: File? = null
+    val fileRoot: File? = null,
+    /** Opt in to P2P direct links from operators (default off;
+     *  the operator must opt in too; failure falls back to relay). */
+    val p2p: Boolean = false
 )
 
 /**
@@ -120,6 +123,8 @@ class TunnelClient(
          * retry. No token was sent on the failed connection.
          */
         fun onTlsFailure(error: TlsException) {}
+        /** P2P direct-link state changed (direct vs relay). */
+        fun onP2pState(direct: Boolean, peer: String, message: String) {}
     }
 
     /** Frame-byte counters for the traffic graph (decrypted, headers included). */
@@ -154,6 +159,12 @@ class TunnelClient(
     /** In-flight uploads, by request id: bounded chunk queues. */
     private val uploads = ConcurrentHashMap<Int, LinkedBlockingQueue<Frame>>()
 
+    /** Live P2P direct links (closed on stop / session end). */
+    private val p2pLinks = ConcurrentHashMap.newKeySet<P2pLink>()
+    /** Local id space for direct-link requests (never collides
+     *  with relay wire ids in the shared upload map). */
+    private val nextLocalId = java.util.concurrent.atomic.AtomicInteger(1_000_000)
+
     private val shellPermits = Semaphore(MAX_SHELL_RUNS)
     private val transferPermits = Semaphore(MAX_TRANSFERS)
 
@@ -176,6 +187,7 @@ class TunnelClient(
     /** Stop the client: close the control connection and every stream. */
     fun stop() {
         running.set(false)
+        for (link in p2pLinks) link.close()
         closeQuietly(controlSocket)
         for (s in streams.values) closeQuietly(s)
         streams.clear()
@@ -333,8 +345,10 @@ class TunnelClient(
             listener.onStatus(
                 "serving on this device: shell ${onOff(serve.enableShell)}, " +
                     "files ${onOff(serve.enableFiles && serve.fileRoot != null)}, " +
+                    "p2p ${onOff(serve.p2p)}, " +
                     "desktop off (not available on Android)"
             )
+            val seenP2pSessions = SeenSessions()
 
             // Keepalive: ping the server every 20 seconds.
             val pingThread = Thread({
@@ -438,6 +452,8 @@ class TunnelClient(
                             }
                         }
                         is Frame.FileDataEnd -> uploads[frame.requestId]?.offer(frame)
+                        is Frame.P2pOffer ->
+                            handleP2pOffer(frame, ::send, seenP2pSessions)
                         is Frame.DesktopStart -> {
                             listener.onStatus("desktop session ${frame.sessionId} refused: sharing not available on Android")
                             send(
@@ -455,6 +471,7 @@ class TunnelClient(
                 pingThread.interrupt()
             }
         } finally {
+            for (link in p2pLinks) link.close()
             closeQuietly(socket)
             if (controlSocket === socket) controlSocket = null
             for (s in streams.values) closeQuietly(s)
@@ -735,6 +752,262 @@ class TunnelClient(
         sendQuietly(send, Frame.ShellExit(frame.sessionId, code, message))
     }
 
+
+    // -- P2P direct links (opt-in, default off) ---------------------------
+
+    private fun handleP2pOffer(
+        frame: Frame.P2pOffer,
+        send: (Frame) -> Unit,
+        seen: SeenSessions
+    ) {
+        fun refuse(message: String) {
+            sendQuietly(
+                send,
+                Frame.P2pAnswer(
+                    frame.sessionId, 0, false,
+                    ByteArray(32), ByteArray(32), emptyList(), message
+                )
+            )
+        }
+        if (!serve.p2p) {
+            listener.onStatus("p2p direct link refused: not enabled on this client")
+            refuse("p2p direct link is not enabled on this client (turn on the p2p opt-in in the app)")
+            return
+        }
+        if (frame.ttlSecs == 0 || !seen.checkAndRecord(frame.sessionId)) {
+            listener.onStatus("p2p offer refused: expired or replayed session")
+            refuse("p2p session expired or already used")
+            return
+        }
+        if (p2pLinks.size >= MAX_P2P_LINKS) {
+            refuse("too many p2p direct links")
+            return
+        }
+        val peerCandidates = P2pCandidates.parse(frame.candidates)
+        if (peerCandidates.isEmpty()) {
+            refuse("no usable p2p candidates")
+            return
+        }
+        Thread({
+            runP2pLink(frame, peerCandidates, send)
+        }, "ys-p2p-client").apply { isDaemon = true }.start()
+    }
+
+    private fun runP2pLink(
+        frame: Frame.P2pOffer,
+        peerCandidates: List<java.net.InetSocketAddress>,
+        send: (Frame) -> Unit
+    ) {
+        var answered = false
+        try {
+            val serverAddr = try {
+                java.net.InetSocketAddress(
+                    java.net.InetAddress.getByName(serverHost), serverPort
+                )
+            } catch (e: Exception) {
+                null
+            }
+            val (localPort, myCandidates) = P2pCandidates.gather(serverAddr)
+            val ephemeral = EphemeralKey.generate()
+            val keys = ephemeral.derive(
+                frame.publicKey, frame.token, frame.sessionId, P2pRole.CLIENT
+            )
+            send(
+                Frame.P2pAnswer(
+                    frame.sessionId, 0, true,
+                    ByteArray(32), ephemeral.publicKey,
+                    P2pCandidates.format(myCandidates), ""
+                )
+            )
+            answered = true
+            val link = p2pEstablish(
+                localPort, peerCandidates, keys, frame.sessionId, P2pRole.CLIENT
+            )
+            p2pLinks.add(link)
+            val peerText = P2pCandidates.format(listOf(link.peer)).first()
+            listener.onStatus("p2p direct link established via $peerText")
+            listener.onP2pState(true, peerText, "direct link established")
+            try {
+                serveDirectLink(link)
+            } finally {
+                p2pLinks.remove(link)
+                listener.onStatus("p2p direct link closed; back on relay")
+                listener.onP2pState(false, "", "direct link lost; back on relay")
+            }
+        } catch (e: Exception) {
+            if (!answered) {
+                sendQuietly(
+                    send,
+                    Frame.P2pAnswer(
+                        frame.sessionId, 0, false,
+                        ByteArray(32), ByteArray(32), emptyList(),
+                        "p2p setup failed: ${e.message}"
+                    )
+                )
+            }
+            listener.onStatus("p2p direct link failed: ${e.message}; staying on relay")
+            listener.onP2pState(false, "", "${e.message}; staying on relay")
+        }
+    }
+
+    /**
+     * Serve operator frames over one direct link, through the
+     * same opt-in gates as relay. Operator ids are translated
+     * into a local id space so they cannot collide with relay
+     * wire ids in the shared maps.
+     */
+    private fun serveDirectLink(link: P2pLink) {
+        val idMap = DirectIdMap(nextLocalId)
+        val directSend: (Frame) -> Unit = { frame ->
+            val translated = idMap.outbound(frame)
+            if (translated != null) {
+                synchronized(link) { FrameCodec.writeFrame(link.output, translated) }
+            }
+        }
+        val input = java.io.DataInputStream(link.input)
+        try {
+            while (true) {
+                val raw = FrameCodec.readFrame(input) ?: break
+                val frame = idMap.inbound(raw) ?: continue
+                when (frame) {
+                    is Frame.ShellRun -> handleShellRun(frame, directSend)
+                    is Frame.FileList -> handleFileList(frame, directSend)
+                    is Frame.FileGet -> handleFileGet(frame, directSend)
+                    is Frame.FilePut -> handleFilePut(frame, directSend)
+                    is Frame.FileData -> {
+                        val queue = uploads[frame.requestId]
+                        if (queue != null && !queue.offer(frame)) {
+                            uploads.remove(frame.requestId)
+                            queue.offer(Frame.FileDataEnd(frame.requestId))
+                        }
+                    }
+                    is Frame.FileDataEnd -> uploads[frame.requestId]?.offer(frame)
+                    is Frame.Ping -> sendQuietly(directSend, Frame.Pong)
+                    is Frame.DesktopStart -> sendQuietly(
+                        directSend,
+                        Frame.DesktopStartAck(
+                            frame.sessionId, false,
+                            "desktop sharing is not available in the Android client",
+                            0, 0
+                        )
+                    )
+                    is Frame.DesktopMonitorsRequest -> sendQuietly(
+                        directSend,
+                        Frame.DesktopMonitors(
+                            frame.requestId, false,
+                            "desktop sharing is not available in the Android client",
+                            emptyList()
+                        )
+                    )
+                    is Frame.ClipboardSyncState -> {
+                        if (frame.enabled) {
+                            sendQuietly(
+                                directSend,
+                                Frame.ClipboardSyncState(
+                                    frame.sessionId, false,
+                                    "clipboard sync is not available in the Android client"
+                                )
+                            )
+                        }
+                    }
+                    else -> { /* not an operator request; ignore */ }
+                }
+            }
+        } catch (ignored: Exception) {
+            // Link ended; cleanup below.
+        } finally {
+            // Abort uploads that were riding this link.
+            for (localId in idMap.liveLocalIds()) {
+                uploads.remove(localId)?.offer(Frame.FileDataEnd(localId))
+            }
+            link.close()
+        }
+    }
+
+    /**
+     * Operator id <-> local id translation for one direct link,
+     * per request kind. Start frames allocate; continuing frames
+     * must already be mapped; terminal replies remove the mapping.
+     */
+    private class DirectIdMap(
+        private val nextLocalId: java.util.concurrent.atomic.AtomicInteger
+    ) {
+        private val toLocal = HashMap<Pair<String, Int>, Int>()
+        private val toRemote = HashMap<Int, Pair<String, Int>>()
+
+        @Synchronized
+        fun liveLocalIds(): List<Int> = toRemote.keys.toList()
+
+        @Synchronized
+        private fun alloc(kind: String, remote: Int): Int {
+            val local = nextLocalId.getAndIncrement()
+            toLocal[kind to remote] = local
+            toRemote[local] = kind to remote
+            return local
+        }
+
+        @Synchronized
+        private fun lookup(kind: String, remote: Int): Int? = toLocal[kind to remote]
+
+        fun inbound(frame: Frame): Frame? = when (frame) {
+            is Frame.ShellRun -> frame.copy(sessionId = alloc("shell", frame.sessionId))
+            is Frame.FileList -> frame.copy(requestId = alloc("file", frame.requestId))
+            is Frame.FileGet -> frame.copy(requestId = alloc("file", frame.requestId))
+            is Frame.FilePut -> frame.copy(requestId = alloc("file", frame.requestId))
+            is Frame.FileData -> lookup("file", frame.requestId)
+                ?.let { frame.copy(requestId = it) }
+            is Frame.FileDataEnd -> lookup("file", frame.requestId)
+                ?.let { frame.copy(requestId = it) }
+            is Frame.DesktopStart -> frame.copy(sessionId = alloc("desktop", frame.sessionId))
+            is Frame.DesktopMonitorsRequest ->
+                frame.copy(requestId = alloc("monitors", frame.requestId))
+            is Frame.ClipboardSyncState ->
+                if (frame.enabled) {
+                    frame.copy(sessionId = alloc("clipboard", frame.sessionId))
+                } else {
+                    lookup("clipboard", frame.sessionId)
+                        ?.let { frame.copy(sessionId = it) }
+                }
+            else -> frame
+        }
+
+        @Synchronized
+        private fun back(local: Int, terminal: Boolean): Int? {
+            val remote = toRemote[local]?.second ?: return null
+            if (terminal) {
+                val kind = toRemote.remove(local)?.first
+                if (kind != null) toLocal.remove(kind to remote)
+            }
+            return remote
+        }
+
+        fun outbound(frame: Frame): Frame? = when (frame) {
+            is Frame.ShellOutput -> back(frame.sessionId, false)
+                ?.let { frame.copy(sessionId = it) }
+            is Frame.ShellExit -> back(frame.sessionId, true)
+                ?.let { frame.copy(sessionId = it) }
+            is Frame.FileListResult -> back(frame.requestId, true)
+                ?.let { frame.copy(requestId = it) }
+            is Frame.FileGetMeta -> back(frame.requestId, !frame.ok)
+                ?.let { frame.copy(requestId = it) }
+            is Frame.FileData -> back(frame.requestId, false)
+                ?.let { frame.copy(requestId = it) }
+            is Frame.FileDataEnd -> back(frame.requestId, true)
+                ?.let { frame.copy(requestId = it) }
+            is Frame.FilePutAck -> back(frame.requestId, !frame.ok)
+                ?.let { frame.copy(requestId = it) }
+            is Frame.FileResult -> back(frame.requestId, true)
+                ?.let { frame.copy(requestId = it) }
+            is Frame.DesktopStartAck -> back(frame.sessionId, true)
+                ?.let { frame.copy(sessionId = it) }
+            is Frame.DesktopMonitors -> back(frame.requestId, true)
+                ?.let { frame.copy(requestId = it) }
+            is Frame.ClipboardSyncState -> back(frame.sessionId, !frame.enabled)
+                ?.let { frame.copy(sessionId = it) }
+            else -> frame
+        }
+    }
+
     // -- file serving (opt-in, default off, confined root) ----------------
 
     private fun filesEnabled(): Boolean = serve.enableFiles && serve.fileRoot != null
@@ -970,6 +1243,7 @@ class TunnelClient(
         private const val MAX_UDP_SESSIONS = 1024
         private const val UDP_IDLE_TIMEOUT_MS = 60_000L
         private const val MAX_SHELL_RUNS = 2
+        private const val MAX_P2P_LINKS = 4
         private const val MAX_TRANSFERS = 4
         private const val MAX_LIST_ENTRIES = 512
         private const val MAX_FILE_SIZE = 100L * 1024 * 1024

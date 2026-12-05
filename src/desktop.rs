@@ -2779,6 +2779,9 @@ impl InputQueue {
 }
 
 struct SessionEntry {
+    /// Reply path for this session: the server-relay sink, or a
+    /// P2P direct link's sink when the operator came direct.
+    sink: FrameSink,
     generation: u64,
     size: Arc<Mutex<Option<(u16, u16)>>>,
     queue: Arc<InputQueue>,
@@ -2802,9 +2805,11 @@ struct ServiceInner {
     /// desktop sessions: clipboard sync works with or without
     /// screen sharing, but shares the helper process so X11
     /// clipboard access is isolated the same way (audit H6).
-    clipboard_sessions: HashSet<u32>,
-    /// Display-list requests waiting on the helper, by request id.
-    monitor_requests: HashSet<u32>,
+    /// session id -> reply sink (relay or direct link).
+    clipboard_sessions: HashMap<u32, FrameSink>,
+    /// Display-list requests waiting on the helper, by request
+    /// id, with the reply sink for each.
+    monitor_requests: HashMap<u32, FrameSink>,
 }
 
 /// Desktop sessions for one control connection, backed by a helper
@@ -2838,8 +2843,8 @@ impl DesktopService {
                 sessions: HashMap::new(),
                 helper: None,
                 closing: false,
-                clipboard_sessions: HashSet::new(),
-                monitor_requests: HashSet::new(),
+                clipboard_sessions: HashMap::new(),
+                monitor_requests: HashMap::new(),
             })),
             next_generation: AtomicU64::new(1),
             clipboard_backend,
@@ -2856,6 +2861,19 @@ impl DesktopService {
     /// message in a DesktopStartAck; on `Ok` the helper's ack (or
     /// refusal) is forwarded asynchronously through the sink.
     pub async fn start(&self, session_id: u32, cfg: DesktopConfig) -> Result<(), String> {
+        self.start_with_sink(session_id, cfg, self.sink.clone())
+            .await
+    }
+
+    /// Like [`DesktopService::start`], but the session's frames
+    /// and acks go to `sink` (a P2P direct link) instead of the
+    /// default relay sink.
+    pub async fn start_with_sink(
+        &self,
+        session_id: u32,
+        cfg: DesktopConfig,
+        sink: FrameSink,
+    ) -> Result<(), String> {
         self.cleanup_stale();
         let generation = self.next_generation.fetch_add(1, Ordering::SeqCst);
         let queue = Arc::new(InputQueue::new());
@@ -2887,6 +2905,7 @@ impl DesktopService {
             inner.sessions.insert(
                 session_id,
                 SessionEntry {
+                    sink: sink.clone(),
                     generation,
                     size,
                     queue,
@@ -2922,7 +2941,6 @@ impl DesktopService {
         // Ack watchdog: a helper that never acks (hung X server,
         // wrong binary, ...) must not leave the operator hanging.
         let inner = self.inner.clone();
-        let sink = self.sink.clone();
         tokio::spawn(async move {
             tokio::time::sleep(HELPER_ACK_TIMEOUT).await;
             let hung = {
@@ -3044,6 +3062,16 @@ impl DesktopService {
     /// itself. Enumeration runs in the helper so an X11 failure
     /// cannot take the tunnel client with it (audit H6).
     pub async fn monitors(&self, request_id: u32) -> Result<(), String> {
+        self.monitors_with_sink(request_id, self.sink.clone())
+            .await
+    }
+
+    /// Like [`DesktopService::monitors`], answering on `sink`.
+    pub async fn monitors_with_sink(
+        &self,
+        request_id: u32,
+        sink: FrameSink,
+    ) -> Result<(), String> {
         let cmd_tx = {
             let mut inner = self.inner.lock().unwrap();
             if inner.closing {
@@ -3053,7 +3081,7 @@ impl DesktopService {
                 return Err("too many display-list requests in flight".to_string());
             }
             let cmd_tx = self.ensure_helper(&mut inner)?;
-            inner.monitor_requests.insert(request_id);
+            inner.monitor_requests.insert(request_id, sink);
             cmd_tx
         };
         let frame = Frame::DesktopMonitorsRequest {
@@ -3114,6 +3142,17 @@ impl DesktopService {
     /// `ClipboardSyncState` is sent through the sink. `Err` is a
     /// refusal message for that state frame.
     pub async fn clipboard_enable(&self, session_id: u32) -> Result<(), String> {
+        self.clipboard_enable_with_sink(session_id, self.sink.clone())
+            .await
+    }
+
+    /// Like [`DesktopService::clipboard_enable`], answering and
+    /// syncing on `sink` (a P2P direct link).
+    pub async fn clipboard_enable_with_sink(
+        &self,
+        session_id: u32,
+        sink: FrameSink,
+    ) -> Result<(), String> {
         if let Some(backend) = &self.clipboard_backend {
             let first = {
                 let mut inner = self.inner.lock().unwrap();
@@ -3121,7 +3160,7 @@ impl DesktopService {
                     return Err("desktop service is shutting down".to_string());
                 }
                 let first = inner.clipboard_sessions.is_empty();
-                inner.clipboard_sessions.insert(session_id);
+                inner.clipboard_sessions.insert(session_id, sink.clone());
                 first
             };
             if first {
@@ -3143,8 +3182,7 @@ impl DesktopService {
                 self.spawn_clipboard_watcher(backend.clone());
             }
             tracing::info!("clipboard sync session {} enabled", session_id);
-            let _ = self
-                .sink
+            let _ = sink
                 .send_control(Frame::ClipboardSyncState {
                     session_id,
                     enabled: true,
@@ -3159,7 +3197,7 @@ impl DesktopService {
                 return Err("desktop service is shutting down".to_string());
             }
             let cmd_tx = self.ensure_helper(&mut inner)?;
-            inner.clipboard_sessions.insert(session_id);
+            inner.clipboard_sessions.insert(session_id, sink);
             cmd_tx
         };
         let frame = Frame::ClipboardSyncState {
@@ -3191,7 +3229,7 @@ impl DesktopService {
     pub async fn clipboard_disable(&self, session_id: u32) {
         let (was_present, now_empty, cmd_tx) = {
             let mut inner = self.inner.lock().unwrap();
-            let was_present = inner.clipboard_sessions.remove(&session_id);
+            let was_present = inner.clipboard_sessions.remove(&session_id).is_some();
             (
                 was_present,
                 inner.clipboard_sessions.is_empty(),
@@ -3226,12 +3264,14 @@ impl DesktopService {
     /// clipboard; oversize/invalid payloads are dropped with a
     /// notice state frame back to the operator.
     pub async fn clipboard_set(&self, session_id: u32, data: Vec<u8>) {
-        let live = self
+        let session_sink = self
             .inner
             .lock()
             .unwrap()
             .clipboard_sessions
-            .contains(&session_id);
+            .get(&session_id)
+            .cloned();
+        let live = session_sink.is_some();
         if !live {
             tracing::info!(
                 "clipboard text for unknown/disabled session {}; ignored",
@@ -3259,8 +3299,8 @@ impl DesktopService {
             };
             if let Some(message) = notice {
                 tracing::info!("clipboard session {}: {}", session_id, message);
-                let _ = self
-                    .sink
+                let notice_sink = session_sink.unwrap_or_else(|| self.sink.clone());
+                let _ = notice_sink
                     .send_control(Frame::ClipboardSyncState {
                         session_id,
                         enabled: true,
@@ -3293,18 +3333,16 @@ impl DesktopService {
     /// and read errors as notice state frames.
     fn spawn_clipboard_watcher(&self, backend: Arc<dyn ClipboardBackend>) {
         let inner = self.inner.clone();
-        let sink = self.sink.clone();
-        let sessions = move || -> Vec<u32> {
+        let sessions = move || -> Vec<(u32, FrameSink)> {
             inner
                 .lock()
                 .unwrap()
                 .clipboard_sessions
                 .iter()
-                .copied()
+                .map(|(id, sink)| (*id, sink.clone()))
                 .collect()
         };
         let sessions_notice = sessions.clone();
-        let sink_notice = sink.clone();
         let handle = tokio::runtime::Handle::try_current().ok();
         let handle_notice = handle.clone();
         let watcher = spawn_watcher(
@@ -3313,8 +3351,7 @@ impl DesktopService {
             CLIPBOARD_POLL_INTERVAL,
             move |text| {
                 let Some(handle) = &handle else { return };
-                for session_id in sessions() {
-                    let sink = sink.clone();
+                for (session_id, sink) in sessions() {
                     let data = text.clone().into_bytes();
                     handle.spawn(async move {
                         let _ = tokio::time::timeout(
@@ -3327,8 +3364,7 @@ impl DesktopService {
             },
             move |message| {
                 let Some(handle) = &handle_notice else { return };
-                for session_id in sessions_notice() {
-                    let sink = sink_notice.clone();
+                for (session_id, sink) in sessions_notice() {
                     let message = message.clone();
                     handle.spawn(async move {
                         let _ = tokio::time::timeout(
@@ -3381,6 +3417,35 @@ impl DesktopService {
                     }
                 }
             }
+        }
+    }
+
+    /// End every desktop/clipboard session owned by `sink_id`
+    /// (a P2P direct link that just died). Sessions on other
+    /// paths (relay, other links) are untouched.
+    pub async fn stop_sessions_for_sink(&self, sink_id: u64) {
+        let (desktop_ids, clipboard_ids): (Vec<u32>, Vec<u32>) = {
+            let inner = self.inner.lock().unwrap();
+            (
+                inner
+                    .sessions
+                    .iter()
+                    .filter(|(_, e)| e.sink.id() == sink_id)
+                    .map(|(id, _)| *id)
+                    .collect(),
+                inner
+                    .clipboard_sessions
+                    .iter()
+                    .filter(|(_, sink)| sink.id() == sink_id)
+                    .map(|(id, _)| *id)
+                    .collect(),
+            )
+        };
+        for session_id in desktop_ids {
+            self.stop(session_id).await;
+        }
+        for session_id in clipboard_ids {
+            self.clipboard_disable(session_id).await;
         }
     }
 
@@ -3528,17 +3593,19 @@ async fn helper_reader(
         };
         match frame {
             Frame::DesktopFrame { session_id, .. } => {
-                let live = {
+                let session_sink = {
                     let inner = inner.lock().unwrap();
-                    matches!(inner.sessions.get(&session_id),
-                        Some(e) if e.stopping_since.is_none())
+                    match inner.sessions.get(&session_id) {
+                        Some(e) if e.stopping_since.is_none() => Some(e.sink.clone()),
+                        _ => None,
+                    }
                 };
-                if live {
+                if let Some(session_sink) = session_sink {
                     // Latest-frame mailbox: never blocks, stale
                     // frames are overwritten in the sink. An
                     // overwritten diff frame may be the base of
                     // the next delta, so ask for a keyframe.
-                    if sink.send_desktop(frame) {
+                    if session_sink.send_desktop(frame) {
                         request_keyframe(&inner, session_id, 0);
                     }
                 }
@@ -3550,8 +3617,13 @@ async fn helper_reader(
                 height,
                 ..
             } => {
-                {
+                let session_sink = {
                     let mut inner = inner.lock().unwrap();
+                    let session_sink = inner
+                        .sessions
+                        .get(&session_id)
+                        .map(|e| e.sink.clone())
+                        .unwrap_or_else(|| sink.clone());
                     if let Some(entry) = inner.sessions.get_mut(&session_id) {
                         entry.acked = true;
                         if ok && width <= u16::MAX as u32 && height <= u16::MAX as u32 {
@@ -3566,30 +3638,43 @@ async fn helper_reader(
                             entry.forwarder.abort();
                         }
                     }
-                }
-                let _ =
-                    tokio::time::timeout(Duration::from_secs(5), sink.send_control(frame)).await;
+                    session_sink
+                };
+                let _ = tokio::time::timeout(
+                    Duration::from_secs(5),
+                    session_sink.send_control(frame),
+                )
+                .await;
             }
             Frame::DesktopStop { session_id } => {
-                {
+                let session_sink = {
                     let mut inner = inner.lock().unwrap();
-                    if let Some(entry) = inner.sessions.remove(&session_id) {
-                        entry.queue.close();
-                        entry.forwarder.abort();
+                    match inner.sessions.remove(&session_id) {
+                        Some(entry) => {
+                            entry.queue.close();
+                            entry.forwarder.abort();
+                            entry.sink.clone()
+                        }
+                        None => sink.clone(),
                     }
-                }
-                let _ =
-                    tokio::time::timeout(Duration::from_secs(5), sink.send_control(frame)).await;
+                };
+                let _ = tokio::time::timeout(
+                    Duration::from_secs(5),
+                    session_sink.send_control(frame),
+                )
+                .await;
             }
             Frame::DesktopMonitors { request_id, .. } => {
                 let pending = {
                     let mut inner = inner.lock().unwrap();
                     inner.monitor_requests.remove(&request_id)
                 };
-                if pending {
-                    let _ =
-                        tokio::time::timeout(Duration::from_secs(5), sink.send_control(frame))
-                            .await;
+                if let Some(request_sink) = pending {
+                    let _ = tokio::time::timeout(
+                        Duration::from_secs(5),
+                        request_sink.send_control(frame),
+                    )
+                    .await;
                 } else {
                     tracing::info!(
                         "desktop helper sent a display list for unknown request {}; dropped",
@@ -3603,7 +3688,7 @@ async fn helper_reader(
                 height,
                 ..
             } => {
-                let live = {
+                let session_sink = {
                     let mut inner = inner.lock().unwrap();
                     match inner.sessions.get_mut(&session_id) {
                         Some(entry) => {
@@ -3618,15 +3703,17 @@ async fn helper_reader(
                                 *entry.size.lock().unwrap() =
                                     Some((width as u16, height as u16));
                             }
-                            true
+                            Some(entry.sink.clone())
                         }
-                        None => false,
+                        None => None,
                     }
                 };
-                if live {
-                    let _ =
-                        tokio::time::timeout(Duration::from_secs(5), sink.send_control(frame))
-                            .await;
+                if let Some(session_sink) = session_sink {
+                    let _ = tokio::time::timeout(
+                        Duration::from_secs(5),
+                        session_sink.send_control(frame),
+                    )
+                    .await;
                 }
             }
             Frame::ClipboardSet { session_id, .. }
@@ -3635,10 +3722,10 @@ async fn helper_reader(
                 // state frame with enabled=false is terminal
                 // (refusal / helper-side failure): drop the
                 // session so later text for it is ignored.
-                let live = {
+                let session_sink = {
                     let mut inner = inner.lock().unwrap();
-                    let live = inner.clipboard_sessions.contains(&session_id);
-                    if live
+                    let session_sink = inner.clipboard_sessions.get(&session_id).cloned();
+                    if session_sink.is_some()
                         && matches!(
                             frame,
                             Frame::ClipboardSyncState { enabled: false, .. }
@@ -3646,12 +3733,14 @@ async fn helper_reader(
                     {
                         inner.clipboard_sessions.remove(&session_id);
                     }
-                    live
+                    session_sink
                 };
-                if live {
-                    let _ =
-                        tokio::time::timeout(Duration::from_secs(5), sink.send_control(frame))
-                            .await;
+                if let Some(session_sink) = session_sink {
+                    let _ = tokio::time::timeout(
+                        Duration::from_secs(5),
+                        session_sink.send_control(frame),
+                    )
+                    .await;
                 }
             }
             other => {
@@ -3664,17 +3753,19 @@ async fn helper_reader(
     let (closing, ended, clipboard_ended, monitor_ended) = {
         let mut inner = inner.lock().unwrap();
         inner.helper = None;
-        let ended: Vec<(u32, bool)> = inner
+        let ended: Vec<(u32, bool, FrameSink)> = inner
             .sessions
             .drain()
             .map(|(id, entry)| {
                 entry.queue.close();
                 entry.forwarder.abort();
-                (id, entry.acked)
+                (id, entry.acked, entry.sink.clone())
             })
             .collect();
-        let clipboard_ended: Vec<u32> = inner.clipboard_sessions.drain().collect();
-        let monitor_ended: Vec<u32> = inner.monitor_requests.drain().collect();
+        let clipboard_ended: Vec<(u32, FrameSink)> =
+            inner.clipboard_sessions.drain().collect();
+        let monitor_ended: Vec<(u32, FrameSink)> =
+            inner.monitor_requests.drain().collect();
         (inner.closing, ended, clipboard_ended, monitor_ended)
     };
     if !closing && (!ended.is_empty() || !clipboard_ended.is_empty() || !monitor_ended.is_empty())
@@ -3685,9 +3776,9 @@ async fn helper_reader(
                 ended.len()
             );
         }
-        for (session_id, acked) in ended {
+        for (session_id, acked, session_sink) in ended {
             if !acked {
-                let _ = sink
+                let _ = session_sink
                     .send_control(Frame::DesktopStartAck {
                         session_id,
                         ok: false,
@@ -3697,10 +3788,12 @@ async fn helper_reader(
                     })
                     .await;
             }
-            let _ = sink.send_control(Frame::DesktopStop { session_id }).await;
+            let _ = session_sink
+                .send_control(Frame::DesktopStop { session_id })
+                .await;
         }
-        for session_id in clipboard_ended {
-            let _ = sink
+        for (session_id, session_sink) in clipboard_ended {
+            let _ = session_sink
                 .send_control(Frame::ClipboardSyncState {
                     session_id,
                     enabled: false,
@@ -3708,8 +3801,8 @@ async fn helper_reader(
                 })
                 .await;
         }
-        for request_id in monitor_ended {
-            let _ = sink
+        for (request_id, request_sink) in monitor_ended {
+            let _ = request_sink
                 .send_control(Frame::DesktopMonitors {
                     request_id,
                     ok: false,

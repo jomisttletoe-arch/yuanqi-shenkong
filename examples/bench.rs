@@ -142,6 +142,7 @@ async fn start_stack(echo_port: u16, dir: &std::path::Path) -> u16 {
                 enable_shell: false,
                 enable_files: false,
                 clipboard_sync: false,
+                p2p: false,
                 clipboard_backend: None,
                 stats: None,
                 tls: ClientTlsOptions {

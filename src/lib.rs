@@ -13,6 +13,7 @@ pub mod dashboard;
 pub mod desktop;
 pub mod diff;
 pub mod operator;
+pub mod p2p;
 pub mod protocol;
 pub mod ratelimit;
 pub mod server;

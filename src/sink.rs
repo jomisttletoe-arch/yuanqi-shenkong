@@ -43,7 +43,7 @@
 use crate::protocol::{write_frame, Frame};
 use std::collections::{HashMap, VecDeque};
 use std::fmt;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::io::{AsyncWrite, AsyncWriteExt};
 use tokio::sync::{mpsc, Notify};
@@ -208,7 +208,15 @@ pub struct FrameSink {
     data_tx: mpsc::Sender<Frame>,
     mailbox: Arc<Mailbox>,
     close_state: Arc<CloseState>,
+    /// Process-unique sink identity. A client can hold several
+    /// sinks at once (server relay + P2P direct links); sessions
+    /// remember which sink owns them so replies route back over
+    /// the path the request arrived on, and a dead direct link
+    /// only tears down its own sessions.
+    id: u64,
 }
+
+static NEXT_SINK_ID: AtomicU64 = AtomicU64::new(1);
 
 impl fmt::Debug for FrameSink {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -228,6 +236,7 @@ impl FrameSink {
             data_tx,
             mailbox,
             close_state,
+            id: NEXT_SINK_ID.fetch_add(1, Ordering::Relaxed),
         }
     }
 
@@ -326,6 +335,11 @@ impl FrameSink {
     pub fn close(&self) {
         self.mailbox.clear_all();
         self.close_state.close();
+    }
+
+    /// Process-unique identity of this sink (clones share it).
+    pub fn id(&self) -> u64 {
+        self.id
     }
 
     /// True after [`FrameSink::close`] or after the writer died.

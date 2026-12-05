@@ -33,6 +33,23 @@ different from each other. Serving shell/files from this phone is
 refused cleanly with the protocol's own error frame. Desktop sharing
 from this phone is not available on Android and is shown as such.
 
+P2P direct links are implemented in source for both roles, off by
+default: the Connect tab has two switches (this-device client /
+operator), saved per profile, with status lines and `[直连 direct]` /
+`[中继 relay]` badges in the client list. As a client the phone still
+serves only shell/files over a direct link (desktop sharing and
+clipboard serving remain unsupported); as an operator it can reach
+shell/files/desktop/clipboard on a Rust client directly, with
+automatic relay fallback when punching fails or a link drops
+(desktop/clipboard restart over the relay; shell/files must be
+re-run). Signalling reuses the TLS control channel with one-time,
+30-second, session-bound punch tokens; data is ephemeral X25519 +
+HKDF-SHA256 + AES-256-GCM with no plaintext mode. Candidate IP
+addresses are exchanged through the server to the peer, so enabling
+P2P exposes them to the server and peer. Symmetric NAT, strict
+firewalls, CGNAT, blocked UDP, or IPv6-only reachability will
+usually fall back to relay; candidates are IPv4-only.
+
 - **Connect** — status card first, then server `host:port`, the TLS
   card (see below), the two token fields, client name, TCP forwards
   (`remote-port:local-host:local-port`, one per line), UDP forwards
@@ -182,6 +199,8 @@ android/
       Protocol.kt             #   compiles + tests on a plain JVM
       TunnelClient.kt         #   tunnel client (mirrors Rust client.rs)
       OperatorClient.kt       #   operator (mirrors Rust operator.rs)
+      P2p.kt                  #   P2P direct link: X25519, AES-GCM UDP stream
+      Profiles.kt             #   saved connection profiles (incl. P2P switches)
       Tls.kt                  #   TLS control channel: pinning/TOFU/CA trust, mTLS
       TrafficMeter.kt         #   frame-byte counters for the traffic graph
       Tokens.kt               #   split-credential rules (min 32 chars)
@@ -201,6 +220,25 @@ The core (`dev.yuanqi.core`) deliberately imports nothing from
 `android.*`, so it can be compiled and tested on a JVM without the
 Android SDK. The UI layer is thin: it owns the connections, drives the
 core from background threads, and posts results to the main thread.
+
+## Status (2026-12-05, P2P phase)
+
+P2P direct-link support implemented in source: signalling frames in
+`Protocol.kt` byte-identical to the Rust core, pure-Kotlin
+`core/P2p.kt` (BigInteger X25519 ladder for minSdk 26, HKDF-SHA256,
+AES-256-GCM reliable ordered UDP stream, candidate gathering with
+server reflection, per-candidate connected sockets with a
+single-socket fallback), operator routing/fallback in
+`OperatorClient.kt`, client serving in `TunnelClient.kt`, and
+Connect-tab switches, status lines, client-list badges, and
+per-profile persistence in the app layer. Verified: the pure-Kotlin
+core compiles with standalone kotlinc, and a JVM harness passed
+RFC 7748 X25519 vectors, loopback hole punching, 300000-byte bulk
+transfer, and reverse transfer with half-close. Not verified: the
+app layer has not been compiled against the Android SDK in this
+phase, no APK was built, nothing has run on a device, and no real
+cross-NAT punching has been tested. The manifest still declares
+exactly one permission (`INTERNET`).
 
 ## Status (2026-12-05, mTLS phase)
 

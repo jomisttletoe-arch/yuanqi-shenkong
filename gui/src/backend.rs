@@ -47,6 +47,9 @@ use std::sync::Arc;
 pub enum BackendCmd {
     ConnectOperator {
         server: String,
+        /// Opt in to P2P direct links for this operator session
+        /// (default off in settings; client must opt in too).
+        p2p: bool,
         token: String,
         /// TLS settings snapshot taken when Connect was clicked.
         tls: TlsSettings,
@@ -122,6 +125,11 @@ pub enum BackendCmd {
         client_id: u32,
         enabled: bool,
     },
+    /// Operator P2P direct-link switch (default off). Applies
+    /// to the live session and to the next connect.
+    SetP2p {
+        enabled: bool,
+    },
     /// Internal: the clipboard watcher saw a new local copy.
     ClipboardLocalText {
         text: String,
@@ -139,6 +147,7 @@ pub enum BackendCmd {
         enable_shell: bool,
         enable_files: bool,
         clipboard_sync: bool,
+        p2p: bool,
         /// TLS settings snapshot taken when Start was clicked.
         tls: TlsSettings,
     },
@@ -233,6 +242,10 @@ impl std::fmt::Debug for BackendCmd {
             BackendCmd::SetClipboardSync { client_id, enabled } => f
                 .debug_struct("SetClipboardSync")
                 .field("client_id", client_id)
+                .field("enabled", enabled)
+                .finish(),
+            BackendCmd::SetP2p { enabled } => f
+                .debug_struct("SetP2p")
                 .field("enabled", enabled)
                 .finish(),
             // Clipboard text may hold secrets: length only.
@@ -370,6 +383,7 @@ fn session_event_name(ev: &SessionEvent) -> &'static str {
         SessionEvent::DesktopMonitorSelected { .. } => "DesktopMonitorSelected",
         SessionEvent::ClipboardSyncState { .. } => "ClipboardSyncState",
         SessionEvent::ClipboardText { .. } => "ClipboardText",
+        SessionEvent::P2pState { .. } => "P2pState",
         SessionEvent::Error(_) => "Error",
     }
 }
@@ -385,6 +399,7 @@ fn client_event_name(ev: &ClientEvent) -> &'static str {
         ClientEvent::ForwardFailed { .. } => "ForwardFailed",
         ClientEvent::ConfigReloaded { .. } => "ConfigReloaded",
         ClientEvent::ForwardRemoved { .. } => "ForwardRemoved",
+        ClientEvent::P2pState { .. } => "P2pState",
     }
 }
 
@@ -483,6 +498,8 @@ struct Backend {
     clipboard_watcher: Option<ClipboardWatcher>,
     clipboard_session: Option<u32>,
     clipboard_client: Option<u32>,
+    /// Operator P2P opt-in, applied to each new session.
+    operator_p2p: bool,
 }
 
 impl Backend {
@@ -587,6 +604,7 @@ async fn backend_main(
         clipboard_watcher: None,
         clipboard_session: None,
         clipboard_client: None,
+        operator_p2p: false,
     };
     let mut tick = tokio::time::interval(Duration::from_millis(100));
     let mut traffic_tick = tokio::time::interval(Duration::from_secs(1));
@@ -645,6 +663,9 @@ async fn backend_main(
                 be.connect_task = None;
                 match done {
                     Ok(Ok((sess, ev_rx))) => {
+                        if be.operator_p2p {
+                            let _ = sess.set_p2p_enabled(true);
+                        }
                         be.session = Some(sess);
                         be.session_ev_rx = Some(ev_rx);
                     }
@@ -1035,7 +1056,13 @@ async fn handle_session_event(be: &mut Backend, ev: SessionEvent) {
 /// Returns false when the backend should exit.
 async fn handle_cmd(be: &mut Backend, cmd: BackendCmd) -> bool {
     match cmd {
-        BackendCmd::ConnectOperator { server, token, tls } => {
+        BackendCmd::ConnectOperator {
+            server,
+            token,
+            p2p,
+            tls,
+        } => {
+            be.operator_p2p = p2p;
             if be.session.is_some() {
                 be.emit(BackendEvent::OperatorConnectFailed(
                     "already connected as operator; disconnect first".to_string(),
@@ -1198,6 +1225,14 @@ async fn handle_cmd(be: &mut Backend, cmd: BackendCmd) -> bool {
         BackendCmd::SetClipboardSync { client_id, enabled } => {
             set_clipboard_sync(be, client_id, enabled).await;
         }
+        BackendCmd::SetP2p { enabled } => {
+            be.operator_p2p = enabled;
+            if let Some(sess) = &be.session {
+                if let Err(e) = sess.set_p2p_enabled(enabled) {
+                    be.emit_error(format!("p2p switch failed: {}", e)).await;
+                }
+            }
+        }
         BackendCmd::ClipboardLocalText { text } => {
             if let (Some(sess), Some(session_id)) = (&be.session, be.clipboard_session) {
                 match sess.send_clipboard_text(session_id, &text) {
@@ -1230,6 +1265,7 @@ async fn handle_cmd(be: &mut Backend, cmd: BackendCmd) -> bool {
             enable_shell,
             enable_files,
             clipboard_sync,
+            p2p,
             tls,
         } => {
             // Reap a finished task before the already-running
@@ -1285,6 +1321,7 @@ async fn handle_cmd(be: &mut Backend, cmd: BackendCmd) -> bool {
                 enable_shell,
                 enable_files,
                 clipboard_sync,
+                p2p,
                 clipboard_backend: None,
                 stats: Some(be.client_stats.clone()),
                 tls: build_tls_options(&tls, Role::Client, &be.trust_prompts),
@@ -1491,6 +1528,7 @@ mod tests {
     fn cmd_debug_never_shows_token_or_command() {
         let cmd = BackendCmd::ConnectOperator {
             server: "example.invalid:7000".to_string(),
+            p2p: false,
             token: "super-secret-token-value".to_string(),
             tls: TlsSettings {
                 fingerprint: None,

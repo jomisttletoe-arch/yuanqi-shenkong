@@ -28,7 +28,8 @@ const val DATA_CHUNK_SIZE = 32 * 1024
 // 0x20-0x2F file access, 0x30-0x3F remote desktop,
 // 0x40-0x4F tunnel breadth (UDP forwards, domain routing),
 // 0x50-0x5F clipboard text sync (opt-in at both ends, default off;
-// old peers ignore these frames and stay connected).
+// old peers ignore these frames and stay connected),
+// 0x60-0x6F P2P direct-link signalling (same opt-in rule).
 const val FRAME_AUTH_REQUEST = 0x01
 const val FRAME_AUTH_RESPONSE = 0x02
 const val FRAME_REGISTER_FORWARD = 0x03
@@ -92,6 +93,12 @@ const val FRAME_CLIPBOARD_SYNC_START = 0x50
 const val FRAME_CLIPBOARD_SYNC_STATE = 0x51
 /** One clipboard text (raw UTF-8 bytes, capped by MAX_CLIPBOARD_TEXT). */
 const val FRAME_CLIPBOARD_SET = 0x52
+/** Operator -> server: coordinate a P2P direct link to a client. */
+const val FRAME_P2P_REQUEST = 0x60
+/** Server -> client: one-time session/token + operator candidates/key. */
+const val FRAME_P2P_OFFER = 0x61
+/** Client -> server -> operator: answer (candidates/key or refusal). */
+const val FRAME_P2P_ANSWER = 0x62
 
 /** Largest clipboard text synced, in UTF-8 bytes (64 KiB). */
 const val MAX_CLIPBOARD_TEXT = 64 * 1024
@@ -225,6 +232,33 @@ sealed class Frame {
     // size cap itself so a bad payload is dropped with a notice
     // instead of breaking the connection. Never log the content.
     data class ClipboardSet(val sessionId: Int, val data: ByteArray) : Frame()
+    /**
+     * P2P signalling. [publicKey] is an ephemeral X25519 key;
+     * [candidates] are "ip:port" UDP addresses. The token/session
+     * pair is one-time and short-lived; never log token or keys.
+     */
+    data class P2pRequest(
+        val requestId: Int, val clientId: Int,
+        val publicKey: ByteArray, val candidates: List<String>
+    ) : Frame() {
+        override fun toString(): String =
+            "P2pRequest(requestId=$requestId, clientId=$clientId, candidates=${candidates.size})"
+    }
+    data class P2pOffer(
+        val sessionId: ByteArray, val token: ByteArray, val ttlSecs: Int,
+        val publicKey: ByteArray, val candidates: List<String>
+    ) : Frame() {
+        override fun toString(): String =
+            "P2pOffer(ttlSecs=$ttlSecs, candidates=${candidates.size})"
+    }
+    data class P2pAnswer(
+        val sessionId: ByteArray, val requestId: Int, val ok: Boolean,
+        val token: ByteArray, val publicKey: ByteArray,
+        val candidates: List<String>, val message: String
+    ) : Frame() {
+        override fun toString(): String =
+            "P2pAnswer(ok=$ok, candidates=${candidates.size}, messageLen=${message.length})"
+    }
     /** A frame type this build does not know yet; kept, not an error. */
     data class Unknown(val type: Int, val payload: ByteArray) : Frame()
 }
@@ -542,6 +576,31 @@ object FrameCodec {
                 out.u32(frame.sessionId)
                 out.raw(frame.data)
             }
+            is Frame.P2pRequest -> {
+                out.u8(FRAME_P2P_REQUEST)
+                out.u32(frame.requestId)
+                out.u32(frame.clientId)
+                out.raw(frame.publicKey)
+                out.candidates(frame.candidates)
+            }
+            is Frame.P2pOffer -> {
+                out.u8(FRAME_P2P_OFFER)
+                out.raw(frame.sessionId)
+                out.raw(frame.token)
+                out.u32(frame.ttlSecs)
+                out.raw(frame.publicKey)
+                out.candidates(frame.candidates)
+            }
+            is Frame.P2pAnswer -> {
+                out.u8(FRAME_P2P_ANSWER)
+                out.raw(frame.sessionId)
+                out.u32(frame.requestId)
+                out.u8(if (frame.ok) 1 else 0)
+                out.raw(frame.token)
+                out.raw(frame.publicKey)
+                out.candidates(frame.candidates)
+                out.raw(frame.message.toByteArray(StandardCharsets.UTF_8))
+            }
             is Frame.Unknown -> {
                 out.u8(frame.type)
                 out.raw(frame.payload)
@@ -808,6 +867,31 @@ object FrameCodec {
                 val sessionId = r.u32()
                 Frame.ClipboardSet(sessionId, r.restBytes())
             }
+            FRAME_P2P_REQUEST -> {
+                val requestId = r.u32()
+                val clientId = r.u32()
+                val publicKey = r.bytes(32)
+                Frame.P2pRequest(requestId, clientId, publicKey, r.candidates())
+            }
+            FRAME_P2P_OFFER -> {
+                val sessionId = r.bytes(16)
+                val token = r.bytes(32)
+                val ttlSecs = r.u32()
+                val publicKey = r.bytes(32)
+                Frame.P2pOffer(sessionId, token, ttlSecs, publicKey, r.candidates())
+            }
+            FRAME_P2P_ANSWER -> {
+                val sessionId = r.bytes(16)
+                val requestId = r.u32()
+                val ok = r.bool()
+                val token = r.bytes(32)
+                val publicKey = r.bytes(32)
+                val candidates = r.candidates()
+                Frame.P2pAnswer(
+                    sessionId, requestId, ok, token, publicKey,
+                    candidates, r.restString()
+                )
+            }
             else -> Frame.Unknown(ty, r.restBytes())
         }
     }
@@ -877,6 +961,12 @@ private class FrameWriter {
         buf.write(bytes)
     }
     fun raw(bytes: ByteArray) { buf.write(bytes) }
+    /** Candidate list: count u8, then u16-prefixed strings (cap 16). */
+    fun candidates(list: List<String>) {
+        require(list.size <= 16) { "too many p2p candidates" }
+        u8(list.size)
+        for (c in list) str(c)
+    }
     fun toByteArray(): ByteArray = buf.toByteArray()
 }
 
@@ -918,4 +1008,10 @@ private class FrameReader(private val src: ByteArray) {
     fun bytes(n: Int): ByteArray { need(n); val b = src.copyOfRange(pos, pos + n); pos += n; return b }
     fun restBytes(): ByteArray { val b = src.copyOfRange(pos, src.size); pos = src.size; return b }
     fun restString(): String = String(restBytes(), StandardCharsets.UTF_8)
+    /** Candidate list: count u8, then u16-prefixed strings (cap 16). */
+    fun candidates(): List<String> {
+        val count = u8()
+        if (count > 16) throw IOException("too many p2p candidates")
+        return List(count) { str() }
+    }
 }

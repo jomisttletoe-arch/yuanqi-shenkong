@@ -28,6 +28,8 @@
 //! 0x40-0x4F  tunnel breadth: UDP forwards, HTTP/HTTPS domain
 //!            routing, unregister / server-removed notices
 //! 0x50-0x5F  clipboard text sync (opt-in on both ends)
+//! 0x60-0x6F  P2P direct link signalling (opt-in on both ends;
+//!            the data plane itself is encrypted UDP, see p2p.rs)
 //! 0xF0-0xFF  reserved
 //! ```
 
@@ -94,7 +96,10 @@ fn max_frame_size_for(ty: u8) -> usize {
         | FRAME_UNREGISTER_ACK
         | FRAME_FORWARD_REMOVED
         | FRAME_CLIPBOARD_SYNC_START
-        | FRAME_CLIPBOARD_SYNC_STATE => 64 * 1024,
+        | FRAME_CLIPBOARD_SYNC_STATE
+        | FRAME_P2P_REQUEST
+        | FRAME_P2P_OFFER
+        | FRAME_P2P_ANSWER => 64 * 1024,
         _ => MAX_FRAME_SIZE, // Unknown: forward compatibility.
     }
 }
@@ -178,6 +183,10 @@ pub const FRAME_FORWARD_REMOVED: u8 = 0x49;
 pub const FRAME_CLIPBOARD_SYNC_START: u8 = 0x50;
 pub const FRAME_CLIPBOARD_SYNC_STATE: u8 = 0x51;
 pub const FRAME_CLIPBOARD_SET: u8 = 0x52;
+// --- P2P direct link signalling (frame range 0x60-0x6F) ---
+pub const FRAME_P2P_REQUEST: u8 = 0x60;
+pub const FRAME_P2P_OFFER: u8 = 0x61;
+pub const FRAME_P2P_ANSWER: u8 = 0x62;
 
 /// Maximum clipboard text carried by one ClipboardSet frame, in
 /// UTF-8 bytes (64 KiB). Larger local clipboard content is dropped
@@ -794,6 +803,74 @@ pub enum Frame {
         session_id: u32,
         data: Vec<u8>,
     },
+    // --- P2P direct link signalling (frame range 0x60-0x6F) ---
+    //
+    // The operator asks the server to coordinate a direct UDP
+    // link to one client. The server mints a one-time session id
+    // + punch token, forwards the operator's candidates and
+    // ephemeral X25519 public key to the client as P2pOffer, and
+    // forwards the client's P2pAnswer (its candidates + public
+    // key, or a refusal) back to the operator with the token
+    // filled in. Both ends then punch (see p2p.rs); signalling
+    // state on the server is forgotten as soon as the answer is
+    // forwarded, and expires after a short TTL otherwise, so a
+    // token can never be replayed for a second link.
+    //
+    //   P2pRequest : request_id u32, client_id u32,
+    //                public_key 32 bytes, candidate count u8,
+    //                then per candidate a u16-prefixed string
+    //                ("ip:port")
+    //   P2pOffer   : session_id 16 bytes, token 32 bytes,
+    //                ttl_secs u32, public_key 32 bytes,
+    //                candidates as above (operator's, plus the
+    //                server-observed forms)
+    //   P2pAnswer  : session_id 16 bytes, request_id u32 (the
+    //                operator's P2pRequest id, filled in by the
+    //                server; zero on the client leg), ok u8,
+    //                token 32 bytes
+    //                (zero client -> server; filled by the
+    //                server towards the operator), public_key
+    //                32 bytes (zero when refused), candidates
+    //                as above, message (rest of frame, UTF-8)
+    //
+    // Opt-in on both ends, default off: an operator that never
+    // sends P2pRequest and a client that refuses every offer
+    // behave exactly as before. An older server/client/operator
+    // decodes these as Unknown and ignores them, so the request
+    // simply times out and the operator stays on relay.
+    /// Operator -> server. Coordinate a direct link to
+    /// `client_id`; `candidates` are this operator's UDP
+    /// addresses, `public_key` its ephemeral X25519 key.
+    P2pRequest {
+        request_id: u32,
+        client_id: u32,
+        public_key: [u8; 32],
+        candidates: Vec<String>,
+    },
+    /// Server -> client. An operator wants a direct link;
+    /// `token`/`session_id` are the one-time punch credentials,
+    /// `candidates`/`public_key` are the operator's.
+    P2pOffer {
+        session_id: [u8; 16],
+        token: [u8; 32],
+        ttl_secs: u32,
+        public_key: [u8; 32],
+        candidates: Vec<String>,
+    },
+    /// Client -> server -> operator. The client's answer:
+    /// `ok` with its candidates + public key, or a refusal with
+    /// `message`. The server fills `token` in on the way to the
+    /// operator (it is zero on the client -> server leg, so the
+    /// client never has to echo the secret back).
+    P2pAnswer {
+        session_id: [u8; 16],
+        request_id: u32,
+        ok: bool,
+        token: [u8; 32],
+        public_key: [u8; 32],
+        candidates: Vec<String>,
+        message: String,
+    },
     /// Either direction. A frame type this build does not know yet.
     /// Kept (not an error) so newer peers can add message kinds without
     /// breaking older endpoints: the frame is ignored, the connection lives.
@@ -1101,6 +1178,41 @@ impl std::fmt::Debug for Frame {
                 session_id,
                 data.len()
             ),
+            // Punch tokens and keys are secrets: lengths only.
+            Frame::P2pRequest {
+                request_id,
+                client_id,
+                candidates,
+                ..
+            } => write!(
+                f,
+                "P2pRequest {{ request_id: {}, client_id: {}, candidates: {} }}",
+                request_id,
+                client_id,
+                candidates.len()
+            ),
+            Frame::P2pOffer {
+                ttl_secs,
+                candidates,
+                ..
+            } => write!(
+                f,
+                "P2pOffer {{ ttl_secs: {}, candidates: {} }}",
+                ttl_secs,
+                candidates.len()
+            ),
+            Frame::P2pAnswer {
+                ok,
+                candidates,
+                message,
+                ..
+            } => write!(
+                f,
+                "P2pAnswer {{ ok: {}, candidates: {}, message_len: {} }}",
+                ok,
+                candidates.len(),
+                message.len()
+            ),
             Frame::Unknown { ty, payload } => {
                 write!(f, "Unknown {{ ty: {:#04x}, payload_len: {} }}", ty, payload.len())
             }
@@ -1240,6 +1352,45 @@ fn ensure_end(src: &[u8], pos: usize) -> io::Result<()> {
     Ok(())
 }
 
+fn put_candidates(buf: &mut Vec<u8>, candidates: &[String]) -> io::Result<()> {
+    if candidates.len() > 16 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "too many p2p candidates",
+        ));
+    }
+    buf.push(candidates.len() as u8);
+    for c in candidates {
+        put_str(buf, c)?;
+    }
+    Ok(())
+}
+
+fn get_candidates(src: &[u8], pos: &mut usize) -> io::Result<Vec<String>> {
+    let count = get_u8(src, pos)? as usize;
+    if count > 16 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "too many p2p candidates",
+        ));
+    }
+    let mut out = Vec::with_capacity(count);
+    for _ in 0..count {
+        out.push(get_str(src, pos)?);
+    }
+    Ok(out)
+}
+
+fn get_session_id(src: &[u8], pos: &mut usize) -> io::Result<[u8; 16]> {
+    if src.len() < *pos + 16 {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "short session id"));
+    }
+    let mut id = [0u8; 16];
+    id.copy_from_slice(&src[*pos..*pos + 16]);
+    *pos += 16;
+    Ok(id)
+}
+
 fn get_string(src: &[u8], pos: &mut usize) -> io::Result<String> {
     let rest = &src[*pos..];
     let s = String::from_utf8(rest.to_vec())
@@ -1317,6 +1468,9 @@ impl Frame {
             Frame::ClipboardSyncStart { .. } => FRAME_CLIPBOARD_SYNC_START,
             Frame::ClipboardSyncState { .. } => FRAME_CLIPBOARD_SYNC_STATE,
             Frame::ClipboardSet { .. } => FRAME_CLIPBOARD_SET,
+            Frame::P2pRequest { .. } => FRAME_P2P_REQUEST,
+            Frame::P2pOffer { .. } => FRAME_P2P_OFFER,
+            Frame::P2pAnswer { .. } => FRAME_P2P_ANSWER,
             Frame::Unknown { ty, .. } => *ty,
         }
     }
@@ -1802,6 +1956,50 @@ impl Frame {
                 buf.push(FRAME_CLIPBOARD_SET);
                 put_u32(&mut buf, *session_id);
                 put_bytes(&mut buf, data);
+            }
+            Frame::P2pRequest {
+                request_id,
+                client_id,
+                public_key,
+                candidates,
+            } => {
+                buf.push(FRAME_P2P_REQUEST);
+                put_u32(&mut buf, *request_id);
+                put_u32(&mut buf, *client_id);
+                put_bytes(&mut buf, public_key);
+                put_candidates(&mut buf, candidates)?;
+            }
+            Frame::P2pOffer {
+                session_id,
+                token,
+                ttl_secs,
+                public_key,
+                candidates,
+            } => {
+                buf.push(FRAME_P2P_OFFER);
+                put_bytes(&mut buf, session_id);
+                put_bytes(&mut buf, token);
+                put_u32(&mut buf, *ttl_secs);
+                put_bytes(&mut buf, public_key);
+                put_candidates(&mut buf, candidates)?;
+            }
+            Frame::P2pAnswer {
+                session_id,
+                request_id,
+                ok,
+                token,
+                public_key,
+                candidates,
+                message,
+            } => {
+                buf.push(FRAME_P2P_ANSWER);
+                put_bytes(&mut buf, session_id);
+                put_u32(&mut buf, *request_id);
+                buf.push(if *ok { 1 } else { 0 });
+                put_bytes(&mut buf, token);
+                put_bytes(&mut buf, public_key);
+                put_candidates(&mut buf, candidates)?;
+                put_bytes(&mut buf, message.as_bytes());
             }
             Frame::Unknown { ty, payload } => {
                 buf.push(*ty);
@@ -2362,6 +2560,52 @@ impl Frame {
                 // with a notice instead of failing the connection.
                 let data = payload[pos..].to_vec();
                 Frame::ClipboardSet { session_id, data }
+            }
+            FRAME_P2P_REQUEST => {
+                let request_id = get_u32(payload, &mut pos)?;
+                let client_id = get_u32(payload, &mut pos)?;
+                let public_key = get_hash(payload, &mut pos)?;
+                let candidates = get_candidates(payload, &mut pos)?;
+                ensure_end(payload, pos)?;
+                Frame::P2pRequest {
+                    request_id,
+                    client_id,
+                    public_key,
+                    candidates,
+                }
+            }
+            FRAME_P2P_OFFER => {
+                let session_id = get_session_id(payload, &mut pos)?;
+                let token = get_hash(payload, &mut pos)?;
+                let ttl_secs = get_u32(payload, &mut pos)?;
+                let public_key = get_hash(payload, &mut pos)?;
+                let candidates = get_candidates(payload, &mut pos)?;
+                ensure_end(payload, pos)?;
+                Frame::P2pOffer {
+                    session_id,
+                    token,
+                    ttl_secs,
+                    public_key,
+                    candidates,
+                }
+            }
+            FRAME_P2P_ANSWER => {
+                let session_id = get_session_id(payload, &mut pos)?;
+                let request_id = get_u32(payload, &mut pos)?;
+                let ok = get_bool(payload, &mut pos)?;
+                let token = get_hash(payload, &mut pos)?;
+                let public_key = get_hash(payload, &mut pos)?;
+                let candidates = get_candidates(payload, &mut pos)?;
+                let message = get_string(payload, &mut pos)?;
+                Frame::P2pAnswer {
+                    session_id,
+                    request_id,
+                    ok,
+                    token,
+                    public_key,
+                    candidates,
+                    message,
+                }
             }
             other => Frame::Unknown {
                 ty: other,
@@ -3211,5 +3455,77 @@ mod tests {
         let dbg = format!("{:?}", frame);
         assert!(!dbg.contains("hunter2"), "debug leaked text: {}", dbg);
         assert!(dbg.contains("data_len: 14"), "debug: {}", dbg);
+    }
+    #[test]
+    fn p2p_signalling_round_trip_and_redacted_debug() {
+        let candidates = vec!["192.168.1.5:5000".to_string(), "203.0.113.9:5000".to_string()];
+        match round_trip(&Frame::P2pRequest {
+            request_id: 7,
+            client_id: 3,
+            public_key: [4u8; 32],
+            candidates: candidates.clone(),
+        }) {
+            Frame::P2pRequest {
+                request_id,
+                client_id,
+                public_key,
+                candidates: c2,
+            } => {
+                assert_eq!((request_id, client_id), (7, 3));
+                assert_eq!(public_key, [4u8; 32]);
+                assert_eq!(c2, candidates);
+            }
+            other => panic!("wrong frame: {:?}", other),
+        }
+        let offer = Frame::P2pOffer {
+            session_id: [1u8; 16],
+            token: [0xABu8; 32],
+            ttl_secs: 30,
+            public_key: [5u8; 32],
+            candidates: candidates.clone(),
+        };
+        match round_trip(&offer) {
+            Frame::P2pOffer {
+                session_id,
+                token,
+                ttl_secs,
+                public_key,
+                candidates: c2,
+            } => {
+                assert_eq!(session_id, [1u8; 16]);
+                assert_eq!(token, [0xABu8; 32]);
+                assert_eq!(ttl_secs, 30);
+                assert_eq!(public_key, [5u8; 32]);
+                assert_eq!(c2, candidates);
+            }
+            other => panic!("wrong frame: {:?}", other),
+        }
+        // The punch token never appears in Debug output.
+        let dbg = format!("{:?}", offer);
+        assert!(!dbg.contains("171"), "debug leaked token bytes: {}", dbg);
+        match round_trip(&Frame::P2pAnswer {
+            session_id: [1u8; 16],
+            request_id: 9,
+            ok: false,
+            token: [0u8; 32],
+            public_key: [0u8; 32],
+            candidates: Vec::new(),
+            message: "p2p not enabled".to_string(),
+        }) {
+            Frame::P2pAnswer {
+                ok,
+                candidates: c2,
+                message,
+                ..
+            } => {
+                assert!(!ok);
+                assert!(c2.is_empty());
+                assert_eq!(message, "p2p not enabled");
+            }
+            other => panic!("wrong frame: {:?}", other),
+        }
+        assert_eq!(max_frame_size_for(FRAME_P2P_REQUEST), 64 * 1024);
+        assert_eq!(max_frame_size_for(FRAME_P2P_OFFER), 64 * 1024);
+        assert_eq!(max_frame_size_for(FRAME_P2P_ANSWER), 64 * 1024);
     }
 }

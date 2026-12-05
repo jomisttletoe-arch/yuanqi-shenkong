@@ -78,7 +78,15 @@ class ClientsFragment : Fragment() {
     }
 
     private fun showClients(clients: List<ClientInfo>) {
-        val labels = clients.map { "${it.name}  (id ${it.id}, ${it.peer})" }
+        val state = activity().state
+        val labels = clients.map {
+            val route = when {
+                it.id in state.p2pDirectClients -> " [直连 direct]"
+                state.p2pOperator -> " [中继 relay]"
+                else -> ""
+            }
+            "${it.name}  (id ${it.id}, ${it.peer})$route"
+        }
         binding.listClients.adapter = ArrayAdapter(
             requireContext(),
             R.layout.item_row,

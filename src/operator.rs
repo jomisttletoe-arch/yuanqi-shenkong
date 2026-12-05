@@ -24,7 +24,7 @@ use crate::diff::{DiffDecoder, DiffError};
 use crate::protocol::{read_frame, read_frame_limited, ClientInfo, Frame, DATA_CHUNK_SIZE};
 use crate::sink::{spawn_writer, FrameSink};
 use crate::stats::TrafficCounters;
-use crate::tls::{connect_tls, ClientReadHalf, ClientTlsOptions};
+use crate::tls::{connect_tls, ClientTlsOptions};
 use std::sync::Arc;
 use anyhow::{Context, Result};
 use sha2::{Digest, Sha256};
@@ -33,6 +33,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use tokio::fs;
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
+use tokio::sync::mpsc;
 use tokio::time::timeout;
 
 /// Total deadline for one file transfer (audit H10).
@@ -41,13 +42,37 @@ const TRANSFER_DEADLINE: Duration = Duration::from_secs(600);
 const MAX_DESKTOP_FRAME_FILE: usize = 16 * 1024 * 1024;
 const MAX_DESKTOP_TOTAL_BYTES: u64 = 512 * 1024 * 1024;
 
-/// A live operator connection.
+/// A live operator connection. Relay frames arrive on
+/// `relay_rx` (a reader task owns the TLS stream, so waiting on
+/// relay and direct at once never cancels a half-read frame).
 struct OperatorConn {
-    reader: ClientReadHalf,
+    relay_rx: mpsc::Receiver<std::result::Result<Option<Frame>, String>>,
     sink: FrameSink,
     ids: IdGen,
     /// TLS ciphertext bytes up/down on this connection.
     stats: Arc<TrafficCounters>,
+    /// Established P2P direct link, when `--p2p` was given and
+    /// hole punching succeeded. Requests then ride the direct
+    /// link; the relay connection stays up for signalling and
+    /// heartbeats.
+    direct: Option<DirectChan>,
+}
+
+struct DirectChan {
+    sink: FrameSink,
+    rx: mpsc::Receiver<Frame>,
+    close: crate::p2p::P2pCloseHandle,
+}
+
+impl OperatorConn {
+    /// Sink for client requests: direct when a link is live,
+    /// relay otherwise.
+    fn request_sink(&self) -> FrameSink {
+        match &self.direct {
+            Some(d) => d.sink.clone(),
+            None => self.sink.clone(),
+        }
+    }
 }
 
 impl Drop for OperatorConn {
@@ -94,11 +119,24 @@ async fn connect_operator(
     sink.send_control(Frame::OperatorHello)
         .await
         .map_err(|_| anyhow::anyhow!("control writer gone"))?;
+    let (relay_tx, relay_rx) = mpsc::channel(256);
+    tokio::spawn(async move {
+        loop {
+            let item = read_frame(&mut reader)
+                .await
+                .map_err(|e| e.to_string());
+            let done = !matches!(item, Ok(Some(_)));
+            if relay_tx.send(item).await.is_err() || done {
+                break;
+            }
+        }
+    });
     Ok(OperatorConn {
-        reader,
+        relay_rx,
         sink,
         ids: IdGen::new(),
         stats,
+        direct: None,
     })
 }
 
@@ -119,17 +157,49 @@ where
         if remaining.is_zero() {
             anyhow::bail!("timed out waiting for {}", what);
         }
-        let frame = timeout(remaining, read_frame(&mut conn.reader))
-            .await
-            .map_err(|_| anyhow::anyhow!("timed out waiting for {}", what))?
-            .with_context(|| format!("failed to read {}", what))?;
-        match frame {
-            Some(Frame::Ping) => {
+        enum Src {
+            Relay(Option<std::result::Result<Option<Frame>, String>>),
+            Direct(Option<Frame>),
+        }
+        let src = timeout(remaining, async {
+            match &mut conn.direct {
+                Some(direct) => {
+                    tokio::select! {
+                        item = conn.relay_rx.recv() => Src::Relay(item),
+                        frame = direct.rx.recv() => Src::Direct(frame),
+                    }
+                }
+                None => Src::Relay(conn.relay_rx.recv().await),
+            }
+        })
+        .await
+        .map_err(|_| anyhow::anyhow!("timed out waiting for {}", what))?;
+        match src {
+            Src::Relay(Some(Ok(Some(Frame::Ping)))) => {
                 let _ = conn.sink.send_control(Frame::Pong).await;
             }
-            Some(f) if pred(&f) => return Ok(f),
-            Some(_) => continue, // unrelated frame; keep waiting
-            None => anyhow::bail!("server closed the connection"),
+            Src::Relay(Some(Ok(Some(f)))) if pred(&f) => return Ok(f),
+            Src::Relay(Some(Ok(Some(_)))) => continue,
+            Src::Relay(Some(Ok(None))) | Src::Relay(None) => {
+                anyhow::bail!("server closed the connection")
+            }
+            Src::Relay(Some(Err(e))) => {
+                anyhow::bail!("failed to read {}: {}", what, e)
+            }
+            Src::Direct(Some(Frame::Ping)) => {
+                if let Some(direct) = &conn.direct {
+                    let _ = direct.sink.send_control(Frame::Pong).await;
+                }
+            }
+            Src::Direct(Some(f)) if pred(&f) => return Ok(f),
+            Src::Direct(Some(_)) => continue,
+            Src::Direct(None) => {
+                anyhow::bail!(
+                    "direct link lost while waiting for {}; re-run the command \
+                     (relay is available)",
+                    what
+                )
+            }
         }
     }
 }
@@ -491,11 +561,113 @@ fn quote_cmd_arg(arg: &str) -> String {
     out
 }
 
+
+/// With `--p2p`, try to establish an encrypted UDP direct link
+/// to the client before issuing the request. Any failure is
+/// reported on stderr and the command proceeds over relay —
+/// P2P is an optimization, never a new failure mode for the
+/// command itself. The client must also have opted in.
+async fn maybe_p2p(conn: &mut OperatorConn, server: &str, client_id: u32, enabled: bool) {
+    if !enabled {
+        return;
+    }
+    match establish_p2p(conn, server, client_id).await {
+        Ok(peer) => eprintln!("[p2p] direct link to client {} via {}", client_id, peer),
+        Err(e) => eprintln!("[p2p] {}; staying on relay", e),
+    }
+}
+
+async fn establish_p2p(
+    conn: &mut OperatorConn,
+    server: &str,
+    client_id: u32,
+) -> Result<String> {
+    let server_addr = crate::client::resolve_server_addr(server).await;
+    let (local_port, candidates) = crate::p2p::gather_candidates(server_addr)
+        .await
+        .map_err(|e| anyhow::anyhow!("candidate gathering failed: {}", e))?;
+    let ephemeral = crate::p2p::EphemeralKey::generate()
+        .map_err(|e| anyhow::anyhow!("key generation failed: {}", e))?;
+    let request_id = conn.ids.next_id();
+    conn.sink
+        .send_control(Frame::P2pRequest {
+            request_id,
+            client_id,
+            public_key: ephemeral.public_key(),
+            candidates: crate::p2p::format_candidates(&candidates),
+        })
+        .await
+        .map_err(|_| anyhow::anyhow!("control writer gone"))?;
+    let answer = wait_for(
+        conn,
+        Instant::now() + Duration::from_secs(15),
+        "p2p answer",
+        |f| matches!(f, Frame::P2pAnswer { request_id: id, .. } if *id == request_id),
+    )
+    .await
+    .map_err(|_| {
+        anyhow::anyhow!(
+            "no answer from the client (p2p may not be supported by that \\
+             client or server version)"
+        )
+    })?;
+    let Frame::P2pAnswer {
+        session_id,
+        ok,
+        token,
+        public_key,
+        candidates,
+        message,
+        ..
+    } = answer
+    else {
+        unreachable!()
+    };
+    if !ok {
+        anyhow::bail!("{}", sanitize_for_log(&message));
+    }
+    let peer_candidates = crate::p2p::parse_candidates(&candidates);
+    if peer_candidates.is_empty() {
+        anyhow::bail!("client sent no usable p2p candidates");
+    }
+    let keys = ephemeral
+        .derive(&public_key, &token, &session_id, crate::p2p::Role::Operator)
+        .map_err(|e| anyhow::anyhow!("key agreement failed: {}", e))?;
+    let link = crate::p2p::establish(
+        local_port,
+        peer_candidates,
+        keys,
+        session_id,
+        crate::p2p::Role::Operator,
+        crate::p2p::PUNCH_TIMEOUT,
+    )
+    .await?;
+    let peer = link.peer.to_string();
+    let close = link.close_handle();
+    let (mut read_half, write_half) = tokio::io::split(link.stream);
+    let (direct_sink, _writer_task) = spawn_writer(write_half);
+    let (tx, rx) = mpsc::channel(256);
+    tokio::spawn(async move {
+        while let Ok(Some(frame)) = read_frame(&mut read_half).await {
+            if tx.send(frame).await.is_err() {
+                break;
+            }
+        }
+    });
+    conn.direct = Some(DirectChan {
+        sink: direct_sink,
+        rx,
+        close,
+    });
+    Ok(peer)
+}
+
 /// Run a command on a connected client and stream its output back.
 /// Returns the remote exit code (0-255), or -1 when the run itself
 /// failed (timeout, killed, could not start). Stdout/stderr of the
 /// remote command go to this process's stdout/stderr untouched, so
 /// the output can be piped.
+#[allow(clippy::too_many_arguments)]
 pub async fn run_shell_cmd(
     server: &str,
     token: &str,
@@ -504,6 +676,7 @@ pub async fn run_shell_cmd(
     shell: &str,
     timeout_secs: u32,
     command: &[String],
+    p2p: bool,
 ) -> Result<i32> {
     if command.is_empty() || command.iter().all(|a| a.trim().is_empty()) {
         anyhow::bail!("no command given (put it after `--`)");
@@ -511,8 +684,9 @@ pub async fn run_shell_cmd(
     let command = quote_argv(shell, command);
     let mut conn = connect_operator(server, token, tls).await?;
     let client_id = resolve_client(&mut conn, selector).await?;
+    maybe_p2p(&mut conn, server, client_id, p2p).await;
     let session_id = conn.ids.next_id();
-    conn.sink
+    conn.request_sink()
         .send_control(Frame::ShellRun {
             session_id,
             client_id,
@@ -609,11 +783,13 @@ pub async fn run_ls(
     tls: &ClientTlsOptions,
     selector: &Option<String>,
     path: &str,
+    p2p: bool,
 ) -> Result<()> {
     let mut conn = connect_operator(server, token, tls).await?;
     let client_id = resolve_client(&mut conn, selector).await?;
+    maybe_p2p(&mut conn, server, client_id, p2p).await;
     let request_id = conn.ids.next_id();
-    conn.sink
+    conn.request_sink()
         .send_control(Frame::FileList {
             request_id,
             client_id,
@@ -723,6 +899,7 @@ pub async fn run_download(
     selector: &Option<String>,
     remote: &str,
     local: Option<&str>,
+    p2p: bool,
 ) -> Result<()> {
     let local_path: PathBuf = match local {
         Some(p) => PathBuf::from(p),
@@ -734,6 +911,7 @@ pub async fn run_download(
     };
     let mut conn = connect_operator(server, token, tls).await?;
     let client_id = resolve_client(&mut conn, selector).await?;
+    maybe_p2p(&mut conn, server, client_id, p2p).await;
     let request_id = conn.ids.next_id();
     let (temp_path, temp_file) = create_temp_file(&local_path).await?;
     let result = download_inner(
@@ -763,7 +941,7 @@ async fn download_inner(
     mut file: fs::File,
 ) -> Result<()> {
     let deadline = Instant::now() + TRANSFER_DEADLINE;
-    conn.sink
+    conn.request_sink()
         .send_control(Frame::FileGet {
             request_id,
             client_id,
@@ -851,6 +1029,7 @@ pub async fn run_upload(
     selector: &Option<String>,
     local: &str,
     remote: Option<&str>,
+    p2p: bool,
 ) -> Result<()> {
     let local_path = Path::new(local);
     let remote_path: String = match remote {
@@ -885,9 +1064,10 @@ pub async fn run_upload(
 
     let mut conn = connect_operator(server, token, tls).await?;
     let client_id = resolve_client(&mut conn, selector).await?;
+    maybe_p2p(&mut conn, server, client_id, p2p).await;
     let request_id = conn.ids.next_id();
     let deadline = Instant::now() + TRANSFER_DEADLINE;
-    conn.sink
+    conn.request_sink()
         .send_control(Frame::FilePut {
             request_id,
             client_id,
@@ -921,7 +1101,7 @@ pub async fn run_upload(
         if n == 0 {
             anyhow::bail!("local file shrank during upload");
         }
-        conn.sink
+        conn.request_sink()
             .send_data(Frame::FileData {
                 request_id,
                 data: buf[..n].to_vec(),
@@ -932,7 +1112,7 @@ pub async fn run_upload(
     }
     // Via the data channel so the end marker cannot overtake the
     // chunks queued there (the writer drains control first).
-    conn.sink
+    conn.request_sink()
         .send_data(Frame::FileDataEnd { request_id })
         .await
         .map_err(|_| anyhow::anyhow!("control writer gone"))?;
@@ -1027,7 +1207,7 @@ fn seq_is_newer(seq: u32, last: u32) -> bool {
 /// answers, which is reported instead of hanging.
 async fn list_client_monitors(conn: &mut OperatorConn, client_id: u32) -> Result<u32> {
     let request_id = conn.ids.next_id();
-    conn.sink
+    conn.request_sink()
         .send_control(Frame::DesktopMonitorsRequest {
             request_id,
             client_id,
@@ -1106,6 +1286,7 @@ pub async fn run_desktop(
     inputs: &[String],
     monitor: MonitorSelection,
     list_monitors: bool,
+    p2p: bool,
 ) -> Result<u32> {
     if !list_monitors && frames == 0 && duration_secs == 0 {
         anyhow::bail!("desktop needs a limit: pass --frames N or --duration SECONDS");
@@ -1117,11 +1298,12 @@ pub async fn run_desktop(
 
     let mut conn = connect_operator(server, token, tls).await?;
     let client_id = resolve_client(&mut conn, selector).await?;
+    maybe_p2p(&mut conn, server, client_id, p2p).await;
     if list_monitors {
         return list_client_monitors(&mut conn, client_id).await;
     }
     let session_id = conn.ids.next_id();
-    conn.sink
+    conn.request_sink()
         .send_control(Frame::DesktopStart {
             session_id,
             client_id,
@@ -1169,7 +1351,7 @@ pub async fn run_desktop(
     // (frames arriving meanwhile are skipped by wait_for, and the
     // diff decoder recovers with a keyframe request if needed).
     if monitor != MonitorSelection::All {
-        conn.sink
+        conn.request_sink()
             .send_control(Frame::DesktopSelectMonitor {
                 session_id,
                 monitor: monitor.to_wire(),
@@ -1389,10 +1571,14 @@ pub async fn run_desktop(
     // Tell the client to stop capturing (a no-op if it already did),
     // then give the writer a moment to flush before exiting.
     let _ = conn
-        .sink
+        .request_sink()
         .send_control(Frame::DesktopStop { session_id })
         .await;
     conn.sink.close();
+    if let Some(direct) = &conn.direct {
+        direct.close.close();
+        direct.sink.close();
+    }
     tokio::time::sleep(Duration::from_millis(200)).await;
     if let Some(e) = failure {
         return Err(e);
@@ -1426,7 +1612,7 @@ async fn send_scripted_inputs(
         match ev {
             ScriptedInput::Move { x, y } => {
                 println!("input: mouse move to {},{}", x, y);
-                conn.sink
+                conn.request_sink()
                     .send_control(Frame::DesktopInput {
                         session_id,
                         kind: 0,
@@ -1441,7 +1627,7 @@ async fn send_scripted_inputs(
             ScriptedInput::Click { x, y } => {
                 println!("input: click at {},{}", x, y);
                 for (kind, key, pressed) in [(0u8, 0u32, 0u8), (1u8, 1u32, 1u8), (1u8, 1u32, 0u8)] {
-                    conn.sink
+                    conn.request_sink()
                         .send_control(Frame::DesktopInput {
                             session_id,
                             kind,
@@ -1458,7 +1644,7 @@ async fn send_scripted_inputs(
             ScriptedInput::Key { keysym } => {
                 println!("input: key {:#x}", keysym);
                 for pressed in [1u8, 0u8] {
-                    conn.sink
+                    conn.request_sink()
                         .send_control(Frame::DesktopInput {
                             session_id,
                             kind: 2,

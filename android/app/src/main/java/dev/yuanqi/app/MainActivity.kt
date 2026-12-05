@@ -430,7 +430,8 @@ class MainActivity : AppCompatActivity() {
             ServeOptions(
                 enableShell = state.enableShell,
                 enableFiles = state.enableFiles,
-                fileRoot = fileRoot
+                fileRoot = fileRoot,
+                p2p = state.p2pClient
             ),
             tls,
             object : TunnelClient.Listener {
@@ -467,6 +468,16 @@ class MainActivity : AppCompatActivity() {
                 override fun onTlsFailure(error: TlsException) {
                     this@MainActivity.onTlsFailure(error)
                 }
+
+                override fun onP2pState(direct: Boolean, peer: String, message: String) {
+                    state.p2pClientStatus = if (direct) {
+                        "直连 direct: operator via $peer"
+                    } else {
+                        "中继 relay: $message"
+                    }
+                    state.appendLog("p2p (client): ${state.p2pClientStatus}")
+                    runOnUiThread { refreshChrome() }
+                }
             }
         )
         state.tunnel = client
@@ -500,6 +511,23 @@ class MainActivity : AppCompatActivity() {
             throw IllegalArgumentException("操作端令牌和客户端令牌不能相同，请分别设置")
         }
         val op = OperatorClient(host, port, state.operatorToken, tlsOptions("operator", host, port))
+        op.p2pListener = object : OperatorClient.P2pListener {
+            override fun onState(clientId: Int, direct: Boolean, peer: String, message: String) {
+                state.p2pDirectClients = if (direct) {
+                    state.p2pDirectClients + clientId
+                } else {
+                    state.p2pDirectClients - clientId
+                }
+                state.p2pOperatorStatus = if (direct) {
+                    "直连 direct: client $clientId via $peer"
+                } else {
+                    "中继 relay: client $clientId — $message"
+                }
+                state.appendLog("p2p: ${state.p2pOperatorStatus}")
+                runOnUiThread { refreshChrome() }
+            }
+        }
+        op.setP2pEnabled(state.p2pOperator)
         try {
             op.connect()
         } catch (e: TlsException) {
@@ -528,6 +556,7 @@ class MainActivity : AppCompatActivity() {
         if (state.operator != null) state.appendLog("operator disconnected")
         state.operator?.disconnect()
         state.operator = null
+        state.p2pDirectClients = emptySet()
     }
 
     /** User-facing token check (the core validates again on connect). */

@@ -186,6 +186,16 @@ pub enum SessionEvent {
         enabled: bool,
         message: String,
     },
+    /// P2P direct-link state for one client: `direct` true when
+    /// a punched link is carrying that client's traffic, false
+    /// when an attempt failed or a link ended and relay took
+    /// over. `peer` is the address reached (empty on failure).
+    P2pState {
+        client_id: u32,
+        direct: bool,
+        peer: String,
+        message: String,
+    },
     /// Clipboard text from the client, as raw UTF-8 bytes. The
     /// consumer validates size/UTF-8 and loop-suppresses via
     /// `clipboard::apply_remote` before writing it locally.
@@ -386,6 +396,19 @@ impl std::fmt::Debug for SessionEvent {
                 session_id,
                 data.len()
             ),
+            SessionEvent::P2pState {
+                client_id,
+                direct,
+                peer,
+                message,
+            } => write!(
+                f,
+                "P2pState {{ client_id: {}, direct: {}, peer: {:?}, message_len: {} }}",
+                client_id,
+                direct,
+                peer,
+                message.len()
+            ),
             SessionEvent::Error(message) => write!(f, "Error({:?})", message),
         }
     }
@@ -462,20 +485,84 @@ enum SessionCmd {
     CancelUpload {
         request_id: u32,
     },
+    /// Turn P2P direct links on/off for this session (default
+    /// off; the client must also opt in). Turning it off closes
+    /// every direct link; traffic falls back to relay.
+    SetP2p {
+        enabled: bool,
+    },
+    /// Start a direct-link attempt to `client_id` now (also
+    /// happens automatically on the first request to a client
+    /// while P2P is enabled).
+    RequestP2p {
+        client_id: u32,
+    },
     Shutdown,
 }
 
 /// What the reader task hands the dispatcher. Desktop frames take a
 /// separate latest-only slot instead (see `connect`).
 enum Incoming {
-    Frame(Frame),
+    /// A frame from the relay (`None`) or from the direct link
+    /// to that client (`Some(client_id)`).
+    Frame(Frame, Option<u32>),
     Eof,
     Error(String),
+}
+
+/// Outcomes of P2P attempts / link lifetimes, fed back into the
+/// dispatcher so all routing state stays single-threaded there.
+enum P2pOutcome {
+    Established {
+        client_id: u32,
+        sink: FrameSink,
+        peer: String,
+        close: crate::p2p::P2pCloseHandle,
+    },
+    Failed {
+        client_id: u32,
+        message: String,
+    },
+    LinkDead {
+        client_id: u32,
+        sink_id: u64,
+    },
+}
+
+/// A live direct link to one client.
+struct DirectLink {
+    sink: FrameSink,
+    peer: String,
+    close: crate::p2p::P2pCloseHandle,
+}
+
+/// One in-flight direct-link attempt awaiting the client's
+/// signalling answer.
+struct P2pAttempt {
+    client_id: u32,
+    answer_tx: oneshot::Sender<Frame>,
+    deadline: Instant,
+}
+
+/// Route of an in-flight request: `Some(client_id)` = direct
+/// link to that client, `None` = server relay.
+type Route = Option<u32>;
+
+struct ShellState {
+    deadline: Instant,
+    route: Route,
+}
+
+struct ClipboardState {
+    ack_deadline: Option<Instant>,
+    client_id: u32,
+    route: Route,
 }
 
 /// One download in progress, owned by the dispatcher. Bytes land in
 /// `temp_path`; `final_path` is replaced only after verification.
 struct DownloadState {
+    route: Route,
     file: tokio::fs::File,
     temp_path: PathBuf,
     final_path: PathBuf,
@@ -489,6 +576,7 @@ struct DownloadState {
 struct PendingDownload {
     local: PathBuf,
     deadline: Instant,
+    route: Route,
 }
 
 /// Cancellation flag for one upload task. Deliberately not a
@@ -532,6 +620,7 @@ struct UploadWait {
     result_tx: Option<oneshot::Sender<std::result::Result<(), String>>>,
     cancel: Arc<CancelFlag>,
     abort: Option<tokio::task::AbortHandle>,
+    route: Route,
 }
 
 struct DesktopState {
@@ -540,6 +629,14 @@ struct DesktopState {
     /// Deadline for a display-selection ack (an older peer never
     /// sends one; expiry is reported, the session continues).
     select_deadline: Option<Instant>,
+    client_id: u32,
+    route: Route,
+    /// Start parameters, kept so a dead direct link can restart
+    /// the session over relay without the GUI noticing more
+    /// than a brief freeze.
+    fps: u8,
+    quality: u8,
+    format: DesktopFormat,
 }
 
 /// Handle to a live operator session. Cheap to clone; every method
@@ -788,6 +885,24 @@ impl OperatorSession {
         self.send(SessionCmd::CancelUpload { request_id })
     }
 
+    /// Turn P2P direct links on or off for this session
+    /// (default off). The client must also have opted in
+    /// (`--p2p`); with either side off, everything stays on
+    /// relay exactly as before. Turning it off closes live
+    /// direct links and falls back to relay.
+    pub fn set_p2p_enabled(&self, enabled: bool) -> Result<()> {
+        self.send(SessionCmd::SetP2p { enabled })
+    }
+
+    /// Ask for a direct link to `client_id` now. The outcome
+    /// arrives as `SessionEvent::P2pState`; requests issued
+    /// before it lands still go over relay, later ones go
+    /// direct. No-op when P2P is disabled or a link/attempt for
+    /// that client already exists.
+    pub fn request_p2p(&self, client_id: u32) -> Result<()> {
+        self.send(SessionCmd::RequestP2p { client_id })
+    }
+
     /// Close the session. The event receiver ends with a
     /// `Disconnected` event.
     pub fn disconnect(&self) {
@@ -857,6 +972,7 @@ pub async fn connect_with_stats(
     {
         let slot = desktop_slot.clone();
         let notify = desktop_notify.clone();
+        let incoming_tx = incoming_tx.clone();
         tokio::spawn(async move {
             loop {
                 match read_frame(&mut reader).await {
@@ -865,7 +981,7 @@ pub async fn connect_with_stats(
                         notify.notify_one();
                     }
                     Ok(Some(frame)) => {
-                        if incoming_tx.send(Incoming::Frame(frame)).await.is_err() {
+                        if incoming_tx.send(Incoming::Frame(frame, None)).await.is_err() {
                             break;
                         }
                     }
@@ -886,11 +1002,13 @@ pub async fn connect_with_stats(
     tokio::spawn(dispatcher(
         cmd_rx,
         incoming_rx,
+        incoming_tx,
         desktop_slot,
         desktop_notify,
         sink,
         event_tx,
         tls_info.clone(),
+        server.to_string(),
     ));
     Ok((
         OperatorSession {
@@ -979,21 +1097,257 @@ async fn send_frame(sink: &FrameSink, frame: Frame) -> bool {
     )
 }
 
+
+/// Sink for a route: the direct link's sink, or relay.
+fn route_sink(direct_links: &HashMap<u32, DirectLink>, relay: &FrameSink, route: Route) -> FrameSink {
+    match route {
+        Some(client_id) => direct_links
+            .get(&client_id)
+            .map(|l| l.sink.clone())
+            .unwrap_or_else(|| relay.clone()),
+        None => relay.clone(),
+    }
+}
+
+/// Route + sink for a new request to `client_id`: direct when a
+/// link is live, relay otherwise.
+fn start_route(
+    direct_links: &HashMap<u32, DirectLink>,
+    relay: &FrameSink,
+    client_id: u32,
+) -> (Route, FrameSink) {
+    match direct_links.get(&client_id) {
+        Some(link) => (Some(client_id), link.sink.clone()),
+        None => (None, relay.clone()),
+    }
+}
+
+/// Start a direct-link attempt to `client_id` when P2P is on and
+/// no link/attempt exists yet. Fire-and-forget: the current
+/// request still goes relay, later ones go direct once the
+/// `P2pState` event lands.
+#[allow(clippy::too_many_arguments)]
+fn maybe_start_p2p(
+    ids: &mut IdGen,
+    p2p_enabled: bool,
+    direct_links: &HashMap<u32, DirectLink>,
+    p2p_pending: &mut HashMap<u32, P2pAttempt>,
+    client_id: u32,
+    server: &str,
+    relay: &FrameSink,
+    incoming_tx: &mpsc::Sender<Incoming>,
+    desktop_slot: &Arc<Mutex<VecDeque<Frame>>>,
+    desktop_notify: &Arc<Notify>,
+    outcome_tx: &mpsc::Sender<P2pOutcome>,
+) {
+    if !p2p_enabled
+        || direct_links.contains_key(&client_id)
+        || p2p_pending.values().any(|a| a.client_id == client_id)
+    {
+        return;
+    }
+    let request_id = alloc_id(ids, |id| p2p_pending.contains_key(&id));
+    let (answer_tx, answer_rx) = oneshot::channel::<Frame>();
+    p2p_pending.insert(
+        request_id,
+        P2pAttempt {
+            client_id,
+            answer_tx,
+            deadline: Instant::now() + Duration::from_secs(20),
+        },
+    );
+    tokio::spawn(p2p_attempt_task(
+        request_id,
+        client_id,
+        server.to_string(),
+        relay.clone(),
+        incoming_tx.clone(),
+        desktop_slot.clone(),
+        desktop_notify.clone(),
+        outcome_tx.clone(),
+        answer_rx,
+    ));
+}
+
+/// One direct-link attempt: gather candidates, signal through
+/// the server, punch, then forward direct frames into the
+/// dispatcher's incoming channel until the link ends.
+#[allow(clippy::too_many_arguments)]
+async fn p2p_attempt_task(
+    request_id: u32,
+    client_id: u32,
+    server: String,
+    relay: FrameSink,
+    incoming_tx: mpsc::Sender<Incoming>,
+    desktop_slot: Arc<Mutex<VecDeque<Frame>>>,
+    desktop_notify: Arc<Notify>,
+    outcome_tx: mpsc::Sender<P2pOutcome>,
+    answer_rx: oneshot::Receiver<Frame>,
+) {
+    let fail = |message: String| {
+        let outcome_tx = outcome_tx.clone();
+        async move {
+            let _ = outcome_tx
+                .send(P2pOutcome::Failed {
+                    client_id,
+                    message,
+                })
+                .await;
+        }
+    };
+    let server_addr = crate::client::resolve_server_addr(&server).await;
+    let (local_port, candidates) = match crate::p2p::gather_candidates(server_addr).await {
+        Ok(v) => v,
+        Err(e) => {
+            fail(format!(
+                "p2p candidate gathering failed: {}; staying on relay",
+                e
+            ))
+            .await;
+            return;
+        }
+    };
+    let ephemeral = match crate::p2p::EphemeralKey::generate() {
+        Ok(k) => k,
+        Err(e) => {
+            fail(format!("p2p key generation failed: {}; staying on relay", e)).await;
+            return;
+        }
+    };
+    let public_key = ephemeral.public_key();
+    if relay
+        .send_control(Frame::P2pRequest {
+            request_id,
+            client_id,
+            public_key,
+            candidates: crate::p2p::format_candidates(&candidates),
+        })
+        .await
+        .is_err()
+    {
+        fail("control writer gone; staying on relay".to_string()).await;
+        return;
+    }
+    // The dispatcher forwards the client's answer here; a closed
+    // channel means the attempt expired or P2P was turned off,
+    // and the dispatcher already reported it.
+    let answer = match timeout(Duration::from_secs(25), answer_rx).await {
+        Ok(Ok(frame)) => frame,
+        _ => return,
+    };
+    let Frame::P2pAnswer {
+        session_id,
+        ok,
+        token,
+        public_key: peer_public_key,
+        candidates: peer_candidates,
+        message,
+        ..
+    } = answer
+    else {
+        return;
+    };
+    if !ok {
+        fail(format!(
+            "{}; staying on relay",
+            sanitize_for_log(&message)
+        ))
+        .await;
+        return;
+    }
+    let peer_candidates = crate::p2p::parse_candidates(&peer_candidates);
+    if peer_candidates.is_empty() {
+        fail("client sent no usable p2p candidates; staying on relay".to_string()).await;
+        return;
+    }
+    let keys = match ephemeral.derive(
+        &peer_public_key,
+        &token,
+        &session_id,
+        crate::p2p::Role::Operator,
+    ) {
+        Ok(k) => k,
+        Err(e) => {
+            fail(format!("p2p key agreement failed: {}; staying on relay", e)).await;
+            return;
+        }
+    };
+    let link = match crate::p2p::establish(
+        local_port,
+        peer_candidates,
+        keys,
+        session_id,
+        crate::p2p::Role::Operator,
+        crate::p2p::PUNCH_TIMEOUT,
+    )
+    .await
+    {
+        Ok(link) => link,
+        Err(e) => {
+            fail(format!("{}; staying on relay", e)).await;
+            return;
+        }
+    };
+    let peer = link.peer.to_string();
+    let close = link.close_handle();
+    let (mut read_half, write_half) = tokio::io::split(link.stream);
+    let (direct_sink, writer_task) = spawn_writer(write_half);
+    let sink_id = direct_sink.id();
+    if outcome_tx
+        .send(P2pOutcome::Established {
+            client_id,
+            sink: direct_sink.clone(),
+            peer,
+            close,
+        })
+        .await
+        .is_err()
+    {
+        direct_sink.close();
+        return;
+    }
+    loop {
+        match read_frame(&mut read_half).await {
+            Ok(Some(frame @ Frame::DesktopFrame { .. })) => {
+                queue_desktop_frame(&mut desktop_slot.lock().unwrap(), frame);
+                desktop_notify.notify_one();
+            }
+            Ok(Some(frame)) => {
+                if incoming_tx
+                    .send(Incoming::Frame(frame, Some(client_id)))
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+            }
+            _ => break,
+        }
+    }
+    direct_sink.close();
+    let _ = timeout(Duration::from_secs(2), writer_task).await;
+    let _ = outcome_tx
+        .send(P2pOutcome::LinkDead { client_id, sink_id })
+        .await;
+}
+
 /// The dispatcher: one task owns all in-flight request state, sends
 /// frames, and turns answers into `SessionEvent`s.
+#[allow(clippy::too_many_arguments)]
 async fn dispatcher(
     mut cmd_rx: mpsc::Receiver<SessionCmd>,
     mut incoming_rx: mpsc::Receiver<Incoming>,
+    incoming_tx: mpsc::Sender<Incoming>,
     desktop_slot: Arc<Mutex<VecDeque<Frame>>>,
     desktop_notify: Arc<Notify>,
     sink: FrameSink,
     event_tx: mpsc::Sender<SessionEvent>,
     tls_info: TlsConnectionInfo,
+    server: String,
 ) {
     let mut ids = IdGen::new();
-    // session_id -> total deadline for the run's exit.
-    let mut shell_sessions: HashMap<u32, Instant> = HashMap::new();
-    let mut list_pending: HashMap<u32, Instant> = HashMap::new();
+    let mut shell_sessions: HashMap<u32, ShellState> = HashMap::new();
+    let mut list_pending: HashMap<u32, (Instant, Route)> = HashMap::new();
     let mut downloads: HashMap<u32, DownloadState> = HashMap::new();
     let mut pending_downloads: HashMap<u32, PendingDownload> = HashMap::new();
     let mut uploads: HashMap<u32, UploadWait> = HashMap::new();
@@ -1001,12 +1355,20 @@ async fn dispatcher(
     // Clipboard sync sessions: ack deadline until the client
     // confirms (an older peer never answers; the deadline turns
     // that into a visible refusal instead of a hanging switch).
-    let mut clipboard_sessions: HashMap<u32, Option<Instant>> = HashMap::new();
+    let mut clipboard_sessions: HashMap<u32, ClipboardState> = HashMap::new();
     // Display-list requests in flight: request_id -> (client_id,
     // deadline). An older peer never answers; the deadline turns
     // that into a visible ok=false event instead of a hanging
     // selector.
-    let mut monitor_requests: HashMap<u32, (u32, Instant)> = HashMap::new();
+    let mut monitor_requests: HashMap<u32, (u32, Instant, Route)> = HashMap::new();
+    // P2P direct links: off until the GUI/CLI opts in, and the
+    // client must opt in too. Requests to a client with a live
+    // link go direct; everything else goes relay, exactly as
+    // before P2P existed.
+    let mut p2p_enabled = false;
+    let mut direct_links: HashMap<u32, DirectLink> = HashMap::new();
+    let mut p2p_pending: HashMap<u32, P2pAttempt> = HashMap::new();
+    let (p2p_outcome_tx, mut p2p_outcome_rx) = mpsc::channel::<P2pOutcome>(64);
     // Desktop frames not yet accepted by the event channel.
     let mut pending_desktop: VecDeque<SessionEvent> = VecDeque::new();
     let mut disconnected_sent = false;
@@ -1048,6 +1410,7 @@ async fn dispatcher(
                 sweep_deadlines(
                     &event_tx,
                     &sink,
+                    &direct_links,
                     &mut shell_sessions,
                     &mut list_pending,
                     &mut pending_downloads,
@@ -1056,6 +1419,28 @@ async fn dispatcher(
                     &mut clipboard_sessions,
                     &mut monitor_requests,
                 ).await;
+                let expired: Vec<u32> = p2p_pending
+                    .iter()
+                    .filter(|(_, a)| a.deadline <= Instant::now())
+                    .map(|(id, _)| *id)
+                    .collect();
+                for request_id in expired {
+                    if let Some(attempt) = p2p_pending.remove(&request_id) {
+                        send_event(
+                            &event_tx,
+                            SessionEvent::P2pState {
+                                client_id: attempt.client_id,
+                                direct: false,
+                                peer: String::new(),
+                                message: "no answer from the client (p2p may not be \
+                                    supported by that client or server version); \
+                                    staying on relay"
+                                    .to_string(),
+                            },
+                        )
+                        .await;
+                    }
+                }
             }
             _ = desktop_notify.notified() => {
                 let frames: Vec<Frame> =
@@ -1083,13 +1468,23 @@ async fn dispatcher(
                         }
                     }
                     SessionCmd::ShellRun { client_id, shell, command, timeout_secs } => {
+                        maybe_start_p2p(
+                            &mut ids, p2p_enabled, &direct_links, &mut p2p_pending,
+                            client_id, &server, &sink, &incoming_tx,
+                            &desktop_slot, &desktop_notify, &p2p_outcome_tx,
+                        );
+                        let (route, route_sink) = start_route(&direct_links, &sink, client_id);
                         let session_id = alloc_id(&mut ids, |id| shell_sessions.contains_key(&id));
                         let effective = if timeout_secs == 0 { 60 } else { timeout_secs.min(3600) };
                         shell_sessions.insert(
                             session_id,
-                            Instant::now() + Duration::from_secs(effective as u64 + 30),
+                            ShellState {
+                                deadline: Instant::now()
+                                    + Duration::from_secs(effective as u64 + 30),
+                                route,
+                            },
                         );
-                        if send_frame(&sink, Frame::ShellRun {
+                        if send_frame(&route_sink, Frame::ShellRun {
                             session_id, client_id, shell, command, timeout_secs,
                         }).await {
                             send_event(&event_tx, SessionEvent::ShellStarted { session_id }).await;
@@ -1100,9 +1495,18 @@ async fn dispatcher(
                         }
                     }
                     SessionCmd::ListDir { client_id, path } => {
+                        maybe_start_p2p(
+                            &mut ids, p2p_enabled, &direct_links, &mut p2p_pending,
+                            client_id, &server, &sink, &incoming_tx,
+                            &desktop_slot, &desktop_notify, &p2p_outcome_tx,
+                        );
+                        let (route, route_sink) = start_route(&direct_links, &sink, client_id);
                         let request_id = alloc_id(&mut ids, |id| list_pending.contains_key(&id));
-                        list_pending.insert(request_id, Instant::now() + Duration::from_secs(30));
-                        if !send_frame(&sink, Frame::FileList { request_id, client_id, path }).await {
+                        list_pending.insert(
+                            request_id,
+                            (Instant::now() + Duration::from_secs(30), route),
+                        );
+                        if !send_frame(&route_sink, Frame::FileList { request_id, client_id, path }).await {
                             list_pending.remove(&request_id);
                             send_event(&event_tx, SessionEvent::FileList {
                                 request_id,
@@ -1113,14 +1517,21 @@ async fn dispatcher(
                         }
                     }
                     SessionCmd::Download { client_id, remote, local } => {
+                        maybe_start_p2p(
+                            &mut ids, p2p_enabled, &direct_links, &mut p2p_pending,
+                            client_id, &server, &sink, &incoming_tx,
+                            &desktop_slot, &desktop_notify, &p2p_outcome_tx,
+                        );
+                        let (route, route_sink) = start_route(&direct_links, &sink, client_id);
                         let request_id = alloc_id(&mut ids, |id| {
                             pending_downloads.contains_key(&id) || downloads.contains_key(&id)
                         });
                         pending_downloads.insert(request_id, PendingDownload {
                             local: local.clone(),
                             deadline: Instant::now() + TRANSFER_DEADLINE,
+                            route,
                         });
-                        if !send_frame(&sink, Frame::FileGet {
+                        if !send_frame(&route_sink, Frame::FileGet {
                             request_id, client_id, path: remote,
                         }).await {
                             pending_downloads.remove(&request_id);
@@ -1133,13 +1544,19 @@ async fn dispatcher(
                         }
                     }
                     SessionCmd::Upload { client_id, local, remote } => {
+                        maybe_start_p2p(
+                            &mut ids, p2p_enabled, &direct_links, &mut p2p_pending,
+                            client_id, &server, &sink, &incoming_tx,
+                            &desktop_slot, &desktop_notify, &p2p_outcome_tx,
+                        );
+                        let (route, route_sink) = start_route(&direct_links, &sink, client_id);
                         let request_id = alloc_id(&mut ids, |id| uploads.contains_key(&id));
                         let (ack_tx, ack_rx) = oneshot::channel();
                         let (result_tx, result_rx) = oneshot::channel();
                         let cancel = Arc::new(CancelFlag::default());
                         let task = tokio::spawn(upload_task(
                             request_id, client_id, local, remote,
-                            sink.clone(), event_tx.clone(), ack_rx, result_rx,
+                            route_sink, event_tx.clone(), ack_rx, result_rx,
                             cancel.clone(),
                         ));
                         uploads.insert(request_id, UploadWait {
@@ -1147,9 +1564,16 @@ async fn dispatcher(
                             result_tx: Some(result_tx),
                             cancel,
                             abort: Some(task.abort_handle()),
+                            route,
                         });
                     }
                     SessionCmd::DesktopStart { client_id, fps, quality, format } => {
+                        maybe_start_p2p(
+                            &mut ids, p2p_enabled, &direct_links, &mut p2p_pending,
+                            client_id, &server, &sink, &incoming_tx,
+                            &desktop_slot, &desktop_notify, &p2p_outcome_tx,
+                        );
+                        let (route, route_sink) = start_route(&direct_links, &sink, client_id);
                         // Unique random session id per start (audit M4).
                         let mut session_id = random_u32();
                         while session_id == 0 || desktop_sessions.contains_key(&session_id) {
@@ -1159,8 +1583,13 @@ async fn dispatcher(
                             acked: false,
                             ack_deadline: Instant::now() + Duration::from_secs(30),
                             select_deadline: None,
+                            client_id,
+                            route,
+                            fps,
+                            quality,
+                            format,
                         });
-                        if !send_frame(&sink, Frame::DesktopStart {
+                        if !send_frame(&route_sink, Frame::DesktopStart {
                             session_id, client_id, fps, quality, format: format as u8,
                         }).await {
                             desktop_sessions.remove(&session_id);
@@ -1177,10 +1606,19 @@ async fn dispatcher(
                         } else {
                             Duration::from_secs(5)
                         };
-                        let _ = timeout(wait, sink.send_control(frame)).await;
+                        let route = desktop_sessions.get(&session_id).map(|s| s.route);
+                        if let Some(route) = route {
+                            let target = route_sink(&direct_links, &sink, route);
+                            let _ = timeout(wait, target.send_control(frame)).await;
+                        }
                     }
                     SessionCmd::DesktopStop { session_id } => {
-                        send_frame(&sink, Frame::DesktopStop { session_id }).await;
+                        let route = desktop_sessions
+                            .get(&session_id)
+                            .map(|s| s.route)
+                            .unwrap_or(None);
+                        let target = route_sink(&direct_links, &sink, route);
+                        send_frame(&target, Frame::DesktopStop { session_id }).await;
                         desktop_sessions.remove(&session_id);
                         pending_desktop.retain(|e| {
                             !matches!(e, SessionEvent::DesktopFrame { session_id: id, .. }
@@ -1189,27 +1627,34 @@ async fn dispatcher(
                         send_event(&event_tx, SessionEvent::DesktopStopped { session_id }).await;
                     }
                     SessionCmd::DesktopKeyframeRequest { session_id, last_good_seq } => {
-                        if desktop_sessions.contains_key(&session_id) {
+                        if let Some(state) = desktop_sessions.get(&session_id) {
                             let frame = Frame::DesktopKeyframeRequest {
                                 session_id,
                                 last_good_seq,
                             };
+                            let target = route_sink(&direct_links, &sink, state.route);
                             let _ = timeout(
                                 Duration::from_millis(500),
-                                sink.send_control(frame),
+                                target.send_control(frame),
                             )
                             .await;
                         }
                     }
                     SessionCmd::DesktopMonitors { client_id } => {
+                        maybe_start_p2p(
+                            &mut ids, p2p_enabled, &direct_links, &mut p2p_pending,
+                            client_id, &server, &sink, &incoming_tx,
+                            &desktop_slot, &desktop_notify, &p2p_outcome_tx,
+                        );
+                        let (route, route_sink) = start_route(&direct_links, &sink, client_id);
                         let request_id = alloc_id(&mut ids, |id| {
                             monitor_requests.contains_key(&id)
                         });
                         monitor_requests.insert(
                             request_id,
-                            (client_id, Instant::now() + Duration::from_secs(5)),
+                            (client_id, Instant::now() + Duration::from_secs(5), route),
                         );
-                        if !send_frame(&sink, Frame::DesktopMonitorsRequest {
+                        if !send_frame(&route_sink, Frame::DesktopMonitorsRequest {
                             request_id, client_id,
                         }).await {
                             monitor_requests.remove(&request_id);
@@ -1222,16 +1667,23 @@ async fn dispatcher(
                         }
                     }
                     SessionCmd::DesktopSelectMonitor { session_id, monitor } => {
-                        if let Some(state) = desktop_sessions.get_mut(&session_id) {
-                            state.select_deadline =
-                                Some(Instant::now() + Duration::from_secs(5));
+                        let route = match desktop_sessions.get_mut(&session_id) {
+                            Some(state) => {
+                                state.select_deadline =
+                                    Some(Instant::now() + Duration::from_secs(5));
+                                Some(state.route)
+                            }
+                            None => None,
+                        };
+                        if let Some(route) = route {
                             let frame = Frame::DesktopSelectMonitor {
                                 session_id,
                                 monitor: monitor.to_wire(),
                             };
+                            let target = route_sink(&direct_links, &sink, route);
                             let _ = timeout(
                                 Duration::from_secs(2),
-                                sink.send_control(frame),
+                                target.send_control(frame),
                             )
                             .await;
                         }
@@ -1240,21 +1692,40 @@ async fn dispatcher(
                         session_id,
                         client_id,
                     } => {
+                        maybe_start_p2p(
+                            &mut ids, p2p_enabled, &direct_links, &mut p2p_pending,
+                            client_id, &server, &sink, &incoming_tx,
+                            &desktop_slot, &desktop_notify, &p2p_outcome_tx,
+                        );
+                        let (route, route_sink) = start_route(&direct_links, &sink, client_id);
                         if let std::collections::hash_map::Entry::Vacant(slot) =
                             clipboard_sessions.entry(session_id)
                         {
-                            slot.insert(Some(
-                                Instant::now() + Duration::from_secs(10),
-                            ));
-                            if !send_frame(
-                                &sink,
+                            slot.insert(ClipboardState {
+                                ack_deadline: Some(
+                                    Instant::now() + Duration::from_secs(10),
+                                ),
+                                client_id,
+                                route,
+                            });
+                            // Over relay the server routes by
+                            // client_id (ClipboardSyncStart); on a
+                            // direct link the client is already the
+                            // peer, so the enable state frame is
+                            // the start signal.
+                            let start_frame = if route.is_some() {
+                                Frame::ClipboardSyncState {
+                                    session_id,
+                                    enabled: true,
+                                    message: String::new(),
+                                }
+                            } else {
                                 Frame::ClipboardSyncStart {
                                     session_id,
                                     client_id,
-                                },
-                            )
-                            .await
-                            {
+                                }
+                            };
+                            if !send_frame(&route_sink, start_frame).await {
                                 clipboard_sessions.remove(&session_id);
                                 send_event(
                                     &event_tx,
@@ -1279,9 +1750,10 @@ async fn dispatcher(
                         }
                     }
                     SessionCmd::ClipboardStop { session_id } => {
-                        if clipboard_sessions.remove(&session_id).is_some() {
+                        if let Some(state) = clipboard_sessions.remove(&session_id) {
+                            let target = route_sink(&direct_links, &sink, state.route);
                             send_frame(
-                                &sink,
+                                &target,
                                 Frame::ClipboardSyncState {
                                     session_id,
                                     enabled: false,
@@ -1292,10 +1764,11 @@ async fn dispatcher(
                         }
                     }
                     SessionCmd::ClipboardText { session_id, data } => {
-                        if clipboard_sessions.contains_key(&session_id) {
+                        if let Some(state) = clipboard_sessions.get(&session_id) {
+                            let target = route_sink(&direct_links, &sink, state.route);
                             let _ = timeout(
                                 Duration::from_secs(5),
-                                sink.send_control(Frame::ClipboardSet { session_id, data }),
+                                target.send_control(Frame::ClipboardSet { session_id, data }),
                             )
                             .await;
                         }
@@ -1337,7 +1810,84 @@ async fn dispatcher(
                             // ignored.
                         }
                     }
+                    SessionCmd::SetP2p { enabled } => {
+                        p2p_enabled = enabled;
+                        if !enabled {
+                            // Attempts die with their answer
+                            // channel; live links close and the
+                            // LinkDead path falls everything back
+                            // to relay with visible events.
+                            p2p_pending.clear();
+                            for link in direct_links.values() {
+                                link.close.close();
+                            }
+                        }
+                    }
+                    SessionCmd::RequestP2p { client_id } => {
+                        maybe_start_p2p(
+                            &mut ids, p2p_enabled, &direct_links, &mut p2p_pending,
+                            client_id, &server, &sink, &incoming_tx,
+                            &desktop_slot, &desktop_notify, &p2p_outcome_tx,
+                        );
+                    }
                     SessionCmd::Shutdown => break 'main,
+                }
+            }
+            outcome = p2p_outcome_rx.recv() => {
+                let Some(outcome) = outcome else { break 'main };
+                match outcome {
+                    P2pOutcome::Established { client_id, sink: direct_sink, peer, close } => {
+                        if !p2p_enabled || direct_links.contains_key(&client_id) {
+                            close.close();
+                            direct_sink.close();
+                        } else {
+                            direct_links.insert(client_id, DirectLink {
+                                sink: direct_sink,
+                                peer: peer.clone(),
+                                close,
+                            });
+                            send_event(&event_tx, SessionEvent::P2pState {
+                                client_id,
+                                direct: true,
+                                peer,
+                                message: "direct link established".to_string(),
+                            }).await;
+                        }
+                    }
+                    P2pOutcome::Failed { client_id, message } => {
+                        p2p_pending.retain(|_, a| a.client_id != client_id);
+                        send_event(&event_tx, SessionEvent::P2pState {
+                            client_id,
+                            direct: false,
+                            peer: String::new(),
+                            message,
+                        }).await;
+                    }
+                    P2pOutcome::LinkDead { client_id, sink_id } => {
+                        let current = direct_links.get(&client_id)
+                            .map(|l| l.sink.id() == sink_id)
+                            .unwrap_or(false);
+                        if current {
+                            let peer = direct_links
+                                .remove(&client_id)
+                                .map(|l| l.peer)
+                                .unwrap_or_default();
+                            handle_link_dead(
+                                &event_tx,
+                                &sink,
+                                client_id,
+                                &peer,
+                                &mut shell_sessions,
+                                &mut list_pending,
+                                &mut pending_downloads,
+                                &mut downloads,
+                                &mut uploads,
+                                &mut desktop_sessions,
+                                &mut clipboard_sessions,
+                                &mut monitor_requests,
+                            ).await;
+                        }
+                    }
                 }
             }
             incoming = incoming_rx.recv() => {
@@ -1354,30 +1904,47 @@ async fn dispatcher(
                         disconnected_sent = true;
                         break 'main;
                     }
-                    Incoming::Frame(frame) => {
-                        handle_incoming(
-                            frame,
-                            &event_tx,
-                            &sink,
-                            &mut shell_sessions,
-                            &mut list_pending,
-                            &mut pending_downloads,
-                            &mut downloads,
-                            &mut uploads,
-                            &mut desktop_sessions,
-                            &mut clipboard_sessions,
-                            &mut pending_desktop,
-                            &mut monitor_requests,
-                        ).await;
+                    Incoming::Frame(frame, source) => {
+                        if let Frame::P2pAnswer { request_id, .. } = &frame {
+                            // Signalling answer: hand it to the
+                            // attempt task (one-shot: the pending
+                            // entry is consumed here).
+                            if let Some(attempt) = p2p_pending.remove(request_id) {
+                                let _ = attempt.answer_tx.send(frame);
+                            }
+                        } else {
+                            handle_incoming(
+                                frame,
+                                source,
+                                &event_tx,
+                                &sink,
+                                &direct_links,
+                                &mut shell_sessions,
+                                &mut list_pending,
+                                &mut pending_downloads,
+                                &mut downloads,
+                                &mut uploads,
+                                &mut desktop_sessions,
+                                &mut clipboard_sessions,
+                                &mut pending_desktop,
+                                &mut monitor_requests,
+                            ).await;
+                        }
                     }
                 }
             }
         }
     }
 
-    // Teardown: close the sink, abort uploads, delete download
-    // temps (originals untouched), one final Disconnected.
+    // Teardown: close the sink and any direct links, abort
+    // uploads, delete download temps (originals untouched), one
+    // final Disconnected.
     sink.close();
+    for (_, link) in direct_links.drain() {
+        link.close.close();
+        link.sink.close();
+    }
+    p2p_pending.clear();
     for (_, wait) in uploads.drain() {
         if let Some(abort) = wait.abort {
             abort.abort();
@@ -1414,18 +1981,19 @@ where
 async fn sweep_deadlines(
     event_tx: &mpsc::Sender<SessionEvent>,
     sink: &FrameSink,
-    shell_sessions: &mut HashMap<u32, Instant>,
-    list_pending: &mut HashMap<u32, Instant>,
+    direct_links: &HashMap<u32, DirectLink>,
+    shell_sessions: &mut HashMap<u32, ShellState>,
+    list_pending: &mut HashMap<u32, (Instant, Route)>,
     pending_downloads: &mut HashMap<u32, PendingDownload>,
     downloads: &mut HashMap<u32, DownloadState>,
     desktop_sessions: &mut HashMap<u32, DesktopState>,
-    clipboard_sessions: &mut HashMap<u32, Option<Instant>>,
-    monitor_requests: &mut HashMap<u32, (u32, Instant)>,
+    clipboard_sessions: &mut HashMap<u32, ClipboardState>,
+    monitor_requests: &mut HashMap<u32, (u32, Instant, Route)>,
 ) {
     let now = Instant::now();
     let expired: Vec<u32> = shell_sessions
         .iter()
-        .filter(|(_, d)| **d <= now)
+        .filter(|(_, st)| st.deadline <= now)
         .map(|(id, _)| *id)
         .collect();
     for session_id in expired {
@@ -1442,7 +2010,7 @@ async fn sweep_deadlines(
     }
     let expired: Vec<u32> = list_pending
         .iter()
-        .filter(|(_, d)| **d <= now)
+        .filter(|(_, (d, _))| *d <= now)
         .map(|(id, _)| *id)
         .collect();
     for request_id in expired {
@@ -1505,8 +2073,12 @@ async fn sweep_deadlines(
         .map(|(id, _)| *id)
         .collect();
     for session_id in expired {
-        desktop_sessions.remove(&session_id);
-        send_frame(sink, Frame::DesktopStop { session_id }).await;
+        let route = desktop_sessions
+            .remove(&session_id)
+            .map(|st| st.route)
+            .unwrap_or(None);
+        let target = route_sink(direct_links, sink, route);
+        send_frame(&target, Frame::DesktopStop { session_id }).await;
         send_event(
             event_tx,
             SessionEvent::DesktopFailed {
@@ -1519,11 +2091,11 @@ async fn sweep_deadlines(
     // Display-list requests an older peer never answered.
     let expired: Vec<u32> = monitor_requests
         .iter()
-        .filter(|(_, (_, deadline))| *deadline <= now)
+        .filter(|(_, (_, deadline, _))| *deadline <= now)
         .map(|(id, _)| *id)
         .collect();
     for request_id in expired {
-        if let Some((client_id, _)) = monitor_requests.remove(&request_id) {
+        if let Some((client_id, _, _)) = monitor_requests.remove(&request_id) {
             send_event(
                 event_tx,
                 SessionEvent::DesktopMonitors {
@@ -1567,13 +2139,17 @@ async fn sweep_deadlines(
     }
     let expired: Vec<u32> = clipboard_sessions
         .iter()
-        .filter(|(_, deadline)| deadline.map(|d| d <= now).unwrap_or(false))
+        .filter(|(_, st)| st.ack_deadline.map(|d| d <= now).unwrap_or(false))
         .map(|(id, _)| *id)
         .collect();
     for session_id in expired {
-        clipboard_sessions.remove(&session_id);
+        let route = clipboard_sessions
+            .remove(&session_id)
+            .map(|st| st.route)
+            .unwrap_or(None);
+        let target = route_sink(direct_links, sink, route);
         send_frame(
-            sink,
+            &target,
             Frame::ClipboardSyncState {
                 session_id,
                 enabled: false,
@@ -1595,24 +2171,246 @@ async fn sweep_deadlines(
     }
 }
 
+
+/// A direct link ended: everything that was riding it falls
+/// back to relay. Desktop and clipboard sessions restart over
+/// relay transparently (same session id and parameters; the
+/// user sees a brief freeze and the P2pState event). Shell runs
+/// and file transfers cannot resume mid-flight, so they fail
+/// explicitly and can simply be re-run over relay.
 #[allow(clippy::too_many_arguments)]
-async fn handle_incoming(
-    frame: Frame,
+async fn handle_link_dead(
     event_tx: &mpsc::Sender<SessionEvent>,
     sink: &FrameSink,
-    shell_sessions: &mut HashMap<u32, Instant>,
-    list_pending: &mut HashMap<u32, Instant>,
+    client_id: u32,
+    peer: &str,
+    shell_sessions: &mut HashMap<u32, ShellState>,
+    list_pending: &mut HashMap<u32, (Instant, Route)>,
     pending_downloads: &mut HashMap<u32, PendingDownload>,
     downloads: &mut HashMap<u32, DownloadState>,
     uploads: &mut HashMap<u32, UploadWait>,
     desktop_sessions: &mut HashMap<u32, DesktopState>,
-    clipboard_sessions: &mut HashMap<u32, Option<Instant>>,
+    clipboard_sessions: &mut HashMap<u32, ClipboardState>,
+    monitor_requests: &mut HashMap<u32, (u32, Instant, Route)>,
+) {
+    send_event(
+        event_tx,
+        SessionEvent::P2pState {
+            client_id,
+            direct: false,
+            peer: String::new(),
+            message: format!("direct link to {} lost; back on relay", peer),
+        },
+    )
+    .await;
+    let route = Some(client_id);
+    let dead_shells: Vec<u32> = shell_sessions
+        .iter()
+        .filter(|(_, st)| st.route == route)
+        .map(|(id, _)| *id)
+        .collect();
+    for session_id in dead_shells {
+        shell_sessions.remove(&session_id);
+        send_event(
+            event_tx,
+            SessionEvent::ShellExit {
+                session_id,
+                code: -1,
+                message: "direct link lost; run it again (relay is available)".to_string(),
+            },
+        )
+        .await;
+    }
+    let dead_lists: Vec<u32> = list_pending
+        .iter()
+        .filter(|(_, (_, r))| *r == route)
+        .map(|(id, _)| *id)
+        .collect();
+    for request_id in dead_lists {
+        list_pending.remove(&request_id);
+        send_event(
+            event_tx,
+            SessionEvent::FileList {
+                request_id,
+                ok: false,
+                message: "direct link lost; try again (relay is available)".to_string(),
+                entries: Vec::new(),
+            },
+        )
+        .await;
+    }
+    let dead_pending: Vec<u32> = pending_downloads
+        .iter()
+        .filter(|(_, p)| p.route == route)
+        .map(|(id, _)| *id)
+        .collect();
+    for request_id in dead_pending {
+        if let Some(pending) = pending_downloads.remove(&request_id) {
+            send_event(
+                event_tx,
+                SessionEvent::DownloadDone {
+                    request_id,
+                    ok: false,
+                    message: "direct link lost; download again (relay is available)"
+                        .to_string(),
+                    path: pending.local,
+                },
+            )
+            .await;
+        }
+    }
+    let dead_downloads: Vec<u32> = downloads
+        .iter()
+        .filter(|(_, d)| d.route == route)
+        .map(|(id, _)| *id)
+        .collect();
+    for request_id in dead_downloads {
+        if let Some(dl) = downloads.remove(&request_id) {
+            let path = dl.final_path.clone();
+            drop(dl.file);
+            let _ = tokio::fs::remove_file(&dl.temp_path).await;
+            send_event(
+                event_tx,
+                SessionEvent::DownloadDone {
+                    request_id,
+                    ok: false,
+                    message: "direct link lost; download again (relay is available)"
+                        .to_string(),
+                    path,
+                },
+            )
+            .await;
+        }
+    }
+    for wait in uploads.values() {
+        if wait.route == route {
+            wait.cancel.cancel();
+        }
+    }
+    let dead_monitors: Vec<u32> = monitor_requests
+        .iter()
+        .filter(|(_, (_, _, r))| *r == route)
+        .map(|(id, _)| *id)
+        .collect();
+    for request_id in dead_monitors {
+        if let Some((cid, _, _)) = monitor_requests.remove(&request_id) {
+            send_event(
+                event_tx,
+                SessionEvent::DesktopMonitors {
+                    client_id: cid,
+                    ok: false,
+                    message: "direct link lost; try again (relay is available)".to_string(),
+                    monitors: Vec::new(),
+                },
+            )
+            .await;
+        }
+    }
+    // Desktop sessions restart over relay with the same id and
+    // parameters. The client's direct-side session used a
+    // translated local id, so the relay start cannot collide
+    // with the direct session still stopping there.
+    let desktop_ids: Vec<u32> = desktop_sessions
+        .iter()
+        .filter(|(_, st)| st.route == route)
+        .map(|(id, _)| *id)
+        .collect();
+    for session_id in desktop_ids {
+        let (cid, fps, quality, format) = match desktop_sessions.get(&session_id) {
+            Some(st) => (st.client_id, st.fps, st.quality, st.format),
+            None => continue,
+        };
+        let sent = send_frame(
+            sink,
+            Frame::DesktopStart {
+                session_id,
+                client_id: cid,
+                fps,
+                quality,
+                format: format as u8,
+            },
+        )
+        .await;
+        if sent {
+            if let Some(st) = desktop_sessions.get_mut(&session_id) {
+                st.route = None;
+                st.acked = false;
+                st.ack_deadline = Instant::now() + Duration::from_secs(30);
+                st.select_deadline = None;
+            }
+        } else {
+            desktop_sessions.remove(&session_id);
+            send_event(
+                event_tx,
+                SessionEvent::DesktopFailed {
+                    session_id,
+                    message: "direct link lost and relay is unavailable".to_string(),
+                },
+            )
+            .await;
+        }
+    }
+    // Clipboard sessions likewise restart over relay.
+    let clipboard_ids: Vec<u32> = clipboard_sessions
+        .iter()
+        .filter(|(_, st)| st.route == route)
+        .map(|(id, _)| *id)
+        .collect();
+    for session_id in clipboard_ids {
+        let cid = match clipboard_sessions.get(&session_id) {
+            Some(st) => st.client_id,
+            None => continue,
+        };
+        let sent = send_frame(
+            sink,
+            Frame::ClipboardSyncStart {
+                session_id,
+                client_id: cid,
+            },
+        )
+        .await;
+        if sent {
+            if let Some(st) = clipboard_sessions.get_mut(&session_id) {
+                st.route = None;
+                st.ack_deadline = Some(Instant::now() + Duration::from_secs(10));
+            }
+        } else {
+            clipboard_sessions.remove(&session_id);
+            send_event(
+                event_tx,
+                SessionEvent::ClipboardSyncState {
+                    session_id,
+                    enabled: false,
+                    message: "direct link lost and relay is unavailable".to_string(),
+                },
+            )
+            .await;
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_incoming(
+    frame: Frame,
+    source: Route,
+    event_tx: &mpsc::Sender<SessionEvent>,
+    sink: &FrameSink,
+    direct_links: &HashMap<u32, DirectLink>,
+    shell_sessions: &mut HashMap<u32, ShellState>,
+    list_pending: &mut HashMap<u32, (Instant, Route)>,
+    pending_downloads: &mut HashMap<u32, PendingDownload>,
+    downloads: &mut HashMap<u32, DownloadState>,
+    uploads: &mut HashMap<u32, UploadWait>,
+    desktop_sessions: &mut HashMap<u32, DesktopState>,
+    clipboard_sessions: &mut HashMap<u32, ClipboardState>,
     pending_desktop: &mut VecDeque<SessionEvent>,
-    monitor_requests: &mut HashMap<u32, (u32, Instant)>,
+    monitor_requests: &mut HashMap<u32, (u32, Instant, Route)>,
 ) {
     match frame {
         Frame::Ping => {
-            send_frame(sink, Frame::Pong).await;
+            // Answer on the path the ping arrived on.
+            let target = route_sink(direct_links, sink, source);
+            send_frame(&target, Frame::Pong).await;
         }
         Frame::ClientsList { clients } => {
             let clients = clients
@@ -1740,6 +2538,7 @@ async fn handle_incoming(
                     downloads.insert(
                         request_id,
                         DownloadState {
+                            route: pending.route,
                             file,
                             temp_path,
                             final_path: pending.local,
@@ -1913,7 +2712,7 @@ async fn handle_incoming(
             message,
             monitors,
         } => {
-            if let Some((client_id, _)) = monitor_requests.remove(&request_id) {
+            if let Some((client_id, _, _)) = monitor_requests.remove(&request_id) {
                 send_event(
                     event_tx,
                     SessionEvent::DesktopMonitors {
@@ -1964,8 +2763,8 @@ async fn handle_incoming(
             if clipboard_sessions.contains_key(&session_id) {
                 if enabled {
                     // Ack (or drop notice): session is live.
-                    if let Some(deadline) = clipboard_sessions.get_mut(&session_id) {
-                        *deadline = None;
+                    if let Some(state) = clipboard_sessions.get_mut(&session_id) {
+                        state.ack_deadline = None;
                     }
                 } else {
                     clipboard_sessions.remove(&session_id);

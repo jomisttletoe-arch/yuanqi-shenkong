@@ -94,7 +94,9 @@ class SessionState(context: Context) : TlsPinStore {
                             udpForwardsText = o.optString("udp_forwards"),
                             domainsText = o.optString("domains"),
                             enableShell = o.optBoolean("enable_shell"),
-                            enableFiles = o.optBoolean("enable_files")
+                            enableFiles = o.optBoolean("enable_files"),
+                            p2pClient = o.optBoolean("p2p_client"),
+                            p2pOperator = o.optBoolean("p2p_operator")
                         )
                     )
                 }
@@ -117,7 +119,9 @@ class SessionState(context: Context) : TlsPinStore {
                 udpForwardsText = prefs.getString("udp_forwards", "") ?: "",
                 domainsText = prefs.getString("domains", "") ?: "",
                 enableShell = prefs.getBoolean("enable_shell", false),
-                enableFiles = prefs.getBoolean("enable_files", false)
+                enableFiles = prefs.getBoolean("enable_files", false),
+                p2pClient = prefs.getBoolean("p2p_client", false),
+                p2pOperator = prefs.getBoolean("p2p_operator", false)
             )
         )
     }
@@ -138,6 +142,8 @@ class SessionState(context: Context) : TlsPinStore {
                     .put("domains", profile.domainsText)
                     .put("enable_shell", profile.enableShell)
                     .put("enable_files", profile.enableFiles)
+                    .put("p2p_client", profile.p2pClient)
+                    .put("p2p_operator", profile.p2pOperator)
             )
         }
         prefs.edit()
@@ -237,6 +243,16 @@ class SessionState(context: Context) : TlsPinStore {
     var enableFiles: Boolean
         get() = profileStore.active().enableFiles
         set(v) = updateActive { it.copy(enableFiles = v) }
+
+    /** Opt-in: P2P direct links from operators to this phone. */
+    var p2pClient: Boolean
+        get() = profileStore.active().p2pClient
+        set(v) = updateActive { it.copy(p2pClient = v) }
+
+    /** Opt-in: P2P direct links from this phone to clients. */
+    var p2pOperator: Boolean
+        get() = profileStore.active().p2pOperator
+        set(v) = updateActive { it.copy(p2pOperator = v) }
 
     /** Parse [forwardsText] into forward specs; throws on a bad line. */
     fun parseForwards(): List<ForwardSpec> = parseForwardLines(forwardsText)
@@ -380,6 +396,17 @@ class SessionState(context: Context) : TlsPinStore {
     /** The client the Shell / Files / Desktop tabs target, if any. */
     @Volatile
     var selectedClient: ClientInfo? = null
+
+    /** Clients with a live P2P direct link (operator side). */
+    @Volatile
+    var p2pDirectClients: Set<Int> = emptySet()
+
+    /** Latest P2P status lines for both roles (also in the log). */
+    @Volatile
+    var p2pOperatorStatus: String = ""
+
+    @Volatile
+    var p2pClientStatus: String = ""
 
     /** Last client list fetched from the server. */
     @Volatile

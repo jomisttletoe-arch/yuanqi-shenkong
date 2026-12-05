@@ -31,7 +31,10 @@ data class Profile(
     val udpForwardsText: String = "",
     val domainsText: String = "",
     val enableShell: Boolean = false,
-    val enableFiles: Boolean = false
+    val enableFiles: Boolean = false,
+    /** P2P direct links: this phone as client / as operator. */
+    val p2pClient: Boolean = false,
+    val p2pOperator: Boolean = false
 ) {
     /** Redacted: tokens must never be printable. */
     override fun toString(): String =

@@ -213,6 +213,12 @@ pub struct ClientOptions {
     /// (production) runs clipboard sync in the desktop helper
     /// against the system clipboard.
     pub clipboard_backend: Option<Arc<dyn ClipboardBackend>>,
+    /// Opt in to P2P direct links with operators (default off
+    /// at the CLI/config layer). The operator must also turn it
+    /// on; with this off, every direct-link offer is refused and
+    /// no UDP socket is opened. Shell/file/desktop/clipboard
+    /// opt-ins above still gate what a direct operator may do.
+    pub p2p: bool,
     /// Optional traffic counters for the control connection
     /// (TLS ciphertext bytes up/down at the socket, cumulative
     /// across reconnects). The GUI passes its own so it can draw a
@@ -255,6 +261,14 @@ pub enum ClientEvent {
     ConfigReloaded { ok: bool, message: String },
     /// The server tore down one of our forwards (its rules
     /// changed). The session stays up.
+    /// P2P direct-link state changed: `direct` true once a
+    /// punched link is carrying operator traffic, false when it
+    /// ends or an attempt fails (relay carries on either way).
+    P2pState {
+        direct: bool,
+        peer: String,
+        message: String,
+    },
     ForwardRemoved {
         kind: ForwardKind,
         remote_port: u16,
@@ -406,6 +420,10 @@ pub async fn run_client_with_status(
         }
     };
     tracing::info!("file root: {}", file_root.display());
+    tracing::info!(
+        "p2p direct links {}",
+        if opts.p2p { "enabled" } else { "disabled" }
+    );
     tracing::info!(
         "clipboard sync {}",
         if opts.clipboard_sync {
@@ -866,6 +884,9 @@ enum UploadMsg {
 }
 
 struct UploadHandle {
+    /// Sink the upload arrived on (relay or a direct link), so
+    /// a dead direct link aborts only its own uploads.
+    owner_sink: u64,
     tx: mpsc::Sender<UploadMsg>,
     last_activity: Arc<Mutex<Instant>>,
     temp_path: Arc<Mutex<Option<PathBuf>>>,
@@ -1010,6 +1031,20 @@ async fn run_session(
     ));
     let ack_waiters: AckWaiters = Arc::new(Mutex::new(HashMap::new()));
     let udp_sessions: UdpSessions = Arc::new(Mutex::new(HashMap::new()));
+    let operator_ctx = OperatorCtx {
+        enable_shell: opts.enable_shell,
+        enable_files: opts.enable_files,
+        clipboard_sync: opts.clipboard_sync,
+        desktop: opts.desktop,
+        file_root: file_root.to_path_buf(),
+        uploads: uploads.clone(),
+        shell_sem: shell_sem.clone(),
+        transfer_sem: transfer_sem.clone(),
+        list_sem: list_sem.clone(),
+        desktop_service: desktop_service.clone(),
+        tasks: tasks.clone(),
+        shell_tasks: Arc::new(Mutex::new(HashMap::new())),
+    };
     // Publish the live session for the config watcher.
     *shared.session.lock().unwrap() = Some((sink.clone(), ack_waiters.clone()));
     let rules = shared.rules.lock().unwrap().clone();
@@ -1147,18 +1182,13 @@ async fn run_session(
 
         fatal = dispatch_loop(
             opts,
-            file_root,
             status,
             &mut reader,
             &sink,
             &tasks,
             &registry,
-            &uploads,
-            &shell_sem,
-            &transfer_sem,
-            &list_sem,
             &dial_sem,
-            &desktop_service,
+            &operator_ctx,
             shared,
             &ack_waiters,
             &udp_sessions,
@@ -1513,6 +1543,7 @@ struct ReloadBaseline {
     enable_files: bool,
     desktop: bool,
     clipboard: bool,
+    p2p: bool,
     tls_fingerprint: Option<String>,
     tls_known_hosts: Option<PathBuf>,
     tls_ca_cert: Option<PathBuf>,
@@ -1534,6 +1565,7 @@ impl ReloadBaseline {
             enable_files: opts.enable_files,
             desktop: opts.desktop.is_some(),
             clipboard: opts.clipboard_sync,
+            p2p: opts.p2p,
             tls_fingerprint: opts.tls.fingerprint.map(|f| f.to_string()),
             tls_known_hosts: opts.tls.known_hosts.clone(),
             tls_ca_cert: opts.tls.ca_cert.clone(),
@@ -1592,6 +1624,11 @@ impl ReloadBaseline {
         if let Some(v) = cli.clipboard {
             if v != self.clipboard {
                 anyhow::bail!("clipboard changed: restart required, reload rejected");
+            }
+        }
+        if let Some(v) = cli.p2p {
+            if v != self.p2p {
+                anyhow::bail!("p2p changed: restart required, reload rejected");
             }
         }
         let checks: [(&str, Option<String>, Option<String>); 6] = [
@@ -1995,25 +2032,1053 @@ async fn watch_client_config(
 /// The main frame loop. Returns `Some(message)` on a session-fatal
 /// error, `None` on a clean server close.
 #[allow(clippy::too_many_arguments)]
+
+// ---------------------------------------------------------------------------
+// Operator-request handling, shared by the server-relay dispatch
+// loop and P2P direct links: the same opt-in gates, caps and
+// refusals apply on both paths, and replies go to the sink the
+// request arrived on.
+// ---------------------------------------------------------------------------
+
+#[derive(Clone)]
+struct OperatorCtx {
+    enable_shell: bool,
+    enable_files: bool,
+    clipboard_sync: bool,
+    desktop: Option<DesktopConfig>,
+    file_root: PathBuf,
+    uploads: UploadMap,
+    shell_sem: Arc<Semaphore>,
+    transfer_sem: Arc<Semaphore>,
+    list_sem: Arc<Semaphore>,
+    desktop_service: Arc<DesktopService>,
+    tasks: Arc<TaskSet>,
+    /// Live shell runs: session id -> (owner sink id, abort).
+    shell_tasks: Arc<Mutex<HashMap<u32, (u64, AbortHandle)>>>,
+}
+
+/// True for frames an operator sends a client (shell / file /
+/// desktop / clipboard / ping). Everything else on the relay
+/// channel is server-originated (forwards, acks, streams).
+fn is_operator_frame(frame: &Frame) -> bool {
+    matches!(
+        frame,
+        Frame::ShellRun { .. }
+            | Frame::FileList { .. }
+            | Frame::FileGet { .. }
+            | Frame::FilePut { .. }
+            | Frame::FileData { .. }
+            | Frame::FileDataEnd { .. }
+            | Frame::DesktopStart { .. }
+            | Frame::DesktopStop { .. }
+            | Frame::DesktopInput { .. }
+            | Frame::DesktopKeyframeRequest { .. }
+            | Frame::DesktopMonitorsRequest { .. }
+            | Frame::DesktopSelectMonitor { .. }
+            | Frame::ClipboardSyncState { .. }
+            | Frame::ClipboardSet { .. }
+            | Frame::Ping
+            | Frame::Pong
+    )
+}
+
+/// Handle one operator frame arriving on `sink`. Returns false
+/// for frames that are not operator requests (the caller logs
+/// and ignores them); a direct link drops such frames, the relay
+/// loop never routes them here.
+async fn handle_operator_frame(frame: Frame, sink: &FrameSink, ctx: &OperatorCtx) -> bool {
+    match frame {
+        Frame::ShellRun {
+            session_id,
+            shell,
+            command,
+            timeout_secs,
+            ..
+        } => {
+            // Never log the command text (audit H7): it may
+            // contain passwords.
+            if !ctx.enable_shell {
+                tracing::info!(
+                    "shell run refused (session {}): shell not enabled on this client",
+                    session_id
+                );
+                send_ctrl_best_effort(
+                    sink,
+                    Frame::ShellExit {
+                        session_id,
+                        code: -1,
+                        message: "shell is not enabled on this client \
+                                  (restart it with --enable-shell)"
+                            .to_string(),
+                    },
+                )
+                .await;
+                return true;
+            }
+            match ctx.shell_sem.clone().try_acquire_owned() {
+                Ok(permit) => {
+                    tracing::info!("shell run requested (session {})", session_id);
+                    ctx.tasks.spawn(run_shell(
+                        sink.clone(),
+                        session_id,
+                        shell,
+                        command,
+                        timeout_secs,
+                        ctx.file_root.clone(),
+                        permit,
+                    ));
+                }
+                Err(_) => {
+                    tracing::warn!(
+                        "shell concurrency cap {} reached; refusing session {}",
+                        MAX_SHELL_RUNS,
+                        session_id
+                    );
+                    send_ctrl_best_effort(
+                        sink,
+                        Frame::ShellExit {
+                            session_id,
+                            code: -1,
+                            message: format!(
+                                "too many concurrent shell runs (max {})",
+                                MAX_SHELL_RUNS
+                            ),
+                        },
+                    )
+                    .await;
+                }
+            }
+        }
+        Frame::FileList {
+            request_id, path, ..
+        } => {
+            if !ctx.enable_files {
+                send_ctrl_best_effort(
+                    sink,
+                    Frame::FileListResult {
+                        request_id,
+                        ok: false,
+                        message: "file access is not enabled on this client \
+                                  (restart it with --enable-files)"
+                            .to_string(),
+                        entries: Vec::new(),
+                    },
+                )
+                .await;
+                return true;
+            }
+            match ctx.list_sem.clone().try_acquire_owned() {
+                Ok(permit) => {
+                    let sink2 = sink.clone();
+                    let root = ctx.file_root.clone();
+                    ctx.tasks.spawn(async move {
+                        let _permit = permit;
+                        let (ok, message, entries) = match handle_file_list(&root, &path).await
+                        {
+                            Ok((entries, note)) => (true, note, entries),
+                            Err(e) => (false, sanitize_for_log(&e.to_string()), Vec::new()),
+                        };
+                        tracing::info!("file list {} -> ok={}", sanitize_for_log(&path), ok);
+                        send_ctrl_best_effort(
+                            &sink2,
+                            Frame::FileListResult {
+                                request_id,
+                                ok,
+                                message,
+                                entries,
+                            },
+                        )
+                        .await;
+                    });
+                }
+                Err(_) => {
+                    send_ctrl_best_effort(
+                        sink,
+                        Frame::FileListResult {
+                            request_id,
+                            ok: false,
+                            message: "too many concurrent file lists".to_string(),
+                            entries: Vec::new(),
+                        },
+                    )
+                    .await;
+                }
+            }
+        }
+        Frame::FileGet {
+            request_id, path, ..
+        } => {
+            if !ctx.enable_files {
+                send_ctrl_best_effort(
+                    sink,
+                    Frame::FileGetMeta {
+                        request_id,
+                        ok: false,
+                        message: "file access is not enabled on this client \
+                                  (restart it with --enable-files)"
+                            .to_string(),
+                        size: 0,
+                        sha256: [0u8; 32],
+                    },
+                )
+                .await;
+                return true;
+            }
+            match ctx.transfer_sem.clone().try_acquire_owned() {
+                Ok(permit) => {
+                    let sink2 = sink.clone();
+                    let root = ctx.file_root.clone();
+                    ctx.tasks.spawn(async move {
+                        let _permit = permit;
+                        if let Err(e) =
+                            handle_file_get(sink2.clone(), request_id, &root, &path).await
+                        {
+                            tracing::info!(
+                                "file download {} failed: {}",
+                                sanitize_for_log(&path),
+                                sanitize_for_log(&e.to_string())
+                            );
+                            send_ctrl_best_effort(
+                                &sink2,
+                                Frame::FileGetMeta {
+                                    request_id,
+                                    ok: false,
+                                    message: sanitize_for_log(&e.to_string()),
+                                    size: 0,
+                                    sha256: [0u8; 32],
+                                },
+                            )
+                            .await;
+                        }
+                    });
+                }
+                Err(_) => {
+                    send_ctrl_best_effort(
+                        sink,
+                        Frame::FileGetMeta {
+                            request_id,
+                            ok: false,
+                            message: format!(
+                                "too many concurrent file transfers (max {})",
+                                MAX_TRANSFERS
+                            ),
+                            size: 0,
+                            sha256: [0u8; 32],
+                        },
+                    )
+                    .await;
+                }
+            }
+        }
+        Frame::FilePut {
+            request_id,
+            path,
+            size,
+            sha256,
+            ..
+        } => {
+            if !ctx.enable_files {
+                send_ctrl_best_effort(
+                    sink,
+                    Frame::FilePutAck {
+                        request_id,
+                        ok: false,
+                        message: "file access is not enabled on this client \
+                                  (restart it with --enable-files)"
+                            .to_string(),
+                    },
+                )
+                .await;
+                return true;
+            }
+            // Reserve the slot synchronously (duplicate id and
+            // transfer cap), prepare on the upload task so disk
+            // IO never stalls dispatch or holds a global lock.
+            let permit = match ctx.transfer_sem.clone().try_acquire_owned() {
+                Ok(p) => p,
+                Err(_) => {
+                    send_ctrl_best_effort(
+                        sink,
+                        Frame::FilePutAck {
+                            request_id,
+                            ok: false,
+                            message: format!(
+                                "too many concurrent file transfers (max {})",
+                                MAX_TRANSFERS
+                            ),
+                        },
+                    )
+                    .await;
+                    return true;
+                }
+            };
+            let (tx, rx) = mpsc::channel::<UploadMsg>(UPLOAD_QUEUE_CAP);
+            let temp_path: Arc<Mutex<Option<PathBuf>>> = Arc::new(Mutex::new(None));
+            let duplicate = {
+                let mut ups = ctx.uploads.lock().unwrap();
+                if let std::collections::hash_map::Entry::Vacant(e) = ups.entry(request_id) {
+                    e.insert(UploadHandle {
+                        owner_sink: sink.id(),
+                        tx: tx.clone(),
+                        last_activity: Arc::new(Mutex::new(Instant::now())),
+                        temp_path: temp_path.clone(),
+                        abort: None,
+                    });
+                    false
+                } else {
+                    true
+                }
+            };
+            if duplicate {
+                tracing::warn!("duplicate upload request_id {}; refusing", request_id);
+                send_ctrl_best_effort(
+                    sink,
+                    Frame::FilePutAck {
+                        request_id,
+                        ok: false,
+                        message: "duplicate upload request_id".to_string(),
+                    },
+                )
+                .await;
+                return true;
+            }
+            let abort = ctx.tasks.spawn(upload_task(
+                sink.clone(),
+                request_id,
+                ctx.file_root.clone(),
+                path,
+                size,
+                sha256,
+                rx,
+                tx.clone(),
+                ctx.uploads.clone(),
+                temp_path,
+                permit,
+            ));
+            if let Some(handle) = ctx.uploads.lock().unwrap().get_mut(&request_id) {
+                handle.abort = abort;
+            }
+        }
+        Frame::FileData { request_id, data } => {
+            let handle = {
+                let ups = ctx.uploads.lock().unwrap();
+                ups.get(&request_id).map(|h| {
+                    *h.last_activity.lock().unwrap() = Instant::now();
+                    h.tx.clone()
+                })
+            };
+            if let Some(tx) = handle {
+                // Bounded wait for the disk-writer queue: bulk
+                // uploads backpressure instead of aborting the
+                // moment the queue fills.
+                match timeout(RELAY_WAIT, tx.send(UploadMsg::Data(data))).await {
+                    Ok(Ok(())) => {}
+                    Ok(Err(_)) => {
+                        abort_upload(&ctx.uploads, request_id);
+                    }
+                    Err(_) => {
+                        tracing::warn!("upload {} writer stuck; aborting upload", request_id);
+                        abort_upload(&ctx.uploads, request_id);
+                        send_ctrl_best_effort(
+                            sink,
+                            Frame::FileResult {
+                                request_id,
+                                ok: false,
+                                message: "upload aborted: client cannot keep up".to_string(),
+                            },
+                        )
+                        .await;
+                    }
+                }
+            }
+            // Unknown request id: stale or duplicate chunk; ignore.
+        }
+        Frame::FileDataEnd { request_id } => {
+            let tx = {
+                let ups = ctx.uploads.lock().unwrap();
+                ups.get(&request_id).map(|h| h.tx.clone())
+            };
+            if let Some(tx) = tx {
+                if timeout(RELAY_WAIT, tx.send(UploadMsg::End))
+                    .await
+                    .map(|r| r.is_err())
+                    .unwrap_or(true)
+                {
+                    abort_upload(&ctx.uploads, request_id);
+                    send_ctrl_best_effort(
+                        sink,
+                        Frame::FileResult {
+                            request_id,
+                            ok: false,
+                            message: "upload aborted: client cannot keep up".to_string(),
+                        },
+                    )
+                    .await;
+                }
+            }
+        }
+        Frame::DesktopStart {
+            session_id,
+            fps,
+            quality,
+            format,
+            ..
+        } => {
+            let Some(owner_cfg) = ctx.desktop else {
+                tracing::info!(
+                    "desktop session {} refused: sharing not enabled on this client",
+                    session_id
+                );
+                send_ctrl_best_effort(
+                    sink,
+                    Frame::DesktopStartAck {
+                        session_id,
+                        ok: false,
+                        message: "desktop sharing is not enabled on this client \
+                            (restart it with --desktop)"
+                            .to_string(),
+                        width: 0,
+                        height: 0,
+                    },
+                )
+                .await;
+                return true;
+            };
+            // Owner caps win: fps/quality are min(owner,
+            // operator) (audit H1/M4). Format negotiation:
+            // diff only when operator and owner both chose
+            // it, full-frame fallback otherwise (diff.rs).
+            let fmt = negotiate_format(format, owner_cfg.format);
+            let cfg =
+                DesktopConfig::new(owner_cfg.fps.min(fps), owner_cfg.quality.min(quality), fmt);
+            if let Err(message) = ctx.desktop_service.start_with_sink(session_id, cfg, sink.clone()).await {
+                send_ctrl_best_effort(
+                    sink,
+                    Frame::DesktopStartAck {
+                        session_id,
+                        ok: false,
+                        message,
+                        width: 0,
+                        height: 0,
+                    },
+                )
+                .await;
+            }
+        }
+        Frame::DesktopStop { session_id } => {
+            ctx.desktop_service.stop(session_id).await;
+        }
+        Frame::DesktopInput {
+            session_id,
+            kind,
+            x,
+            y,
+            key,
+            pressed,
+        } => {
+            ctx.desktop_service.input(session_id, kind, x, y, key, pressed);
+        }
+        Frame::DesktopKeyframeRequest {
+            session_id,
+            last_good_seq,
+        } => {
+            ctx.desktop_service.keyframe_request(session_id, last_good_seq);
+        }
+        Frame::DesktopMonitorsRequest { request_id, .. } => {
+            // Display layout is part of screen sharing: a
+            // client whose owner did not enable --desktop
+            // refuses the list too, with a reason.
+            if ctx.desktop.is_none() {
+                tracing::info!(
+                    "display list request {} refused: sharing not enabled on this client",
+                    request_id
+                );
+                send_ctrl_best_effort(
+                    sink,
+                    Frame::DesktopMonitors {
+                        request_id,
+                        ok: false,
+                        message: "desktop sharing is not enabled on this client \
+                            (restart it with --desktop)"
+                            .to_string(),
+                        monitors: Vec::new(),
+                    },
+                )
+                .await;
+            } else if let Err(message) = ctx.desktop_service.monitors_with_sink(request_id, sink.clone()).await {
+                send_ctrl_best_effort(
+                    sink,
+                    Frame::DesktopMonitors {
+                        request_id,
+                        ok: false,
+                        message,
+                        monitors: Vec::new(),
+                    },
+                )
+                .await;
+            }
+        }
+        Frame::DesktopSelectMonitor { session_id, monitor } => {
+            if ctx.desktop.is_none() {
+                tracing::info!(
+                    "display selection for session {} ignored: sharing not enabled",
+                    session_id
+                );
+            } else {
+                ctx.desktop_service.select_monitor(session_id, monitor);
+            }
+        }
+        Frame::ClipboardSyncState {
+            session_id,
+            enabled,
+            ..
+        } => {
+            if enabled && !ctx.clipboard_sync {
+                // Owner never opted in: refuse cleanly, and
+                // the clipboard is not read or written.
+                tracing::info!(
+                    "clipboard sync session {} refused: not enabled on this client",
+                    session_id
+                );
+                send_ctrl_best_effort(
+                    sink,
+                    Frame::ClipboardSyncState {
+                        session_id,
+                        enabled: false,
+                        message: "clipboard sync is not enabled on this client \
+                            (restart it with --clipboard)"
+                            .to_string(),
+                    },
+                )
+                .await;
+            } else if enabled {
+                if let Err(message) = ctx.desktop_service.clipboard_enable_with_sink(session_id, sink.clone()).await {
+                    send_ctrl_best_effort(
+                        sink,
+                        Frame::ClipboardSyncState {
+                            session_id,
+                            enabled: false,
+                            message,
+                        },
+                    )
+                    .await;
+                }
+            } else {
+                ctx.desktop_service.clipboard_disable(session_id).await;
+            }
+        }
+        Frame::ClipboardSet { session_id, data } => {
+            if !ctx.clipboard_sync {
+                tracing::info!(
+                    "clipboard text for session {} ignored: sync not enabled on this client",
+                    session_id
+                );
+            } else {
+                ctx.desktop_service.clipboard_set(session_id, data).await;
+            }
+        }
+        Frame::Ping => {
+            send_ctrl_best_effort(sink, Frame::Pong).await;
+        }
+        Frame::Pong => {}
+        _ => return false,
+    }
+    true
+}
+
+
+// ---------------------------------------------------------------------------
+// P2P direct links (client side). An offer arrives over the relay
+// signalling channel; with the owner's opt-in on, we answer with
+// our candidates + ephemeral key and punch. The established link
+// carries the same operator frames as the relay, through the
+// same handler and opt-in gates. Operator-chosen ids are
+// translated into a client-local id space per link, so a direct
+// session can never collide with a relayed wire id (or another
+// link's ids) in the shared session/upload/desktop maps.
+// ---------------------------------------------------------------------------
+
+/// Concurrent direct links one client will hold.
+const MAX_P2P_LINKS: usize = 4;
+
+const ID_KIND_SHELL: u8 = 1;
+const ID_KIND_FILE: u8 = 2;
+const ID_KIND_DESKTOP: u8 = 3;
+const ID_KIND_CLIPBOARD: u8 = 4;
+const ID_KIND_MONITORS: u8 = 5;
+
+/// (kind, id) of an operator->client frame, when it carries one.
+fn operator_frame_id(frame: &Frame) -> Option<(u8, u32)> {
+    match frame {
+        Frame::ShellRun { session_id, .. } => Some((ID_KIND_SHELL, *session_id)),
+        Frame::FileList { request_id, .. }
+        | Frame::FileGet { request_id, .. }
+        | Frame::FilePut { request_id, .. }
+        | Frame::FileData { request_id, .. }
+        | Frame::FileDataEnd { request_id } => Some((ID_KIND_FILE, *request_id)),
+        Frame::DesktopStart { session_id, .. }
+        | Frame::DesktopStop { session_id }
+        | Frame::DesktopInput { session_id, .. }
+        | Frame::DesktopKeyframeRequest { session_id, .. }
+        | Frame::DesktopSelectMonitor { session_id, .. } => {
+            Some((ID_KIND_DESKTOP, *session_id))
+        }
+        Frame::DesktopMonitorsRequest { request_id, .. } => {
+            Some((ID_KIND_MONITORS, *request_id))
+        }
+        Frame::ClipboardSyncState { session_id, .. }
+        | Frame::ClipboardSet { session_id, .. } => Some((ID_KIND_CLIPBOARD, *session_id)),
+        _ => None,
+    }
+}
+
+/// True when the frame starts a new id (vs. continuing one).
+fn operator_frame_starts(frame: &Frame) -> bool {
+    matches!(
+        frame,
+        Frame::ShellRun { .. }
+            | Frame::FileList { .. }
+            | Frame::FileGet { .. }
+            | Frame::FilePut { .. }
+            | Frame::DesktopStart { .. }
+            | Frame::DesktopMonitorsRequest { .. }
+            | Frame::ClipboardSyncState { enabled: true, .. }
+    )
+}
+
+fn set_operator_frame_id(frame: &mut Frame, id: u32) {
+    match frame {
+        Frame::ShellRun { session_id, .. }
+        | Frame::DesktopStart { session_id, .. }
+        | Frame::DesktopStop { session_id }
+        | Frame::DesktopInput { session_id, .. }
+        | Frame::DesktopKeyframeRequest { session_id, .. }
+        | Frame::DesktopSelectMonitor { session_id, .. }
+        | Frame::ClipboardSyncState { session_id, .. }
+        | Frame::ClipboardSet { session_id, .. } => *session_id = id,
+        Frame::FileList { request_id, .. }
+        | Frame::FileGet { request_id, .. }
+        | Frame::FilePut { request_id, .. }
+        | Frame::FileData { request_id, .. }
+        | Frame::FileDataEnd { request_id }
+        | Frame::DesktopMonitorsRequest { request_id, .. } => *request_id = id,
+        _ => {}
+    }
+}
+
+/// (kind, id, terminal) of a client->operator reply frame.
+fn reply_frame_id(frame: &Frame) -> Option<(u8, u32, bool)> {
+    match frame {
+        Frame::ShellOutput { session_id, .. } => Some((ID_KIND_SHELL, *session_id, false)),
+        Frame::ShellExit { session_id, .. } => Some((ID_KIND_SHELL, *session_id, true)),
+        Frame::FileListResult { request_id, .. } => Some((ID_KIND_FILE, *request_id, true)),
+        Frame::FileGetMeta {
+            request_id, ok, ..
+        } => Some((ID_KIND_FILE, *request_id, !*ok)),
+        Frame::FileData { request_id, .. } => Some((ID_KIND_FILE, *request_id, false)),
+        Frame::FileDataEnd { request_id } => Some((ID_KIND_FILE, *request_id, true)),
+        Frame::FilePutAck {
+            request_id, ok, ..
+        } => Some((ID_KIND_FILE, *request_id, !*ok)),
+        Frame::FileResult { request_id, .. } => Some((ID_KIND_FILE, *request_id, true)),
+        Frame::DesktopStartAck {
+            session_id, ok, ..
+        } => Some((ID_KIND_DESKTOP, *session_id, !*ok)),
+        Frame::DesktopFrame { session_id, .. } => Some((ID_KIND_DESKTOP, *session_id, false)),
+        Frame::DesktopStop { session_id } => Some((ID_KIND_DESKTOP, *session_id, true)),
+        Frame::DesktopSelectMonitorAck { session_id, .. } => {
+            Some((ID_KIND_DESKTOP, *session_id, false))
+        }
+        Frame::DesktopMonitors { request_id, .. } => {
+            Some((ID_KIND_MONITORS, *request_id, true))
+        }
+        Frame::ClipboardSyncState {
+            session_id,
+            enabled,
+            ..
+        } => Some((ID_KIND_CLIPBOARD, *session_id, !*enabled)),
+        Frame::ClipboardSet { session_id, .. } => {
+            Some((ID_KIND_CLIPBOARD, *session_id, false))
+        }
+        _ => None,
+    }
+}
+
+fn set_reply_frame_id(frame: &mut Frame, id: u32) {
+    match frame {
+        Frame::ShellOutput { session_id, .. }
+        | Frame::ShellExit { session_id, .. }
+        | Frame::DesktopStartAck { session_id, .. }
+        | Frame::DesktopFrame { session_id, .. }
+        | Frame::DesktopStop { session_id }
+        | Frame::DesktopSelectMonitorAck { session_id, .. }
+        | Frame::ClipboardSyncState { session_id, .. }
+        | Frame::ClipboardSet { session_id, .. } => *session_id = id,
+        Frame::FileListResult { request_id, .. }
+        | Frame::FileGetMeta { request_id, .. }
+        | Frame::FileData { request_id, .. }
+        | Frame::FileDataEnd { request_id }
+        | Frame::FilePutAck { request_id, .. }
+        | Frame::FileResult { request_id, .. }
+        | Frame::DesktopMonitors { request_id, .. } => *request_id = id,
+        _ => {}
+    }
+}
+
+/// Per-link id translation tables.
+#[derive(Default)]
+struct IdMap {
+    forward: HashMap<(u8, u32), u32>,
+    reverse: HashMap<(u8, u32), u32>,
+    next_local: u32,
+}
+
+impl IdMap {
+    fn new() -> IdMap {
+        IdMap {
+            forward: HashMap::new(),
+            reverse: HashMap::new(),
+            next_local: random_u32().max(1),
+        }
+    }
+
+    /// Translate an inbound operator frame's id to the local
+    /// space. `None` = continuing frame for an unknown id (drop).
+    fn inbound(&mut self, frame: &mut Frame) -> bool {
+        let Some((kind, op_id)) = operator_frame_id(frame) else {
+            return true;
+        };
+        if let Some(local) = self.forward.get(&(kind, op_id)).copied() {
+            set_operator_frame_id(frame, local);
+            return true;
+        }
+        if !operator_frame_starts(frame) {
+            return false;
+        }
+        loop {
+            let local = self.next_local;
+            self.next_local = self.next_local.wrapping_add(1).max(1);
+            if !self.reverse.contains_key(&(kind, local)) {
+                self.forward.insert((kind, op_id), local);
+                self.reverse.insert((kind, local), op_id);
+                set_operator_frame_id(frame, local);
+                return true;
+            }
+        }
+    }
+
+    /// Translate an outbound reply frame's id back. `None` =
+    /// reply for an unknown local id (drop).
+    fn outbound(&mut self, frame: &mut Frame) -> bool {
+        let Some((kind, local, terminal)) = reply_frame_id(frame) else {
+            return true;
+        };
+        let Some(op_id) = self.reverse.get(&(kind, local)).copied() else {
+            return false;
+        };
+        set_reply_frame_id(frame, op_id);
+        if terminal {
+            self.reverse.remove(&(kind, local));
+            self.forward.remove(&(kind, op_id));
+        }
+        true
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_p2p_offer(
+    opts: &ClientOptions,
+    status: &Option<mpsc::Sender<ClientEvent>>,
+    sink: &FrameSink,
+    ctx: &OperatorCtx,
+    seen: &Arc<Mutex<crate::p2p::SeenSessions>>,
+    links: &Arc<std::sync::atomic::AtomicUsize>,
+    session_id: [u8; 16],
+    token: [u8; 32],
+    ttl_secs: u32,
+    public_key: [u8; 32],
+    candidates: Vec<String>,
+) {
+    let refuse = |message: &str| Frame::P2pAnswer {
+        session_id,
+        request_id: 0,
+        ok: false,
+        token: [0u8; 32],
+        public_key: [0u8; 32],
+        candidates: Vec::new(),
+        message: message.to_string(),
+    };
+    if !opts.p2p {
+        tracing::info!("p2p direct link refused: not enabled on this client");
+        send_ctrl_best_effort(
+            sink,
+            refuse("p2p direct link is not enabled on this client (restart it with --p2p)"),
+        )
+        .await;
+        return;
+    }
+    if ttl_secs == 0 || !seen.lock().unwrap().check_and_record(&session_id) {
+        // Expired or replayed signalling: the token is
+        // single-use, a second offer with the same session id
+        // is never honoured.
+        tracing::warn!("p2p offer refused: expired or replayed session");
+        send_ctrl_best_effort(sink, refuse("p2p session expired or already used")).await;
+        return;
+    }
+    if links.load(Ordering::SeqCst) >= MAX_P2P_LINKS {
+        send_ctrl_best_effort(sink, refuse("too many p2p direct links")).await;
+        return;
+    }
+    let peer_candidates = crate::p2p::parse_candidates(&candidates);
+    if peer_candidates.is_empty() {
+        send_ctrl_best_effort(sink, refuse("no usable p2p candidates")).await;
+        return;
+    }
+    links.fetch_add(1, Ordering::SeqCst);
+    let server = opts.server.clone();
+    let status = status.clone();
+    let sink = sink.clone();
+    let ctx = ctx.clone();
+    let links = links.clone();
+    let tasks = ctx.tasks.clone();
+    tasks.spawn(async move {
+        let result = run_p2p_link(
+            &server,
+            &status,
+            &sink,
+            &ctx,
+            session_id,
+            token,
+            public_key,
+            peer_candidates,
+        )
+        .await;
+        if let Err(message) = result {
+            tracing::info!("p2p direct link failed: {}", message);
+            report_status(
+                &status,
+                ClientEvent::P2pState {
+                    direct: false,
+                    peer: String::new(),
+                    message,
+                },
+            );
+        }
+        links.fetch_sub(1, Ordering::SeqCst);
+    });
+}
+
+/// Answer one offer, punch, then serve operator frames over the
+/// direct link until it ends. Errors before the answer are
+/// reported to the operator as a refusal; errors after it just
+/// end the attempt (the operator's punch times out to relay).
+#[allow(clippy::too_many_arguments)]
+async fn run_p2p_link(
+    server: &str,
+    status: &Option<mpsc::Sender<ClientEvent>>,
+    sink: &FrameSink,
+    ctx: &OperatorCtx,
+    session_id: [u8; 16],
+    token: [u8; 32],
+    peer_public_key: [u8; 32],
+    peer_candidates: Vec<std::net::SocketAddr>,
+) -> std::result::Result<(), String> {
+    // Everything before the answer: on failure, refuse
+    // explicitly so the operator falls back at once instead of
+    // waiting out its signalling timeout.
+    let prepared = async {
+        let server_addr = resolve_server_addr(server).await;
+        let (local_port, my_candidates) = crate::p2p::gather_candidates(server_addr)
+            .await
+            .map_err(|e| format!("p2p candidate gathering failed: {}", e))?;
+        let ephemeral = crate::p2p::EphemeralKey::generate()
+            .map_err(|e| format!("p2p key generation failed: {}", e))?;
+        let my_public = ephemeral.public_key();
+        let keys = ephemeral
+            .derive(&peer_public_key, &token, &session_id, crate::p2p::Role::Client)
+            .map_err(|e| format!("p2p key agreement failed: {}", e))?;
+        Ok::<_, String>((local_port, my_candidates, my_public, keys))
+    }
+    .await;
+    let (local_port, my_candidates, my_public, keys) = match prepared {
+        Ok(v) => v,
+        Err(message) => {
+            send_ctrl_best_effort(
+                sink,
+                Frame::P2pAnswer {
+                    session_id,
+                    request_id: 0,
+                    ok: false,
+                    token: [0u8; 32],
+                    public_key: [0u8; 32],
+                    candidates: Vec::new(),
+                    message: message.clone(),
+                },
+            )
+            .await;
+            return Err(message);
+        }
+    };
+    send_ctrl(
+        sink,
+        Frame::P2pAnswer {
+            session_id,
+            request_id: 0,
+            ok: true,
+            token: [0u8; 32],
+            public_key: my_public,
+            candidates: crate::p2p::format_candidates(&my_candidates),
+            message: String::new(),
+        },
+    )
+    .await?;
+    let link = crate::p2p::establish(
+        local_port,
+        peer_candidates,
+        keys,
+        session_id,
+        crate::p2p::Role::Client,
+        crate::p2p::PUNCH_TIMEOUT,
+    )
+    .await
+    .map_err(|e| format!("{}; staying on relay", e))?;
+    let peer = link.peer.to_string();
+    let link_close = link.close_handle();
+    report_status(
+        status,
+        ClientEvent::P2pState {
+            direct: true,
+            peer: peer.clone(),
+            message: "direct link established".to_string(),
+        },
+    );
+    let (mut read_half, write_half) = tokio::io::split(link.stream);
+    // Replies pass through an id-translating pump: handlers write
+    // local ids into the direct sink, the pump rewrites them to
+    // the operator's ids on the wire.
+    let id_map = Arc::new(Mutex::new(IdMap::new()));
+    let (pump_in, mut pump_out) = tokio::io::duplex(256 * 1024);
+    let (direct_sink, writer_task) = spawn_writer(pump_in);
+    let direct_sink_id = direct_sink.id();
+    let pump_map = id_map.clone();
+    let pump = tokio::spawn(async move {
+        let mut write_half = write_half;
+        while let Ok(Some(mut frame)) = read_frame(&mut pump_out).await {
+            if !pump_map.lock().unwrap().outbound(&mut frame) {
+                continue;
+            }
+            if crate::protocol::write_frame(&mut write_half, &frame)
+                .await
+                .is_err()
+            {
+                break;
+            }
+        }
+        let _ = tokio::io::AsyncWriteExt::shutdown(&mut write_half).await;
+    });
+    loop {
+        match timeout(FRAME_DEADLINE, read_frame(&mut read_half)).await {
+            Ok(Ok(Some(mut frame))) => {
+                if !is_operator_frame(&frame) {
+                    tracing::info!("direct link sent non-operator frame: {:?}", frame);
+                    continue;
+                }
+                if !id_map.lock().unwrap().inbound(&mut frame) {
+                    tracing::info!("direct link frame for unknown id dropped: {:?}", frame);
+                    continue;
+                }
+                handle_operator_frame(frame, &direct_sink, ctx).await;
+            }
+            Ok(Ok(None)) => break,
+            Ok(Err(e)) => {
+                tracing::info!("direct link read error: {}", e);
+                break;
+            }
+            Err(_) => {
+                tracing::info!("direct link idle for {:?}; closing", FRAME_DEADLINE);
+                break;
+            }
+        }
+    }
+    // Link over: tear down only this link's sessions. Desktop /
+    // clipboard operators re-establish over relay; shell runs
+    // are killed and uploads aborted (no resume in the protocol,
+    // the operator reports the failure explicitly).
+    ctx.desktop_service
+        .stop_sessions_for_sink(direct_sink_id)
+        .await;
+    let owned_uploads: Vec<u32> = {
+        let uploads = ctx.uploads.lock().unwrap();
+        uploads
+            .iter()
+            .filter(|(_, h)| h.owner_sink == direct_sink_id)
+            .map(|(id, _)| *id)
+            .collect()
+    };
+    for request_id in owned_uploads {
+        abort_upload(&ctx.uploads, request_id);
+    }
+    let owned_shells: Vec<AbortHandle> = {
+        let mut shell_tasks = ctx.shell_tasks.lock().unwrap();
+        let ids: Vec<u32> = shell_tasks
+            .iter()
+            .filter(|(_, (owner, _))| *owner == direct_sink_id)
+            .map(|(id, _)| *id)
+            .collect();
+        ids.into_iter()
+            .filter_map(|id| shell_tasks.remove(&id).map(|(_, abort)| abort))
+            .collect()
+    };
+    for abort in owned_shells {
+        abort.abort();
+    }
+    direct_sink.close();
+    let _ = timeout(Duration::from_secs(2), writer_task).await;
+    pump.abort();
+    link_close.close();
+    report_status(
+        status,
+        ClientEvent::P2pState {
+            direct: false,
+            peer: peer.clone(),
+            message: "direct link ended; relay carries on".to_string(),
+        },
+    );
+    tracing::info!("p2p direct link to {} ended; relay carries on", peer);
+    Ok(())
+}
+
+/// Resolve the control server address for candidate gathering
+/// (reflector + LAN route). `None` just means fewer candidates.
+pub(crate) async fn resolve_server_addr(server: &str) -> Option<std::net::SocketAddr> {
+    if let Ok(addr) = server.parse::<std::net::SocketAddr>() {
+        return Some(addr);
+    }
+    match tokio::net::lookup_host(server).await {
+        Ok(mut addrs) => addrs.find(|a| a.is_ipv4()).or_else(|| addrs.next()),
+        Err(_) => None,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn dispatch_loop(
     opts: &ClientOptions,
-    file_root: &Path,
     status: &Option<mpsc::Sender<ClientEvent>>,
     reader: &mut ClientReadHalf,
     sink: &FrameSink,
     tasks: &Arc<TaskSet>,
     registry: &StreamRegistry,
-    uploads: &UploadMap,
-    shell_sem: &Arc<Semaphore>,
-    transfer_sem: &Arc<Semaphore>,
-    list_sem: &Arc<Semaphore>,
     dial_sem: &Arc<Semaphore>,
-    desktop_service: &Arc<DesktopService>,
+    operator_ctx: &OperatorCtx,
     shared: &Arc<SharedClient>,
     ack_waiters: &AckWaiters,
     udp_sessions: &UdpSessions,
 ) -> Option<String> {
     let mut last_frame = Instant::now();
+    // P2P signalling state for this control session: session ids
+    // already answered (replay guard) and live direct links.
+    let p2p_seen = Arc::new(Mutex::new(crate::p2p::SeenSessions::new()));
+    let p2p_links = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     loop {
         let remaining = FRAME_DEADLINE.saturating_sub(last_frame.elapsed());
         if remaining.is_zero() {
@@ -2034,6 +3099,10 @@ async fn dispatch_loop(
             }
         };
         last_frame = Instant::now();
+        if is_operator_frame(&frame) {
+            handle_operator_frame(frame, sink, operator_ctx).await;
+            continue;
+        }
         match frame {
             Frame::OpenStream {
                 stream_id,
@@ -2199,334 +3268,6 @@ async fn dispatch_loop(
             Frame::StreamClose { stream_id } => {
                 hard_close_stream(registry, stream_id);
             }
-            Frame::ShellRun {
-                session_id,
-                shell,
-                command,
-                timeout_secs,
-                ..
-            } => {
-                // Never log the command text (audit H7): it may
-                // contain passwords.
-                if !opts.enable_shell {
-                    tracing::info!(
-                        "shell run refused (session {}): shell not enabled on this client",
-                        session_id
-                    );
-                    send_ctrl_best_effort(
-                        sink,
-                        Frame::ShellExit {
-                            session_id,
-                            code: -1,
-                            message: "shell is not enabled on this client \
-                                      (restart it with --enable-shell)"
-                                .to_string(),
-                        },
-                    )
-                    .await;
-                    continue;
-                }
-                match shell_sem.clone().try_acquire_owned() {
-                    Ok(permit) => {
-                        tracing::info!("shell run requested (session {})", session_id);
-                        tasks.spawn(run_shell(
-                            sink.clone(),
-                            session_id,
-                            shell,
-                            command,
-                            timeout_secs,
-                            file_root.to_path_buf(),
-                            permit,
-                        ));
-                    }
-                    Err(_) => {
-                        tracing::warn!(
-                            "shell concurrency cap {} reached; refusing session {}",
-                            MAX_SHELL_RUNS,
-                            session_id
-                        );
-                        send_ctrl_best_effort(
-                            sink,
-                            Frame::ShellExit {
-                                session_id,
-                                code: -1,
-                                message: format!(
-                                    "too many concurrent shell runs (max {})",
-                                    MAX_SHELL_RUNS
-                                ),
-                            },
-                        )
-                        .await;
-                    }
-                }
-            }
-            Frame::FileList {
-                request_id, path, ..
-            } => {
-                if !opts.enable_files {
-                    send_ctrl_best_effort(
-                        sink,
-                        Frame::FileListResult {
-                            request_id,
-                            ok: false,
-                            message: "file access is not enabled on this client \
-                                      (restart it with --enable-files)"
-                                .to_string(),
-                            entries: Vec::new(),
-                        },
-                    )
-                    .await;
-                    continue;
-                }
-                match list_sem.clone().try_acquire_owned() {
-                    Ok(permit) => {
-                        let sink2 = sink.clone();
-                        let root = file_root.to_path_buf();
-                        tasks.spawn(async move {
-                            let _permit = permit;
-                            let (ok, message, entries) = match handle_file_list(&root, &path).await
-                            {
-                                Ok((entries, note)) => (true, note, entries),
-                                Err(e) => (false, sanitize_for_log(&e.to_string()), Vec::new()),
-                            };
-                            tracing::info!("file list {} -> ok={}", sanitize_for_log(&path), ok);
-                            send_ctrl_best_effort(
-                                &sink2,
-                                Frame::FileListResult {
-                                    request_id,
-                                    ok,
-                                    message,
-                                    entries,
-                                },
-                            )
-                            .await;
-                        });
-                    }
-                    Err(_) => {
-                        send_ctrl_best_effort(
-                            sink,
-                            Frame::FileListResult {
-                                request_id,
-                                ok: false,
-                                message: "too many concurrent file lists".to_string(),
-                                entries: Vec::new(),
-                            },
-                        )
-                        .await;
-                    }
-                }
-            }
-            Frame::FileGet {
-                request_id, path, ..
-            } => {
-                if !opts.enable_files {
-                    send_ctrl_best_effort(
-                        sink,
-                        Frame::FileGetMeta {
-                            request_id,
-                            ok: false,
-                            message: "file access is not enabled on this client \
-                                      (restart it with --enable-files)"
-                                .to_string(),
-                            size: 0,
-                            sha256: [0u8; 32],
-                        },
-                    )
-                    .await;
-                    continue;
-                }
-                match transfer_sem.clone().try_acquire_owned() {
-                    Ok(permit) => {
-                        let sink2 = sink.clone();
-                        let root = file_root.to_path_buf();
-                        tasks.spawn(async move {
-                            let _permit = permit;
-                            if let Err(e) =
-                                handle_file_get(sink2.clone(), request_id, &root, &path).await
-                            {
-                                tracing::info!(
-                                    "file download {} failed: {}",
-                                    sanitize_for_log(&path),
-                                    sanitize_for_log(&e.to_string())
-                                );
-                                send_ctrl_best_effort(
-                                    &sink2,
-                                    Frame::FileGetMeta {
-                                        request_id,
-                                        ok: false,
-                                        message: sanitize_for_log(&e.to_string()),
-                                        size: 0,
-                                        sha256: [0u8; 32],
-                                    },
-                                )
-                                .await;
-                            }
-                        });
-                    }
-                    Err(_) => {
-                        send_ctrl_best_effort(
-                            sink,
-                            Frame::FileGetMeta {
-                                request_id,
-                                ok: false,
-                                message: format!(
-                                    "too many concurrent file transfers (max {})",
-                                    MAX_TRANSFERS
-                                ),
-                                size: 0,
-                                sha256: [0u8; 32],
-                            },
-                        )
-                        .await;
-                    }
-                }
-            }
-            Frame::FilePut {
-                request_id,
-                path,
-                size,
-                sha256,
-                ..
-            } => {
-                if !opts.enable_files {
-                    send_ctrl_best_effort(
-                        sink,
-                        Frame::FilePutAck {
-                            request_id,
-                            ok: false,
-                            message: "file access is not enabled on this client \
-                                      (restart it with --enable-files)"
-                                .to_string(),
-                        },
-                    )
-                    .await;
-                    continue;
-                }
-                // Reserve the slot synchronously (duplicate id and
-                // transfer cap), prepare on the upload task so disk
-                // IO never stalls dispatch or holds a global lock.
-                let permit = match transfer_sem.clone().try_acquire_owned() {
-                    Ok(p) => p,
-                    Err(_) => {
-                        send_ctrl_best_effort(
-                            sink,
-                            Frame::FilePutAck {
-                                request_id,
-                                ok: false,
-                                message: format!(
-                                    "too many concurrent file transfers (max {})",
-                                    MAX_TRANSFERS
-                                ),
-                            },
-                        )
-                        .await;
-                        continue;
-                    }
-                };
-                let (tx, rx) = mpsc::channel::<UploadMsg>(UPLOAD_QUEUE_CAP);
-                let temp_path: Arc<Mutex<Option<PathBuf>>> = Arc::new(Mutex::new(None));
-                let duplicate = {
-                    let mut ups = uploads.lock().unwrap();
-                    if let std::collections::hash_map::Entry::Vacant(e) = ups.entry(request_id) {
-                        e.insert(UploadHandle {
-                            tx: tx.clone(),
-                            last_activity: Arc::new(Mutex::new(Instant::now())),
-                            temp_path: temp_path.clone(),
-                            abort: None,
-                        });
-                        false
-                    } else {
-                        true
-                    }
-                };
-                if duplicate {
-                    tracing::warn!("duplicate upload request_id {}; refusing", request_id);
-                    send_ctrl_best_effort(
-                        sink,
-                        Frame::FilePutAck {
-                            request_id,
-                            ok: false,
-                            message: "duplicate upload request_id".to_string(),
-                        },
-                    )
-                    .await;
-                    continue;
-                }
-                let abort = tasks.spawn(upload_task(
-                    sink.clone(),
-                    request_id,
-                    file_root.to_path_buf(),
-                    path,
-                    size,
-                    sha256,
-                    rx,
-                    tx.clone(),
-                    uploads.clone(),
-                    temp_path,
-                    permit,
-                ));
-                if let Some(handle) = uploads.lock().unwrap().get_mut(&request_id) {
-                    handle.abort = abort;
-                }
-            }
-            Frame::FileData { request_id, data } => {
-                let handle = {
-                    let ups = uploads.lock().unwrap();
-                    ups.get(&request_id).map(|h| {
-                        *h.last_activity.lock().unwrap() = Instant::now();
-                        h.tx.clone()
-                    })
-                };
-                if let Some(tx) = handle {
-                    // Bounded wait for the disk-writer queue: bulk
-                    // uploads backpressure instead of aborting the
-                    // moment the queue fills.
-                    match timeout(RELAY_WAIT, tx.send(UploadMsg::Data(data))).await {
-                        Ok(Ok(())) => {}
-                        Ok(Err(_)) => {
-                            abort_upload(uploads, request_id);
-                        }
-                        Err(_) => {
-                            tracing::warn!("upload {} writer stuck; aborting upload", request_id);
-                            abort_upload(uploads, request_id);
-                            send_ctrl_best_effort(
-                                sink,
-                                Frame::FileResult {
-                                    request_id,
-                                    ok: false,
-                                    message: "upload aborted: client cannot keep up".to_string(),
-                                },
-                            )
-                            .await;
-                        }
-                    }
-                }
-                // Unknown request id: stale or duplicate chunk; ignore.
-            }
-            Frame::FileDataEnd { request_id } => {
-                let tx = {
-                    let ups = uploads.lock().unwrap();
-                    ups.get(&request_id).map(|h| h.tx.clone())
-                };
-                if let Some(tx) = tx {
-                    if timeout(RELAY_WAIT, tx.send(UploadMsg::End))
-                        .await
-                        .map(|r| r.is_err())
-                        .unwrap_or(true)
-                    {
-                        abort_upload(uploads, request_id);
-                        send_ctrl_best_effort(
-                            sink,
-                            Frame::FileResult {
-                                request_id,
-                                ok: false,
-                                message: "upload aborted: client cannot keep up".to_string(),
-                            },
-                        )
-                        .await;
-                    }
-                }
-            }
             Frame::ForwardAck {
                 remote_port,
                 ok,
@@ -2645,172 +3386,28 @@ async fn dispatch_loop(
                     );
                 }
             }
-            Frame::DesktopStart {
+            Frame::P2pOffer {
                 session_id,
-                fps,
-                quality,
-                format,
-                ..
+                token,
+                ttl_secs,
+                public_key,
+                candidates,
             } => {
-                let Some(owner_cfg) = opts.desktop else {
-                    tracing::info!(
-                        "desktop session {} refused: sharing not enabled on this client",
-                        session_id
-                    );
-                    send_ctrl_best_effort(
-                        sink,
-                        Frame::DesktopStartAck {
-                            session_id,
-                            ok: false,
-                            message: "desktop sharing is not enabled on this client \
-                                (restart it with --desktop)"
-                                .to_string(),
-                            width: 0,
-                            height: 0,
-                        },
-                    )
-                    .await;
-                    continue;
-                };
-                // Owner caps win: fps/quality are min(owner,
-                // operator) (audit H1/M4). Format negotiation:
-                // diff only when operator and owner both chose
-                // it, full-frame fallback otherwise (diff.rs).
-                let fmt = negotiate_format(format, owner_cfg.format);
-                let cfg =
-                    DesktopConfig::new(owner_cfg.fps.min(fps), owner_cfg.quality.min(quality), fmt);
-                if let Err(message) = desktop_service.start(session_id, cfg).await {
-                    send_ctrl_best_effort(
-                        sink,
-                        Frame::DesktopStartAck {
-                            session_id,
-                            ok: false,
-                            message,
-                            width: 0,
-                            height: 0,
-                        },
-                    )
-                    .await;
-                }
+                handle_p2p_offer(
+                    opts,
+                    status,
+                    sink,
+                    operator_ctx,
+                    &p2p_seen,
+                    &p2p_links,
+                    session_id,
+                    token,
+                    ttl_secs,
+                    public_key,
+                    candidates,
+                )
+                .await;
             }
-            Frame::DesktopStop { session_id } => {
-                desktop_service.stop(session_id).await;
-            }
-            Frame::DesktopInput {
-                session_id,
-                kind,
-                x,
-                y,
-                key,
-                pressed,
-            } => {
-                desktop_service.input(session_id, kind, x, y, key, pressed);
-            }
-            Frame::DesktopKeyframeRequest {
-                session_id,
-                last_good_seq,
-            } => {
-                desktop_service.keyframe_request(session_id, last_good_seq);
-            }
-            Frame::DesktopMonitorsRequest { request_id, .. } => {
-                // Display layout is part of screen sharing: a
-                // client whose owner did not enable --desktop
-                // refuses the list too, with a reason.
-                if opts.desktop.is_none() {
-                    tracing::info!(
-                        "display list request {} refused: sharing not enabled on this client",
-                        request_id
-                    );
-                    send_ctrl_best_effort(
-                        sink,
-                        Frame::DesktopMonitors {
-                            request_id,
-                            ok: false,
-                            message: "desktop sharing is not enabled on this client \
-                                (restart it with --desktop)"
-                                .to_string(),
-                            monitors: Vec::new(),
-                        },
-                    )
-                    .await;
-                } else if let Err(message) = desktop_service.monitors(request_id).await {
-                    send_ctrl_best_effort(
-                        sink,
-                        Frame::DesktopMonitors {
-                            request_id,
-                            ok: false,
-                            message,
-                            monitors: Vec::new(),
-                        },
-                    )
-                    .await;
-                }
-            }
-            Frame::DesktopSelectMonitor { session_id, monitor } => {
-                if opts.desktop.is_none() {
-                    tracing::info!(
-                        "display selection for session {} ignored: sharing not enabled",
-                        session_id
-                    );
-                } else {
-                    desktop_service.select_monitor(session_id, monitor);
-                }
-            }
-            Frame::ClipboardSyncState {
-                session_id,
-                enabled,
-                ..
-            } => {
-                if enabled && !opts.clipboard_sync {
-                    // Owner never opted in: refuse cleanly, and
-                    // the clipboard is not read or written.
-                    tracing::info!(
-                        "clipboard sync session {} refused: not enabled on this client",
-                        session_id
-                    );
-                    send_ctrl_best_effort(
-                        sink,
-                        Frame::ClipboardSyncState {
-                            session_id,
-                            enabled: false,
-                            message: "clipboard sync is not enabled on this client \
-                                (restart it with --clipboard)"
-                                .to_string(),
-                        },
-                    )
-                    .await;
-                } else if enabled {
-                    if let Err(message) = desktop_service.clipboard_enable(session_id).await {
-                        send_ctrl_best_effort(
-                            sink,
-                            Frame::ClipboardSyncState {
-                                session_id,
-                                enabled: false,
-                                message,
-                            },
-                        )
-                        .await;
-                    }
-                } else {
-                    desktop_service.clipboard_disable(session_id).await;
-                }
-            }
-            Frame::ClipboardSet { session_id, data } => {
-                if !opts.clipboard_sync {
-                    tracing::info!(
-                        "clipboard text for session {} ignored: sync not enabled on this client",
-                        session_id
-                    );
-                } else {
-                    desktop_service.clipboard_set(session_id, data).await;
-                }
-            }
-            Frame::Ping => {
-                if let Err(e) = send_ctrl(sink, Frame::Pong).await {
-                    return Some(e);
-                }
-            }
-            Frame::Pong => {}
             Frame::Unknown { ty, .. } => {
                 tracing::info!("server sent unknown frame type {:#04x}; ignored", ty);
             }
