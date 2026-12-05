@@ -5,13 +5,22 @@
 //! that arrives on a public port is multiplexed over the owning
 //! client's control connection as a numbered stream.
 //!
-//! Credentials are split by role: the client token authenticates
-//! tunnel clients, the operator token authenticates operators, and
-//! the role is bound to whichever credential matched — a client
-//! credential cannot become an operator by sending OperatorHello.
-//! Optional per-client tokens bind a client name to its own
-//! credential. When no operator token is configured, operator
-//! connections are rejected.
+//! Credentials are split by role by default: the client token
+//! authenticates tunnel clients, the operator token authenticates
+//! operators, and the role is bound to whichever credential matched
+//! — a client credential cannot become an operator by sending
+//! OperatorHello. Optional per-client tokens bind a client name to
+//! its own credential.
+//!
+//! Single-token mode is the deliberate exception: when only the
+//! shared client token is configured (no operator token, no
+//! per-client tokens), that one token authenticates both roles and
+//! the hello decides which role the connection takes. That is the
+//! easy path paired with connection codes (see [`crate::conncode`]);
+//! it is announced with a loud startup warning, because anyone
+//! holding the token can then operate every connected client.
+//! Configuring an operator token (or per-client tokens) restores
+//! strict role separation exactly as before.
 //!
 //! Every control connection is TLS (see [`crate::tls`]): the server
 //! identity is loaded or generated before listening, plaintext peers
@@ -30,7 +39,8 @@
 //! stream/transfer. Public-socket writes go through per-stream
 //! bounded queues with dedicated writer tasks.
 
-use crate::config::{sanitize_for_log, validate_token, FileConfig, Forward};
+use crate::config::{generate_token, sanitize_for_log, validate_token, FileConfig, Forward};
+use crate::conncode::{validate_code_server, CodeRole, ConnectionCode};
 use crate::dashboard::{
     serve_dashboard, DashboardClient, DashboardForward, DashboardOptions, DashboardSnapshot,
     SnapshotFn,
@@ -156,6 +166,35 @@ pub struct ServerOptions {
     /// rules (allowlists, privileged ports, gateway ports, rate
     /// limits, dashboard). `None` = no reload watching.
     pub config_path: Option<PathBuf>,
+    /// Public `host:port` clients/operators dial, embedded in the
+    /// connection code printed at startup. `None` derives it from
+    /// `listen` when that is not a wildcard address; with a
+    /// wildcard listen and no public address, no usable code can
+    /// be printed (a warning says so instead of printing a code
+    /// pointing at 0.0.0.0).
+    pub public_addr: Option<String>,
+    /// Print connection code(s) at startup (they contain tokens:
+    /// treat the log like a password file while this is on). The
+    /// CLI enables it by default (`--no-print-code` opts out);
+    /// library embedders opt in explicitly.
+    pub print_connection_code: bool,
+    /// Forward-only mode: reject every operator connection even
+    /// in single-token mode (the pre-connection-code behaviour of
+    /// leaving the operator token unset). Conflicts with setting
+    /// an operator token.
+    pub operator_disabled: bool,
+    /// File holding the auto-generated token (see
+    /// `auto_generate_token`). `None` = `yuanqi-server-token.txt`
+    /// in the TLS cert directory (or the working directory).
+    pub token_file: Option<PathBuf>,
+    /// When no client token is configured (and no per-client
+    /// tokens), load the token from `token_file`, generating and
+    /// saving one (owner-only) on first start — the user never
+    /// has to invent a 32-char password, and restarts keep the
+    /// same token so saved connection codes keep working. The
+    /// CLI enables it by default (`--no-auto-token` opts out);
+    /// library embedders opt in explicitly.
+    pub auto_generate_token: bool,
 }
 
 impl std::fmt::Debug for ServerOptions {
@@ -186,6 +225,11 @@ impl std::fmt::Debug for ServerOptions {
             .field("client_rates", &self.client_rates)
             .field("dashboard", &self.dashboard)
             .field("config_path", &self.config_path)
+            .field("public_addr", &self.public_addr)
+            .field("print_connection_code", &self.print_connection_code)
+            .field("operator_disabled", &self.operator_disabled)
+            .field("token_file", &self.token_file)
+            .field("auto_generate_token", &self.auto_generate_token)
             .finish()
     }
 }
@@ -209,6 +253,11 @@ impl Default for ServerOptions {
             client_rates: HashMap::new(),
             dashboard: None,
             config_path: None,
+            public_addr: None,
+            print_connection_code: false,
+            operator_disabled: false,
+            token_file: None,
+            auto_generate_token: false,
         }
     }
 }
@@ -391,6 +440,10 @@ enum Credential {
     ClientShared,
     ClientNamed(String),
     Operator,
+    /// Single-token mode: the one shared token, either role; the
+    /// hello decides. Only built when no operator token and no
+    /// per-client tokens are configured.
+    Shared,
 }
 
 struct Credentials {
@@ -402,6 +455,8 @@ struct Credentials {
     credential_digests: Vec<[u8; 32]>,
     /// True when per-client tokens bind names to credentials.
     named_clients: bool,
+    /// True in single-token mode (see module docs).
+    single_token: bool,
 }
 
 fn token_digest(token: &str) -> [u8; 32] {
@@ -445,11 +500,25 @@ impl Credentials {
             }
             Ok(())
         };
+        if opts.operator_disabled && opts.operator_token.is_some() {
+            anyhow::bail!(
+                "operator connections are disabled (--no-operator) but an operator \
+                 token is also configured; pick one"
+            );
+        }
+        // Single-token mode: only the shared token, nothing else.
+        // The same token then serves both roles (hello decides).
+        let single_token = opts.client_token.is_some()
+            && opts.operator_token.is_none()
+            && opts.client_tokens.is_empty()
+            && !opts.operator_disabled;
         if let Some(token) = &opts.client_token {
             // When per-client tokens are configured the shared token
             // no longer authenticates anyone; it is still validated
             // and must differ from the other tokens.
-            let cred = if opts.client_tokens.is_empty() {
+            let cred = if single_token {
+                Some(Credential::Shared)
+            } else if opts.client_tokens.is_empty() {
                 Some(Credential::ClientShared)
             } else {
                 None
@@ -519,6 +588,7 @@ impl Credentials {
             entries,
             credential_digests,
             named_clients: !opts.client_tokens.is_empty(),
+            single_token,
         })
     }
 
@@ -537,7 +607,9 @@ impl Credentials {
     }
 
     fn has_operator(&self) -> bool {
-        self.entries.iter().any(|(_, c)| *c == Credential::Operator)
+        self.entries
+            .iter()
+            .any(|(_, c)| matches!(c, Credential::Operator | Credential::Shared))
     }
 
     /// Validate a (possibly reloaded) live config against the
@@ -1546,6 +1618,10 @@ struct ReloadBaseline {
     tls_cert_dir: Option<PathBuf>,
     tls_names: Vec<String>,
     tls_client_ca: Option<PathBuf>,
+    public_addr: Option<String>,
+    print_connection_code: bool,
+    operator_disabled: bool,
+    token_file: Option<PathBuf>,
     /// Which credential/mTLS keys the config file itself held at
     /// startup. Deleting one of those keys is a removal attempt,
     /// not "unchanged": credentials cannot be removed (or mTLS
@@ -1583,6 +1659,10 @@ impl ReloadBaseline {
             tls_cert_dir: opts.tls.cert_dir.clone(),
             tls_names: opts.tls.names.clone(),
             tls_client_ca: opts.tls.client_ca.clone(),
+            public_addr: opts.public_addr.clone(),
+            print_connection_code: opts.print_connection_code,
+            operator_disabled: opts.operator_disabled,
+            token_file: opts.token_file.clone(),
             file_keys: FileCredentialKeys::default(),
         }
     }
@@ -1698,12 +1778,196 @@ impl ReloadBaseline {
                 anyhow::bail!("tls_names changed: restart required, reload rejected");
             }
         }
+        // Connection-code / operator-mode settings are startup
+        // decisions: a reload must not silently ignore (or apply)
+        // a change to them, above all no_operator.
+        if let Some(public) = &srv.public_addr {
+            if self.public_addr.as_deref() != Some(public.as_str()) {
+                anyhow::bail!("public_addr changed: restart required, reload rejected");
+            }
+        }
+        if let Some(print) = srv.print_code {
+            if print != self.print_connection_code {
+                anyhow::bail!("print_code changed: restart required, reload rejected");
+            }
+        }
+        if let Some(token_file) = &srv.token_file {
+            if self.token_file.as_deref() != Some(std::path::Path::new(token_file)) {
+                anyhow::bail!("token_file changed: restart required, reload rejected");
+            }
+        }
+        if let Some(no_operator) = srv.no_operator {
+            if no_operator != self.operator_disabled {
+                anyhow::bail!("no_operator changed: restart required, reload rejected");
+            }
+        }
         Ok(())
     }
 }
 
+/// Print the connection code(s) for this server at startup. Codes
+/// contain tokens, so this runs only when explicitly enabled (the
+/// CLI default, `--no-print-code` opts out) and every line is
+/// labelled as password material. Per-client tokens are never
+/// dumped wholesale: each named client's code is generated on
+/// demand with the `code` subcommand instead.
+fn print_connection_codes(
+    opts: &ServerOptions,
+    fingerprint: crate::tls::Fingerprint,
+    single_token: bool,
+) {
+    let server = match &opts.public_addr {
+        Some(public) => public.trim().to_string(),
+        None if !opts.listen.ip().is_unspecified() => opts.listen.to_string(),
+        None => {
+            tracing::warn!(
+                "连接码未打印：监听地址 {} 是通配地址，猜不出客户端要拨的公网地址。\
+                 加 --public-addr YOUR-SERVER:{} 后重启即可打印，或用 code 子命令生成。\
+                 connection code not printed: listen address {} is a wildcard; \
+                 restart with --public-addr YOUR-SERVER:{} or generate one with the code subcommand",
+                opts.listen,
+                opts.listen.port(),
+                opts.listen,
+                opts.listen.port()
+            );
+            return;
+        }
+    };
+    let print_one = |role: CodeRole, token: &str, label_zh: &str, label_en: &str| {
+        match ConnectionCode::new(&server, fingerprint, token, role) {
+            Ok(code) => {
+                tracing::info!(
+                    "{}连接码 {} connection code (contains the token — treat it like a password, do not share it publicly):",
+                    label_zh, label_en
+                );
+                tracing::info!("{}", code.encode());
+            }
+            Err(e) => tracing::warn!("connection code not printed: {}", e),
+        }
+    };
+    if single_token {
+        if let Some(token) = &opts.client_token {
+            print_one(
+                CodeRole::Any,
+                token,
+                "单 token（客户端和操作端通用）",
+                "single-token (client and operator)",
+            );
+        }
+    } else {
+        if opts.client_tokens.is_empty() {
+            if let Some(token) = &opts.client_token {
+                print_one(CodeRole::Client, token, "客户端", "client");
+            }
+        } else {
+            tracing::info!(
+                "per-client tokens configured: client connection codes are not printed \
+                 wholesale; generate one per client with the code subcommand"
+            );
+        }
+        if let Some(token) = &opts.operator_token {
+            print_one(CodeRole::Operator, token, "操作端", "operator");
+        }
+    }
+    if opts.tls.client_ca.is_some() {
+        tracing::warn!(
+            "mTLS is required: a connection code alone is not enough — each client/operator \
+             must also present its client certificate (--tls-client-cert/--tls-client-key)"
+        );
+    }
+}
+
+/// Resolve the client token when none was configured: load the
+/// saved auto-generated token, or generate one and save it
+/// owner-only (0600) so restarts — and every connection code
+/// already handed out — keep working. The token itself is never
+/// logged here; the startup connection code carries it.
+fn resolve_auto_token(opts: &mut ServerOptions) -> Result<()> {
+    if opts.client_token.is_some() || !opts.client_tokens.is_empty() {
+        return Ok(());
+    }
+    if !opts.auto_generate_token {
+        anyhow::bail!(
+            "no client token configured: pass --token, set it in the config file, \
+             configure per-client tokens, or allow auto-generation (the CLI default)"
+        );
+    }
+    let path = match &opts.token_file {
+        Some(path) => path.clone(),
+        None => opts
+            .tls
+            .cert_dir
+            .clone()
+            .unwrap_or_else(|| PathBuf::from("."))
+            .join("yuanqi-server-token.txt"),
+    };
+    if let Ok(text) = std::fs::read_to_string(&path) {
+        let token = text.trim().to_string();
+        validate_token(&token, "saved auto-generated token")
+            .map_err(|e| anyhow::anyhow!("{} in {}: fix or delete the file", e, path.display()))?;
+        crate::config::warn_if_config_permissive(&path);
+        tracing::info!(
+            "using the saved auto-generated token from {} (delete the file and restart to rotate it; old connection codes then stop working)",
+            path.display()
+        );
+        opts.client_token = Some(token);
+        return Ok(());
+    }
+    let token = generate_token()?;
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+            }
+        }
+    }
+    // create_new: never overwrite an existing token file. If a
+    // concurrent first start won the race, load its token instead.
+    let mut open = std::fs::OpenOptions::new();
+    open.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        open.mode(0o600);
+    }
+    match open.open(&path) {
+        Ok(mut file) => {
+            use std::io::Write;
+            writeln!(file, "{}", token)?;
+            file.sync_all()?;
+            tracing::warn!(
+                "已自动生成 token 并保存到 {}（仅本人可读）。以后重启自动载入，不用再找密码；备份服务端时把这个文件和 TLS 身份一起备份，泄露就删掉它重启轮换（旧连接码随之失效）。\
+                 generated a token and saved it to {} (owner-only); restarts load it automatically. Back it up with the TLS identity; delete it and restart to rotate (old connection codes then stop working)",
+                path.display(),
+                path.display()
+            );
+            opts.client_token = Some(token);
+            Ok(())
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            let text = std::fs::read_to_string(&path)?;
+            let token = text.trim().to_string();
+            validate_token(&token, "saved auto-generated token")?;
+            opts.client_token = Some(token);
+            Ok(())
+        }
+        Err(e) => Err(anyhow::anyhow!(
+            "cannot save the auto-generated token to {}: {}",
+            path.display(),
+            e
+        )),
+    }
+}
+
 /// Run the server until the process is stopped.
-pub async fn run_server(opts: ServerOptions) -> Result<()> {
+pub async fn run_server(mut opts: ServerOptions) -> Result<()> {
+    resolve_auto_token(&mut opts)?;
+    if let Some(public) = &opts.public_addr {
+        validate_code_server(public).map_err(|e| anyhow::anyhow!("bad --public-addr: {}", e))?;
+    }
     let credentials = Credentials::build(&opts)?;
     let live = LiveConfig::from_options(&opts);
     live.validate()?;
@@ -1802,10 +2066,29 @@ pub async fn run_server(opts: ServerOptions) -> Result<()> {
     }
     tracing::info!("server listening for TLS clients on {}", opts.listen);
     tracing::info!("forwarded ports will bind on {}", opts.bind_host);
-    if state.credentials.has_operator() {
+    if state.credentials.single_token {
+        tracing::warn!(
+            "单 token 模式 SINGLE-TOKEN MODE: only one token is configured, so the same \
+             token works as client AND as operator — anyone holding it can operate every \
+             connected client (shell/files/desktop where the client enabled them). \
+             这是图省事的模式：拿到这条 token 的人就能操作所有在线客户端。\
+             For strict separation set --operator-token to a different token."
+        );
+    } else if state.credentials.has_operator() {
         tracing::info!("operator connections enabled (operator token configured)");
+    } else if opts.operator_disabled {
+        tracing::info!(
+            "operator connections disabled (--no-operator): forward-only mode, \
+             every operator connection will be rejected"
+        );
     } else {
-        tracing::warn!("no operator token configured: operator connections will be rejected");
+        tracing::warn!(
+            "per-client tokens configured but no operator token: operator connections \
+             will be rejected (set --operator-token to enable operators)"
+        );
+    }
+    if opts.print_connection_code {
+        print_connection_codes(&opts, identity.fingerprint, state.credentials.single_token);
     }
 
     // Config hot-reload watcher (forwarding rules only).
@@ -2004,7 +2287,7 @@ async fn handle_connection(stream: TcpStream, peer: SocketAddr, state: Arc<Serve
     };
 
     match (credential, hello) {
-        (Credential::ClientShared, Frame::ClientHello { name }) => {
+        (Credential::ClientShared | Credential::Shared, Frame::ClientHello { name }) => {
             if let Err(e) = validate_client_name(&name) {
                 tracing::info!("client {} rejected: {}", peer, e);
                 finish_writer(&sink, &mut writer_task).await;
@@ -2024,7 +2307,7 @@ async fn handle_connection(stream: TcpStream, peer: SocketAddr, state: Arc<Serve
             }
             run_client_session(reader, sink, writer_task, peer, state, name, stats).await;
         }
-        (Credential::Operator, Frame::OperatorHello) => {
+        (Credential::Operator | Credential::Shared, Frame::OperatorHello) => {
             let operator_id = state.hub.alloc_operator_id();
             tracing::info!("operator {} connected from {}", operator_id, peer);
             let ping_task = spawn_ping(sink.clone());
@@ -2041,6 +2324,7 @@ async fn handle_connection(stream: TcpStream, peer: SocketAddr, state: Arc<Serve
                 hello,
                 match credential {
                     Credential::Operator => "operator",
+                    Credential::Shared => "shared (single-token)",
                     _ => "client",
                 }
             );
@@ -5314,6 +5598,39 @@ mod tests {
         // Shared client token no longer authenticates once per-client
         // tokens exist.
         assert_eq!(creds.match_token(CLIENT_TOKEN), None);
+    }
+
+    #[test]
+    fn single_token_mode_and_no_operator() {
+        // Only the shared token: Shared credential, operator on.
+        let mut opts = test_options("127.0.0.1:0".parse().unwrap());
+        opts.operator_token = None;
+        let creds = Credentials::build(&opts).unwrap();
+        assert!(creds.single_token);
+        assert!(creds.has_operator());
+        assert_eq!(creds.match_token(CLIENT_TOKEN), Some(Credential::Shared));
+        // --no-operator: forward-only, back to client-only.
+        opts.operator_disabled = true;
+        let creds = Credentials::build(&opts).unwrap();
+        assert!(!creds.single_token);
+        assert!(!creds.has_operator());
+        assert_eq!(
+            creds.match_token(CLIENT_TOKEN),
+            Some(Credential::ClientShared)
+        );
+        // --no-operator plus an operator token is a contradiction.
+        opts.operator_token = Some(OPERATOR_TOKEN.to_string());
+        assert!(Credentials::build(&opts).is_err());
+        // Per-client tokens never enable single-token mode.
+        let mut opts = test_options("127.0.0.1:0".parse().unwrap());
+        opts.operator_token = None;
+        opts.client_tokens.insert(
+            "office".to_string(),
+            "per-client-token-for-tests-012345678".to_string(),
+        );
+        let creds = Credentials::build(&opts).unwrap();
+        assert!(!creds.single_token);
+        assert!(!creds.has_operator());
     }
 
     #[test]

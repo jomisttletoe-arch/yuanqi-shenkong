@@ -31,16 +31,32 @@ cross-compiled and has not been run-tested on real Windows.
 
 ## 用法 / Usage
 
-1. 填 Server（`host:port`）、Client token 和 Operator token（各至少
-   32 个字符，建议用不同的长随机值；Operator token 留空则用
-   Client token），点 **Connect as operator** 连接服务器。连接中可点
-   **Cancel** 取消；服务器重启断线后直接再点 Connect 即可，不用重启 GUI。
-   Enter the server address (`host:port`), the client token and the
-   operator token (each at least 32 characters; use different long
-   random values, or leave the operator token blank to reuse the
-   client token), then click **Connect as operator**. A connect in
-   progress can be cancelled, and after a server restart you can
-   reconnect without restarting the GUI.
+1. 粘贴服务端打印的**连接码**（`yq1.…`，服务器/指纹/token 都在里面，
+   自动填充），点「保存到档案」后下次打开自动载入、不用再找密码
+   （多台客户端各存各的档案；「复制连接码」可转发给下一台），
+   再点 **Connect as operator** 连接服务器。手动填时展开
+   「高级设置」：Server（`host:port`）、Client token、Operator token
+   （单 token 模式 Operator token 留空自动共用；双 token 模式两个
+   都填且必须不同，各至少 32 字符；不用自己想密码，token 旁有
+   「随机生成/重新随机」和「复制」按钮，首次打开且什么都没填时
+   软件自动生成 32 位 token 并保存）。填了连接码时以连接码为准，
+   手动改前先清空。连接中可点 **Cancel** 取消；服务器重启断线后
+   直接再点 Connect 即可，不用重启 GUI。
+   Paste the **connection code** the server printed (`yq1.…` —
+   server/fingerprint/token inside, filled in automatically), click
+   **Save to profile** so the next open loads it automatically (each
+   client keeps its own profile; **Copy code** forwards it to the
+   next machine), then click **Connect as operator**. To fill
+   manually, expand Advanced
+   settings: server address (`host:port`), client token, operator
+   token (empty in single-token mode to share the one token; both
+   filled and different in dual-token mode; each at least 32
+   characters — no password to invent: token fields have
+   Generate/Regenerate and Copy buttons, and first open with
+   nothing filled auto-generates and saves a 32-character token).
+   While a code is present it wins — clear it before
+   editing manually. A connect in progress can be cancelled, and
+   after a server restart you can reconnect without restarting the GUI.
 2. 左侧 **Clients** 列出已连接的客户端，点一个选中它。切换选中客户端会
    自动停掉上一个的桌面会话并清掉 shell/文件状态，输入不会打到错机器。
    Connected clients appear on the left; click one to select it.
@@ -101,12 +117,12 @@ cross-compiled and has not been run-tested on real Windows.
      enable; copy it again to sync it. Clipboards hold passwords —
      enable only between ends you trust and turn it off when done.
 
-左侧顶部有配置档案卡：每个档案存一套服务器/指纹/token/开关，
+左侧顶部有配置档案卡：每个档案存一套连接码/服务器/指纹/token/开关，
 可新增/重命名/删除/切换；切换断开当前连接，点连接即用新档案。
 旧单配置自动迁移为「默认」档案；档案同存 gui.toml（0600）。
 
 The left column top has a Profiles card: each profile holds one
-full setup (server/fingerprint/tokens/switches); add, rename,
+full setup (connection code/server/fingerprint/tokens/switches); add, rename,
 delete, switch. Switching disconnects; Connect then uses the new
 profile. An old single config migrates to a 默认 profile; all
 profiles share gui.toml (0600).

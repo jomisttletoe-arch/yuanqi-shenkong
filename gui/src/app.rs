@@ -28,7 +28,8 @@ use std::path::PathBuf;
 use std::sync::mpsc as std_mpsc;
 use std::time::{Duration, Instant};
 use yuanqi_shenkong::client::ClientEvent;
-use yuanqi_shenkong::config::{validate_token, DomainForward, Forward};
+use yuanqi_shenkong::config::{generate_token, validate_token, DomainForward, Forward};
+use yuanqi_shenkong::conncode::{CodeRole, ConnectionCode};
 use yuanqi_shenkong::desktop::{DesktopConfig, DesktopFormat, MonitorSelection};
 use yuanqi_shenkong::protocol::{ClientInfo, FileEntry, ForwardKind, MonitorInfo};
 use yuanqi_shenkong::session::SessionEvent;
@@ -316,10 +317,27 @@ impl GuiApp {
         theme::apply(&cc.egui_ctx);
         let logo_texture = load_logo_texture(&cc.egui_ctx);
         let logo_anim = load_animated_logo(&cc.egui_ctx);
-        let cfg = loaded.config;
+        let mut cfg = loaded.config;
+        // First run (no code, no token anywhere): generate the
+        // 32-char token for the user instead of asking them to
+        // invent one. It is saved to the active profile below, so
+        // reopening loads it again; copy it to the server's
+        // --token, or paste a server connection code instead
+        // (which replaces it). Regenerate/copy buttons live in
+        // the connection card's Advanced section.
+        let auto_generated = cfg.connection_code.trim().is_empty()
+            && cfg.token.trim().is_empty()
+            && cfg.operator_token.trim().is_empty()
+            && match generate_token() {
+                Ok(token) => {
+                    cfg.token = token;
+                    true
+                }
+                Err(_) => false,
+            };
         let profiles = loaded.profiles;
         let profile_name_edit = profiles.active_name().to_string();
-        GuiApp {
+        let mut app = GuiApp {
             profiles,
             profile_name_edit,
             profile_status: String::new(),
@@ -412,7 +430,17 @@ impl GuiApp {
             logo_texture,
             logo_anim,
             traffic: TrafficView::default(),
+        };
+        if auto_generated {
+            app.save_status =
+                "已自动生成 32 位 token 并保存到档案；复制到服务端 --token，或粘贴服务端连接码代替。\
+                 Generated a 32-char token and saved it to the profile."
+                    .to_string();
+            if !app.config_save_blocked {
+                app.do_save();
+            }
         }
+        app
     }
 
     fn operator_connected(&self) -> bool {
@@ -806,6 +834,10 @@ impl GuiApp {
         if self.operator_state != OperatorState::Disconnected {
             return;
         }
+        if let Err(e) = self.cfg.apply_connection_code(Some(true)) {
+            self.operator_status = e;
+            return;
+        }
         if let Err(e) = validate_server_addr(self.cfg.server.trim()) {
             self.operator_status = e;
             return;
@@ -864,6 +896,10 @@ impl GuiApp {
             self.client_state,
             ClientState::Stopped | ClientState::Failed
         ) {
+            return;
+        }
+        if let Err(e) = self.cfg.apply_connection_code(Some(false)) {
+            self.client_status = e;
             return;
         }
         if let Err(e) = validate_server_addr(self.cfg.server.trim()) {
@@ -2990,7 +3026,7 @@ impl GuiApp {
             });
             theme::hint(
                 ui,
-                "每个档案存一套服务器/指纹/token/开关；切换档案会断开当前连接，点连接即用新档案。token 只存在本机配置文件（0600），不进日志。",
+                "每个档案存一套连接码/服务器/指纹/token/开关；切换档案会断开当前连接，点连接即用新档案。连接码和 token 只存在本机配置文件（0600），不进日志。",
             );
             if !self.profile_status.is_empty() {
                 ui.label(
@@ -3003,8 +3039,101 @@ impl GuiApp {
         ui.add_space(10.0);
 
         // ---- Connection card ----
+        // Default view is one box: paste the connection code the
+        // server printed and connect. Everything manual (server,
+        // dual tokens, TLS, P2P) lives in the collapsed advanced
+        // section below; pasting a code fills those fields in.
         theme::card().show(ui, |ui| {
             theme::section_title(ui, "连接 Connection");
+            ui.label(
+                egui::RichText::new("连接码 Connection code（服务端启动时打印的那一串 yq1.…）")
+                    .small()
+                    .strong()
+                    .color(theme::TEXT),
+            );
+            let code_resp = ui.add_enabled(
+                !connecting,
+                egui::TextEdit::singleline(&mut self.cfg.connection_code)
+                    .password(true)
+                    .hint_text("粘贴连接码 yq1.…，其余自动填好")
+                    .desired_width(f32::INFINITY),
+            );
+            if code_resp.changed() {
+                // Paste-to-fill: a valid code immediately populates
+                // the advanced fields (visible when expanded).
+                let _ = self.cfg.apply_connection_code(None);
+            }
+            let code_text = self.cfg.connection_code.trim();
+            if code_text.is_empty() {
+                theme::hint(
+                    ui,
+                    "只填这一串就能连：服务器地址、TLS 指纹、token 都在里面。没有连接码时，展开下面的高级设置手动填。连接码含 token，按密码保管，不要公开分享。",
+                );
+            } else {
+                match ConnectionCode::decode(code_text) {
+                    Ok(code) => {
+                        let role_label = match code.role {
+                            CodeRole::Any => "单 token（客户端和操作端通用）",
+                            CodeRole::Client => "客户端",
+                            CodeRole::Operator => "操作端",
+                        };
+                        theme::hint(
+                            ui,
+                            &format!(
+                                "已识别：服务器 {} · {} · TLS 指纹已锁定（连接时严格核对，对不上拒绝且不发 token）。",
+                                code.server, role_label
+                            ),
+                        );
+                    }
+                    Err(e) => {
+                        ui.label(
+                            egui::RichText::new(e.to_string())
+                                .small()
+                                .color(theme::RED),
+                        );
+                    }
+                }
+            }
+            ui.horizontal(|ui| {
+                if ui
+                    .add_enabled(
+                        !self.cfg.connection_code.trim().is_empty(),
+                        egui::Button::new("复制连接码 Copy code"),
+                    )
+                    .clicked()
+                {
+                    ui.ctx().copy_text(self.cfg.connection_code.trim().to_string());
+                    self.save_status = "连接码已复制（含 token，按密码保管）".to_string();
+                }
+                if ui.button("保存到档案 Save").clicked() {
+                    // Explicit save: profile (code/token/server)
+                    // persists and is auto-loaded next open. Also
+                    // autosaved on edit/connect; this is the
+                    // visible confirmation for multi-client setups.
+                    let _ = self.cfg.apply_connection_code(None);
+                    self.cfg_last_edit = None;
+                    if self.config_save_blocked {
+                        self.save_status =
+                            "settings not saved: original config file is being preserved"
+                                .to_string();
+                        self.save_failed = true;
+                    } else {
+                        self.do_save();
+                        if !self.save_failed {
+                            self.save_status = format!(
+                                "已保存到档案「{}」，下次打开自动载入。Saved to profile; auto-loaded next open.",
+                                self.profiles.active_name()
+                            );
+                        }
+                    }
+                }
+            });
+            ui.add_space(4.0);
+            egui::CollapsingHeader::new(
+                "高级设置 Advanced（手动填服务器 / 双 token / TLS / P2P）",
+            )
+            .default_open(false)
+            .show(ui, |ui| {
             ui.label(egui::RichText::new("服务器 Server (host:port)").small().color(theme::MUTED));
             ui.add_enabled(
                 !connecting,
@@ -3023,9 +3152,36 @@ impl GuiApp {
                 !connecting,
                 egui::TextEdit::singleline(&mut self.cfg.operator_token)
                     .password(true)
-                    .hint_text("至少 32 字符，与服务端 --operator-token 一致")
+                    .hint_text("至少 32 字符，与服务端 --operator-token 一致（单 token 模式留空）")
                     .desired_width(f32::INFINITY),
             );
+            ui.horizontal(|ui| {
+                let label = if self.cfg.operator_token.trim().is_empty() {
+                    "随机生成 Generate"
+                } else {
+                    "重新随机 Regenerate"
+                };
+                if ui.add_enabled(!connecting, egui::Button::new(label)).clicked() {
+                    match generate_token() {
+                        Ok(token) => {
+                            self.cfg.operator_token = token;
+                            self.cfg.connection_code.clear();
+                            self.save_status =
+                                "已生成新的 Operator token（连接码已清空）；记得同步到服务端并保存。".to_string();
+                        }
+                        Err(e) => self.save_status = e.to_string(),
+                    }
+                }
+                if ui
+                    .add_enabled(
+                        !self.cfg.operator_token.trim().is_empty(),
+                        egui::Button::new("复制 Copy"),
+                    )
+                    .clicked()
+                {
+                    ui.ctx().copy_text(self.cfg.operator_token.trim().to_string());
+                }
+            });
             ui.add_space(4.0);
             ui.label(
                 egui::RichText::new("Client token（本机客户端：本机被连接时用）")
@@ -3037,12 +3193,39 @@ impl GuiApp {
                 !connecting,
                 egui::TextEdit::singleline(&mut self.cfg.token)
                     .password(true)
-                    .hint_text("至少 32 字符，与服务端 --token 一致")
+                    .hint_text("至少 32 字符，与服务端 --token 一致（不用自己想，点随机生成）")
                     .desired_width(f32::INFINITY),
             );
+            ui.horizontal(|ui| {
+                let label = if self.cfg.token.trim().is_empty() {
+                    "随机生成 Generate"
+                } else {
+                    "重新随机 Regenerate"
+                };
+                if ui.add_enabled(!connecting, egui::Button::new(label)).clicked() {
+                    match generate_token() {
+                        Ok(token) => {
+                            self.cfg.token = token;
+                            self.cfg.connection_code.clear();
+                            self.save_status =
+                                "已生成新的 Client token（连接码已清空）；记得同步到服务端并保存。".to_string();
+                        }
+                        Err(e) => self.save_status = e.to_string(),
+                    }
+                }
+                if ui
+                    .add_enabled(
+                        !self.cfg.token.trim().is_empty(),
+                        egui::Button::new("复制 Copy"),
+                    )
+                    .clicked()
+                {
+                    ui.ctx().copy_text(self.cfg.token.trim().to_string());
+                }
+            });
             theme::hint(
                 ui,
-                "两个 token 必须不同、各至少 32 字符。Operator token 留空时回退用 Client token（服务端已拆分凭证时会被拒绝）。",
+                "单 token 模式（服务端只配 --token）：只填 Client token 即可，Operator token 留空自动共用。双 token 高级模式：两个 token 必须不同、各至少 32 字符。填了连接码时以连接码为准，手动改这里前先清空连接码。",
             );
             ui.add_space(8.0);
             let p2p_resp = ui.checkbox(
@@ -3064,6 +3247,9 @@ impl GuiApp {
                         .small(),
                 );
             }
+            self.show_tls_section(ui, connecting);
+            });
+            ui.add_space(8.0);
             ui.horizontal(|ui| {
                 match self.operator_state {
                     OperatorState::Connected => {
@@ -3111,7 +3297,6 @@ impl GuiApp {
                 ui.add_space(6.0);
                 theme::error_banner(ui, &self.operator_status);
             }
-            self.show_tls_section(ui, connecting);
         });
 
         ui.add_space(10.0);

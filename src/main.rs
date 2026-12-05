@@ -1,6 +1,11 @@
 //! 元启深空 (yuanqi-shenkong) — a self-contained intranet penetration tool.
 //!
-//! One binary, several modes:
+//! One binary, several modes. Easiest path (single-token mode):
+//!   yuanqi-shenkong server --listen 0.0.0.0:7000 --public-addr YOUR-SERVER:7000 --token ONE-SECRET
+//!     (prints one connection code, yq1.…: server + TLS fingerprint + token)
+//!   yuanqi-shenkong client --code yq1.… --forward 8080:127.0.0.1:80
+//!   yuanqi-shenkong clients --code yq1.…        (same code, operator role)
+//! Advanced dual-token mode keeps client/operator credentials apart:
 //!   yuanqi-shenkong server --listen 0.0.0.0:7000 --token CLIENT-SECRET --operator-token OPERATOR-SECRET
 //!   yuanqi-shenkong client --server host:7000 --token CLIENT-SECRET --forward 8080:127.0.0.1:80
 //!   yuanqi-shenkong shell --server host:7000 --operator-token OPERATOR-SECRET -- echo hello
@@ -27,13 +32,17 @@
 //! The same control connection also carries remote control: an operator
 //! (shell / ls / download / upload) authenticates with the separate
 //! operator token, picks a connected client, and the server routes the
-//! request to it. Client and operator tokens must differ and be at
-//! least 32 characters; shell/file serving is opt-in on the client
+//! request to it. With only --token configured (single-token mode)
+//! the same token serves both roles and the hello decides; the
+//! server warns loudly at startup. With --operator-token set, the
+//! two tokens must differ and role separation is strict. Tokens
+//! are at least 32 characters; shell/file serving is opt-in on the client
 //! (--enable-shell / --enable-files). Tokens can also come from the
 //! YUANQI_TOKEN / YUANQI_OPERATOR_TOKEN environment variables or the
 //! config file (CLI flag > env > config).
 //! No Cloudflare, no third-party service, no other tunnel program.
 
+use yuanqi_shenkong::conncode::{CodeRole, ConnectionCode};
 use yuanqi_shenkong::{client, config, desktop, operator, server, tls};
 
 use anyhow::{Context, Result};
@@ -100,11 +109,22 @@ enum Command {
         /// Address to listen on for client control connections.
         #[arg(long)]
         listen: Option<String>,
-        /// Client token; tunnel clients must present it. At least 32
-        /// characters. May be omitted when the config file defines
-        /// per-client tokens.
+        /// Token; at least 32 characters. Omit it and the server
+        /// generates one itself, saves it owner-only (see
+        /// --token-file), prints the connection code, and loads
+        /// the same token on every restart — no password to invent
+        /// or remember. May also be omitted with per-client tokens.
         #[arg(long)]
         token: Option<String>,
+        /// File holding the auto-generated token (default:
+        /// yuanqi-server-token.txt in --tls-cert-dir or the
+        /// working directory). Delete it and restart to rotate.
+        #[arg(long = "token-file")]
+        token_file: Option<PathBuf>,
+        /// Require an explicit --token instead of auto-generating
+        /// and saving one on first start.
+        #[arg(long = "no-auto-token")]
+        no_auto_token: bool,
         /// Operator token; operators must present it. Must differ
         /// from the client token. When unset, operator connections
         /// are rejected.
@@ -175,9 +195,38 @@ enum Command {
         /// Required for non-loopback binds; enforced whenever set.
         #[arg(long = "dashboard-token")]
         dashboard_token: Option<String>,
+        /// Public host:port clients/operators dial, embedded in
+        /// the connection code printed at startup. Needed when
+        /// --listen is a wildcard (0.0.0.0:7000): the code must
+        /// carry an address that actually connects.
+        #[arg(long = "public-addr")]
+        public_addr: Option<String>,
+        /// Print connection code(s) at startup (the default).
+        /// Single-token mode prints one code for both roles;
+        /// dual-token mode prints a client code and an operator
+        /// code. Codes contain tokens: treat the log like a
+        /// password while this is on.
+        #[arg(long = "print-code", conflicts_with = "no_print_code")]
+        print_code: bool,
+        /// Do not print connection codes at startup (generate
+        /// them later with the code subcommand instead).
+        #[arg(long = "no-print-code")]
+        no_print_code: bool,
+        /// Forward-only mode: reject every operator connection,
+        /// even in single-token mode. Use when nobody should
+        /// remote-control the clients. Conflicts with
+        /// --operator-token.
+        #[arg(long = "no-operator")]
+        no_operator: bool,
     },
     /// Run as the client inside the LAN: connect out and forward ports.
     Client {
+        /// Connection code (yq1.…) printed by the server: server
+        /// address + TLS fingerprint + token in one string.
+        /// Conflicts with --server/--token/--tls-fingerprint.
+        /// Also from YUANQI_CODE or [client] code in the config.
+        #[arg(long)]
+        code: Option<String>,
         /// Server address, host:port (e.g. example.com:7000).
         #[arg(long)]
         server: Option<String>,
@@ -262,6 +311,12 @@ enum Command {
     },
     /// Run a command on a connected client and stream its output back.
     Shell {
+        /// Connection code (yq1.…) printed by the server: server
+        /// address + TLS fingerprint + token in one string.
+        /// Conflicts with --server/--operator-token/--tls-fingerprint.
+        /// Also from YUANQI_CODE or [operator] code in the config.
+        #[arg(long)]
+        code: Option<String>,
         /// Server address, host:port.
         #[arg(long)]
         server: Option<String>,
@@ -291,6 +346,12 @@ enum Command {
     },
     /// List clients currently connected to the server.
     Clients {
+        /// Connection code (yq1.…) printed by the server: server
+        /// address + TLS fingerprint + token in one string.
+        /// Conflicts with --server/--operator-token/--tls-fingerprint.
+        /// Also from YUANQI_CODE or [operator] code in the config.
+        #[arg(long)]
+        code: Option<String>,
         /// Server address, host:port.
         #[arg(long)]
         server: Option<String>,
@@ -303,6 +364,12 @@ enum Command {
     },
     /// List a directory on a connected client.
     Ls {
+        /// Connection code (yq1.…) printed by the server: server
+        /// address + TLS fingerprint + token in one string.
+        /// Conflicts with --server/--operator-token/--tls-fingerprint.
+        /// Also from YUANQI_CODE or [operator] code in the config.
+        #[arg(long)]
+        code: Option<String>,
         /// Server address, host:port.
         #[arg(long)]
         server: Option<String>,
@@ -325,6 +392,12 @@ enum Command {
     },
     /// Download a file from a connected client.
     Download {
+        /// Connection code (yq1.…) printed by the server: server
+        /// address + TLS fingerprint + token in one string.
+        /// Conflicts with --server/--operator-token/--tls-fingerprint.
+        /// Also from YUANQI_CODE or [operator] code in the config.
+        #[arg(long)]
+        code: Option<String>,
         /// Server address, host:port.
         #[arg(long)]
         server: Option<String>,
@@ -349,6 +422,12 @@ enum Command {
     },
     /// Upload a file to a connected client.
     Upload {
+        /// Connection code (yq1.…) printed by the server: server
+        /// address + TLS fingerprint + token in one string.
+        /// Conflicts with --server/--operator-token/--tls-fingerprint.
+        /// Also from YUANQI_CODE or [operator] code in the config.
+        #[arg(long)]
+        code: Option<String>,
         /// Server address, host:port.
         #[arg(long)]
         server: Option<String>,
@@ -376,6 +455,12 @@ enum Command {
     /// window in this phase — frames land in the output directory,
     /// one file per frame, so the stream is verifiably real.
     Desktop {
+        /// Connection code (yq1.…) printed by the server: server
+        /// address + TLS fingerprint + token in one string.
+        /// Conflicts with --server/--operator-token/--tls-fingerprint.
+        /// Also from YUANQI_CODE or [operator] code in the config.
+        #[arg(long)]
+        code: Option<String>,
         /// Server address, host:port.
         #[arg(long)]
         server: Option<String>,
@@ -434,6 +519,34 @@ enum Command {
         /// F1-F12, Shift_L, Control_L, Alt_L, or a single character.
         #[arg(long)]
         input: Vec<String>,
+    },
+    /// Generate or inspect a connection code (yq1.…): the one
+    /// string a client/operator pastes to connect (server +
+    /// TLS fingerprint + token + role hint). The server prints
+    /// codes at startup; this is for generating one by hand, or
+    /// checking what a code contains (token redacted).
+    Code {
+        /// Server address, host:port (as clients dial it).
+        #[arg(long)]
+        server: Option<String>,
+        /// Server TLS fingerprint, SHA256:AA:BB:… (the server
+        /// logs it at startup). Pinned exactly by whoever uses
+        /// the code.
+        #[arg(long = "tls-fingerprint", alias = "fingerprint")]
+        tls_fingerprint: Option<String>,
+        /// Token to embed (at least 32 characters; also from
+        /// YUANQI_TOKEN). The code is a password: whoever has
+        /// it can connect with this token.
+        #[arg(long)]
+        token: Option<String>,
+        /// Role hint: any (single-token, both roles), client,
+        /// or operator (dual-token codes). Default any.
+        #[arg(long, default_value = "any")]
+        role: String,
+        /// Inspect a code instead of generating: prints its
+        /// server, role and fingerprint, never its token.
+        #[arg(long)]
+        decode: Option<String>,
     },
     /// Generate mutual-TLS material: a client CA and client
     /// certificates for --tls-client-ca / --tls-client-cert.
@@ -614,13 +727,105 @@ fn operator_p2p(file_cfg: &Option<FileConfig>, flag: bool) -> bool {
         .unwrap_or(false)
 }
 
+/// Resolve a connection code from CLI flag > YUANQI_CODE > config
+/// `code =`. Rules, kept deliberately unambiguous:
+/// - `--code` (or the env var) combined with an explicit CLI
+///   --server / token / --tls-fingerprint is an error: one source
+///   of truth, never a silent override. It does override config
+///   file fields, like every other CLI flag.
+/// - A config-file `code =` combined with config server/token/
+///   tls_fingerprint in the same section is an error.
+/// - The role hint must allow the role being connected as.
+///
+/// Returns the decoded code, if any source supplied one.
+#[allow(clippy::too_many_arguments)]
+fn resolve_code(
+    cli_code: Option<String>,
+    cfg_code: Option<&String>,
+    cli_server: &Option<String>,
+    cli_token: &Option<String>,
+    cli_fingerprint: &Option<String>,
+    cfg_has_fields: bool,
+    want_operator: bool,
+) -> Result<Option<ConnectionCode>> {
+    let (text, from_config) = match cli_code.or_else(|| env_token("YUANQI_CODE")) {
+        Some(text) => (text, false),
+        None => match cfg_code {
+            Some(text) => (text.clone(), true),
+            None => return Ok(None),
+        },
+    };
+    if cli_server.is_some() || cli_token.is_some() || cli_fingerprint.is_some() {
+        anyhow::bail!(
+            "--code already carries the server address, token and TLS fingerprint; \
+             do not combine it with --server, --token/--operator-token or --tls-fingerprint"
+        );
+    }
+    if from_config && cfg_has_fields {
+        anyhow::bail!(
+            "config file sets both code and server/token/tls_fingerprint; \
+             keep only the code, or remove it and use the separate fields"
+        );
+    }
+    let code = ConnectionCode::decode(&text).map_err(|e| anyhow::anyhow!("{}", e))?;
+    let allowed = if want_operator {
+        code.role.allows_operator()
+    } else {
+        code.role.allows_client()
+    };
+    if !allowed {
+        anyhow::bail!(
+            "this is a {} connection code; it cannot be used {} — \
+             ask the server operator for the right code",
+            code.role.as_str(),
+            if want_operator {
+                "as an operator"
+            } else {
+                "as a client"
+            }
+        );
+    }
+    Ok(Some(code))
+}
+
 fn operator_auth(
     file_cfg: &Option<FileConfig>,
+    code: Option<String>,
     server: Option<String>,
     operator_token: Option<String>,
     tls_args: &TlsClientArgs,
 ) -> Result<(String, String, tls::ClientTlsOptions)> {
     let op = file_cfg.as_ref().and_then(|c| c.operator.as_ref());
+    let cfg_has_fields = op
+        .map(|o| {
+            o.server.is_some()
+                || o.operator_token.is_some()
+                || o.token.is_some()
+                || o.tls_fingerprint.is_some()
+        })
+        .unwrap_or(false);
+    let decoded = resolve_code(
+        code,
+        op.and_then(|o| o.code.as_ref()),
+        &server,
+        &operator_token,
+        &tls_args.tls_fingerprint,
+        cfg_has_fields,
+        true,
+    )?;
+    if let Some(code) = decoded {
+        let fingerprint = code.fingerprint.to_string();
+        let tls = client_tls_options(
+            tls_args,
+            Some(&fingerprint),
+            op.and_then(|o| o.tls_known_hosts.as_ref()),
+            op.and_then(|o| o.tls_ca_cert.as_ref()),
+            op.and_then(|o| o.tls_server_name.as_ref()),
+            op.and_then(|o| o.tls_client_cert.as_ref()),
+            op.and_then(|o| o.tls_client_key.as_ref()),
+        )?;
+        return Ok((code.server, code.token, tls));
+    }
     let server = server
         .or_else(|| op.and_then(|o| o.server.clone()))
         .ok_or_else(|| missing("server"))?;
@@ -687,6 +892,12 @@ async fn main() -> Result<()> {
             dashboard,
             dashboard_listen,
             dashboard_token,
+            public_addr,
+            print_code,
+            no_print_code,
+            no_operator,
+            token_file,
+            no_auto_token,
         } => {
             let srv = file_cfg.as_ref().and_then(|c| c.server.as_ref());
             let listen = listen
@@ -697,9 +908,9 @@ async fn main() -> Result<()> {
             let token = token
                 .or_else(|| env_token("YUANQI_TOKEN"))
                 .or_else(|| srv.and_then(|s| s.token.clone()));
-            if token.is_none() && client_tokens.is_empty() {
-                return Err(missing("token"));
-            }
+            // No token is fine: the server auto-generates and
+            // saves one (unless --no-auto-token / auto_token=false,
+            // in which case run_server reports the missing token).
             if let Some(token) = &token {
                 config::validate_token(token, "server client token")?;
             }
@@ -774,10 +985,27 @@ async fn main() -> Result<()> {
                 client_rates: srv.map(|s| s.client_rates.clone()).unwrap_or_default(),
                 dashboard: dashboard_opts,
                 config_path: cli.config.clone(),
+                public_addr: public_addr.or_else(|| srv.and_then(|s| s.public_addr.clone())),
+                operator_disabled: no_operator || srv.and_then(|s| s.no_operator).unwrap_or(false),
+                token_file: token_file
+                    .or_else(|| srv.and_then(|s| s.token_file.clone()).map(PathBuf::from)),
+                auto_generate_token: if no_auto_token {
+                    false
+                } else {
+                    srv.and_then(|s| s.auto_token).unwrap_or(true)
+                },
+                print_connection_code: if no_print_code {
+                    false
+                } else if print_code {
+                    true
+                } else {
+                    srv.and_then(|s| s.print_code).unwrap_or(true)
+                },
             })
             .await
         }
         Command::Client {
+            code,
             server,
             token,
             forward,
@@ -798,13 +1026,32 @@ async fn main() -> Result<()> {
             tls: tls_args,
         } => {
             let cli_cfg = file_cfg.as_ref().and_then(|c| c.client.as_ref());
-            let server = server
-                .or_else(|| cli_cfg.and_then(|c| c.server.clone()))
-                .ok_or_else(|| missing("server"))?;
-            let token = token
-                .or_else(|| env_token("YUANQI_TOKEN"))
-                .or_else(|| cli_cfg.and_then(|c| c.token.clone()))
-                .ok_or_else(|| missing("token"))?;
+            let cfg_has_fields = cli_cfg
+                .map(|c| c.server.is_some() || c.token.is_some() || c.tls_fingerprint.is_some())
+                .unwrap_or(false);
+            let decoded = resolve_code(
+                code,
+                cli_cfg.and_then(|c| c.code.as_ref()),
+                &server,
+                &token,
+                &tls_args.tls_fingerprint,
+                cfg_has_fields,
+                false,
+            )?;
+            let code_fingerprint = decoded.as_ref().map(|c| c.fingerprint.to_string());
+            let (server, token) = match decoded {
+                Some(code) => (code.server, code.token),
+                None => {
+                    let server = server
+                        .or_else(|| cli_cfg.and_then(|c| c.server.clone()))
+                        .ok_or_else(|| missing("server"))?;
+                    let token = token
+                        .or_else(|| env_token("YUANQI_TOKEN"))
+                        .or_else(|| cli_cfg.and_then(|c| c.token.clone()))
+                        .ok_or_else(|| missing("token"))?;
+                    (server, token)
+                }
+            };
             config::validate_token(&token, "client token")?;
             let mut specs = forward;
             if specs.is_empty() {
@@ -889,7 +1136,9 @@ async fn main() -> Result<()> {
             let p2p = p2p || cli_cfg.and_then(|c| c.p2p).unwrap_or(false);
             let tls_options = client_tls_options(
                 &tls_args,
-                cli_cfg.and_then(|c| c.tls_fingerprint.as_ref()),
+                code_fingerprint
+                    .as_ref()
+                    .or_else(|| cli_cfg.and_then(|c| c.tls_fingerprint.as_ref())),
                 cli_cfg.and_then(|c| c.tls_known_hosts.as_ref()),
                 cli_cfg.and_then(|c| c.tls_ca_cert.as_ref()),
                 cli_cfg.and_then(|c| c.tls_server_name.as_ref()),
@@ -919,6 +1168,7 @@ async fn main() -> Result<()> {
             .await
         }
         Command::Shell {
+            code,
             server,
             operator_token,
             tls: tls_args,
@@ -929,7 +1179,7 @@ async fn main() -> Result<()> {
             command,
         } => {
             let (server, token, tls_options) =
-                operator_auth(&file_cfg, server, operator_token, &tls_args)?;
+                operator_auth(&file_cfg, code, server, operator_token, &tls_args)?;
             let p2p = operator_p2p(&file_cfg, p2p);
             let code = operator::run_shell_cmd(
                 &server,
@@ -945,15 +1195,17 @@ async fn main() -> Result<()> {
             std::process::exit(shell_exit_code(code));
         }
         Command::Clients {
+            code,
             server,
             operator_token,
             tls: tls_args,
         } => {
             let (server, token, tls_options) =
-                operator_auth(&file_cfg, server, operator_token, &tls_args)?;
+                operator_auth(&file_cfg, code, server, operator_token, &tls_args)?;
             operator::run_list_clients(&server, &token, &tls_options).await
         }
         Command::Ls {
+            code,
             server,
             operator_token,
             tls: tls_args,
@@ -962,7 +1214,7 @@ async fn main() -> Result<()> {
             path,
         } => {
             let (server, token, tls_options) =
-                operator_auth(&file_cfg, server, operator_token, &tls_args)?;
+                operator_auth(&file_cfg, code, server, operator_token, &tls_args)?;
             let path = path.as_deref().unwrap_or(".");
             operator::run_ls(
                 &server,
@@ -975,6 +1227,7 @@ async fn main() -> Result<()> {
             .await
         }
         Command::Download {
+            code,
             server,
             operator_token,
             tls: tls_args,
@@ -984,7 +1237,7 @@ async fn main() -> Result<()> {
             local,
         } => {
             let (server, token, tls_options) =
-                operator_auth(&file_cfg, server, operator_token, &tls_args)?;
+                operator_auth(&file_cfg, code, server, operator_token, &tls_args)?;
             operator::run_download(
                 &server,
                 &token,
@@ -997,6 +1250,7 @@ async fn main() -> Result<()> {
             .await
         }
         Command::Upload {
+            code,
             server,
             operator_token,
             tls: tls_args,
@@ -1006,7 +1260,7 @@ async fn main() -> Result<()> {
             remote,
         } => {
             let (server, token, tls_options) =
-                operator_auth(&file_cfg, server, operator_token, &tls_args)?;
+                operator_auth(&file_cfg, code, server, operator_token, &tls_args)?;
             operator::run_upload(
                 &server,
                 &token,
@@ -1019,6 +1273,7 @@ async fn main() -> Result<()> {
             .await
         }
         Command::Desktop {
+            code,
             server,
             operator_token,
             tls: tls_args,
@@ -1035,7 +1290,7 @@ async fn main() -> Result<()> {
             input,
         } => {
             let (server, token, tls_options) =
-                operator_auth(&file_cfg, server, operator_token, &tls_args)?;
+                operator_auth(&file_cfg, code, server, operator_token, &tls_args)?;
             let format = desktop::DesktopFormat::parse(&format).ok_or_else(|| {
                 anyhow::anyhow!("bad --format {:?}: use diff, jpeg or png", format)
             })?;
@@ -1063,6 +1318,40 @@ async fn main() -> Result<()> {
             )
             .await?;
             println!("saved {} frame(s)", saved);
+            Ok(())
+        }
+        Command::Code {
+            server,
+            tls_fingerprint,
+            token,
+            role,
+            decode,
+        } => {
+            if let Some(text) = decode {
+                let code = ConnectionCode::decode(&text).map_err(|e| anyhow::anyhow!("{}", e))?;
+                println!("server: {}", code.server);
+                println!("role: {}", code.role.as_str());
+                println!("tls fingerprint: {}", code.fingerprint);
+                println!("token: <redacted, present>");
+                return Ok(());
+            }
+            let server = server.ok_or_else(|| missing("server"))?;
+            let fingerprint_text = tls_fingerprint.ok_or_else(|| missing("tls-fingerprint"))?;
+            let fingerprint = fingerprint_text
+                .parse::<tls::Fingerprint>()
+                .map_err(|e| anyhow::anyhow!("--tls-fingerprint: {}", e))?;
+            let token = token
+                .or_else(|| env_token("YUANQI_TOKEN"))
+                .ok_or_else(|| missing("token"))?;
+            let role = CodeRole::parse(&role).ok_or_else(|| {
+                anyhow::anyhow!("bad --role {:?}: use any, client or operator", role)
+            })?;
+            let code = ConnectionCode::new(&server, fingerprint, &token, role)
+                .map_err(|e| anyhow::anyhow!("{}", e))?;
+            // The code contains the token: stdout is the point of
+            // this subcommand, but say what it is on stderr.
+            eprintln!("connection code (contains the token — treat it like a password):");
+            println!("{}", code.encode());
             Ok(())
         }
         Command::Cert { command } => match command {

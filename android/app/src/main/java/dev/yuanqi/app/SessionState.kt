@@ -22,6 +22,8 @@ package dev.yuanqi.app
 import android.content.Context
 import android.content.SharedPreferences
 import dev.yuanqi.core.ClientInfo
+import dev.yuanqi.core.CodeRole
+import dev.yuanqi.core.ConnectionCode
 import dev.yuanqi.core.ConnState
 import dev.yuanqi.core.DomainSpec
 import dev.yuanqi.core.ForwardKind
@@ -85,6 +87,7 @@ class SessionState(context: Context) : TlsPinStore {
                     list.add(
                         Profile(
                             name = o.optString("name"),
+                            connectionCode = o.optString("connection_code"),
                             server = o.optString("server"),
                             clientToken = o.optString("client_token"),
                             operatorToken = o.optString("operator_token"),
@@ -133,6 +136,7 @@ class SessionState(context: Context) : TlsPinStore {
             array.put(
                 JSONObject()
                     .put("name", profile.name)
+                    .put("connection_code", profile.connectionCode)
                     .put("server", profile.server)
                     .put("client_token", profile.clientToken)
                     .put("operator_token", profile.operatorToken)
@@ -191,6 +195,11 @@ class SessionState(context: Context) : TlsPinStore {
         persistProfiles()
     }
 
+    /** Connection code (yq1.…), or empty for manual fields. */
+    var connectionCode: String
+        get() = profileStore.active().connectionCode
+        set(v) = updateActive { it.copy(connectionCode = v) }
+
     /** Server address as "host:port". Empty until the user fills it in. */
     var server: String
         get() = profileStore.active().server
@@ -205,6 +214,61 @@ class SessionState(context: Context) : TlsPinStore {
     var operatorToken: String
         get() = profileStore.active().operatorToken
         set(v) = updateActive { it.copy(operatorToken = v) }
+
+    /** Operator credential: the operator token, or the client
+     *  token in single-token mode (operator token left empty). */
+    fun effectiveOperatorToken(): String =
+        operatorToken.ifEmpty { clientToken }
+
+    /**
+     * Decode the saved connection code (if any) and fill server /
+     * expected fingerprint / token fields from it. [wantOperator]
+     * checks the role hint for the connection being started; a
+     * mismatched code still allows the manual token for that role
+     * when one is set separately (dual-token profiles). Returns
+     * the role, or null when no code is set. Throws with a
+     * user-facing message on an invalid code — never a silent
+     * fallback to stale manual fields.
+     */
+    fun applyConnectionCode(wantOperator: Boolean?): CodeRole? {
+        val text = connectionCode.trim()
+        if (text.isEmpty()) return null
+        val code = ConnectionCode.decode(text)
+        if (wantOperator != null) {
+            val allowed = if (wantOperator) {
+                code.role.allowsOperator()
+            } else {
+                code.role.allowsClient()
+            }
+            val manualToken = if (wantOperator) operatorToken else clientToken
+            if (!allowed && (manualToken.isEmpty() || manualToken == code.token)) {
+                throw IllegalArgumentException(
+                    "这是${if (code.role == CodeRole.CLIENT) "客户端" else "操作端"}连接码，" +
+                        "不能${if (wantOperator) "当操作端用" else "当客户端用"}。" +
+                        "请向服务端要对的连接码，或清空连接码后在高级设置里手动填。"
+                )
+            }
+        }
+        server = code.server
+        when (code.role) {
+            CodeRole.ANY -> {
+                clientToken = code.token
+                operatorToken = ""
+            }
+            CodeRole.CLIENT -> {
+                clientToken = code.token
+                if (operatorToken == code.token) operatorToken = ""
+            }
+            CodeRole.OPERATOR -> {
+                operatorToken = code.token
+                if (clientToken == code.token) clientToken = ""
+            }
+        }
+        endpointForText(code.server)?.let { endpoint ->
+            setExpectedFingerprint(endpoint, code.fingerprint)
+        }
+        return code.role
+    }
 
     /** Display name this client announces to operators. */
     var clientName: String

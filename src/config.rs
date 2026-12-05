@@ -8,6 +8,10 @@
 //! ```toml
 //! [server]
 //! listen = "0.0.0.0:7000"
+//! # public_addr = "YOUR-SERVER:7000"  # address embedded in the startup connection code
+//! # print_code = true                # print connection code(s) at startup (default; they contain tokens)
+//! # token_file = "yuanqi-server-token.txt" # saved auto-generated token (used when no token configured)
+//! # auto_token = true                # auto-generate+save token when none configured (default)
 //! # TLS identity: omit tls_cert/tls_key to load-or-generate a
 //! # persistent self-signed identity in tls_cert_dir (default ".").
 //! # tls_cert = "fullchain.pem"
@@ -119,6 +123,33 @@ pub fn validate_token(token: &str, what: &str) -> Result<()> {
         );
     }
     Ok(())
+}
+
+/// Generate a fresh token: 24 bytes (192 bits) from the OS CSPRNG,
+/// base64url-encoded to exactly 32 characters — the minimum length,
+/// so it is as short to copy as a token may be while staying far
+/// beyond guessing. Users should never have to invent a 32-char
+/// password themselves; the server, GUI, and Android app all call
+/// this (Android mirrors it with SecureRandom).
+pub fn generate_token() -> Result<String> {
+    let mut bytes = [0u8; 24];
+    ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut bytes)
+        .map_err(|_| anyhow::anyhow!("system RNG unavailable; cannot generate a token"))?;
+    Ok(token_from_bytes(&bytes))
+}
+
+/// Base64url (no padding) of 24 random bytes = 32 token characters.
+fn token_from_bytes(bytes: &[u8; 24]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    let mut out = String::with_capacity(32);
+    for chunk in bytes.chunks(3) {
+        let n = ((chunk[0] as u32) << 16) | ((chunk[1] as u32) << 8) | chunk[2] as u32;
+        out.push(ALPHABET[(n >> 18) as usize & 63] as char);
+        out.push(ALPHABET[(n >> 12) as usize & 63] as char);
+        out.push(ALPHABET[(n >> 6) as usize & 63] as char);
+        out.push(ALPHABET[n as usize & 63] as char);
+    }
+    out
 }
 
 /// Make a peer-supplied string safe to put in a log line or on a
@@ -233,6 +264,20 @@ pub struct ServerSection {
     /// Dashboard bind address (default 127.0.0.1:7500). A
     /// non-loopback bind requires `dashboard_token`.
     pub dashboard_listen: Option<String>,
+    /// Public host:port embedded in the startup connection code.
+    /// Unset derives it from `listen` when that is not a wildcard.
+    pub public_addr: Option<String>,
+    /// Print connection code(s) at startup (they contain tokens).
+    /// Unset = print (CLI default); `false` suppresses them.
+    pub print_code: Option<bool>,
+    /// Forward-only mode: reject all operator connections.
+    pub no_operator: Option<bool>,
+    /// File for the auto-generated token (default
+    /// yuanqi-server-token.txt in tls_cert_dir / working dir).
+    pub token_file: Option<String>,
+    /// Auto-generate + save the token when none is configured
+    /// (default true via the CLI); false requires an explicit one.
+    pub auto_token: Option<bool>,
     /// Dashboard access token. Required for non-loopback binds;
     /// when set it is enforced on loopback binds too.
     pub dashboard_token: Option<String>,
@@ -241,6 +286,11 @@ pub struct ServerSection {
 #[derive(Deserialize, Default)]
 #[serde(deny_unknown_fields)]
 pub struct ClientSection {
+    /// Connection code (yq1.…): supplies server, fingerprint and
+    /// token in one string. CLI --code wins; explicit server/token/
+    /// tls_fingerprint in this section or on the CLI conflict with
+    /// it and are rejected rather than silently overriding.
+    pub code: Option<String>,
     pub server: Option<String>,
     pub token: Option<String>,
     pub forward: Option<Vec<String>>,
@@ -296,6 +346,8 @@ pub struct ClientSection {
 #[derive(Deserialize, Default)]
 #[serde(deny_unknown_fields)]
 pub struct OperatorSection {
+    /// Connection code (yq1.…), as in [client].
+    pub code: Option<String>,
     pub server: Option<String>,
     /// Operator token.
     pub operator_token: Option<String>,
@@ -364,6 +416,11 @@ impl fmt::Debug for ServerSection {
             .field("rate_limit_bps", &self.rate_limit_bps)
             .field("tunnel_rate_limit_bps", &self.tunnel_rate_limit_bps)
             .field("client_rates", &self.client_rates)
+            .field("public_addr", &self.public_addr)
+            .field("print_code", &self.print_code)
+            .field("no_operator", &self.no_operator)
+            .field("token_file", &self.token_file)
+            .field("auto_token", &self.auto_token)
             .field("dashboard", &self.dashboard)
             .field("dashboard_listen", &self.dashboard_listen)
             .field("dashboard_token", &redacted(self.dashboard_token.is_some()))
@@ -374,6 +431,7 @@ impl fmt::Debug for ServerSection {
 impl fmt::Debug for ClientSection {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ClientSection")
+            .field("code", &redacted(self.code.is_some()))
             .field("server", &self.server)
             .field("token", &redacted(self.token.is_some()))
             .field("forward", &self.forward)
@@ -404,6 +462,7 @@ impl fmt::Debug for ClientSection {
 impl fmt::Debug for OperatorSection {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("OperatorSection")
+            .field("code", &redacted(self.code.is_some()))
             .field("server", &self.server)
             .field("operator_token", &redacted(self.operator_token.is_some()))
             .field("token", &redacted(self.token.is_some()))
@@ -575,6 +634,21 @@ mod tests {
             .to_string();
         assert!(err.contains("operator token"));
         assert!(!err.contains("hunter2"));
+    }
+
+    #[test]
+    fn generated_tokens_are_32_chars_and_unique() {
+        let a = generate_token().unwrap();
+        let b = generate_token().unwrap();
+        assert_eq!(a.chars().count(), 32);
+        assert!(validate_token(&a, "generated token").is_ok());
+        assert!(a
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_'));
+        assert_ne!(a, b, "two generated tokens must differ (192-bit RNG)");
+        // Deterministic encoder check.
+        assert_eq!(token_from_bytes(&[0u8; 24]), "A".repeat(32));
+        assert_eq!(token_from_bytes(&[255u8; 24]), "_".repeat(32));
     }
 
     #[test]

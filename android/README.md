@@ -26,10 +26,23 @@ the tunnel and/or operator connection is up, a live traffic card
 (upload orange, download blue, ~1 sample/second, 2-minute bounded
 history, current rates + totals) stays visible on every tab.
 
-Credentials are split by role, matching the Rust core: a **client
-token** (this phone as a tunnel client) and an **operator token**
-(this phone driving other clients), each at least 32 characters and
-different from each other. Serving shell/files from this phone is
+The easy path is one **connection code** (`yq1.…` printed by the
+server: address + TLS fingerprint + token): paste it on the Connect
+tab, tap 保存到档案 (Save to profile) so the next open loads it
+automatically — no password to hunt for, each client keeps its own
+profile — and connect; 复制连接码 copies the code for the next
+machine. No password to invent either: first open with nothing
+filled auto-generates and saves a random 32-character token, and
+the Advanced token fields have 随机生成/重新随机 (Generate/
+Regenerate) and 复制 (Copy) buttons. A scan entry is
+a placeholder only — this build requests **no camera permission**
+(tapping it prompts to paste instead; a future scan feature would
+ask at scan time). Manual fields live in the collapsed Advanced
+section. Credentials match the Rust core: single-token mode shares
+one token for both roles (operator token left empty); dual-token
+advanced mode splits a **client token** (this phone as a tunnel
+client) from an **operator token** (this phone driving other
+clients), each at least 32 characters and different from each other. Serving shell/files from this phone is
 **opt-in, default off**; with an opt-in off, routed requests are
 refused cleanly with the protocol's own error frame. Desktop sharing
 from this phone is not available on Android and is shown as such.
@@ -51,14 +64,17 @@ P2P exposes them to the server and peer. Symmetric NAT, strict
 firewalls, CGNAT, blocked UDP, or IPv6-only reachability will
 usually fall back to relay; candidates are IPv4-only.
 
-- **Connect** — status card first, then server `host:port`, the TLS
-  card (see below), the two token fields, client name, TCP forwards
+- **Connect** — status card first, then the one-box connection code
+  + connect/scan buttons; everything manual (profiles, server
+  `host:port`, the TLS card (see below), the two token fields,
+  client name, TCP forwards
   (`remote-port:local-host:local-port`, one per line), UDP forwards
   (same format), domain routes (`http domain:local-host:local-port`
   or `https domain:local-host:local-port`, one per line; the server
   gateway must be enabled, HTTPS is SNI passthrough and the local
   service terminates TLS), the opt-in
-  serving switches, one big Connect/Disconnect button, one-tap
+  serving switches) folded into Advanced settings, one big
+  Connect/Disconnect button, one-tap
   shortcuts to the operator tabs, visible error banner, status log.
 
 ## TLS control channel
@@ -180,7 +196,7 @@ and confirm the new fingerprint.
   应用在前台时工作。
 
 The Connect tab has **configuration profiles** (配置档案): each
-profile holds one full setup (server, both tokens, forwards,
+profile holds one full setup (connection code, server, both tokens, forwards,
 switches) in app-private SharedPreferences; add (copies current
 settings), rename, delete, switch — switching disconnects, then
 Connect uses the new profile. An old single config migrates to a
@@ -300,7 +316,7 @@ and the API 26–27 fallback still need a device run.
 ## Status (2026-12-05, UI phase)
 
 UI redesigned (deep-blue/gold/cyan, status pill, always-visible
-traffic graph while connected, split token fields, opt-in switches,
+traffic graph while connected, connection-code box with advanced manual fields, opt-in switches,
 launcher + in-app logo). Verified without building an APK (standing
 decision: the user compiles with Android Studio): all resource XML
 well-formed, every `@color/@drawable/@layout/@string/@style/@mipmap`
