@@ -1,7 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!-- Remote desktop: screen on top (weight), collapsible control
-     panel below, floating toolbar over the picture. Fullscreen
-     hides the panel and rotates to landscape. -->
+     panel below, collapsible floating toolbar over the picture.
+     Fullscreen hides the panel, the app chrome and the system
+     bars, and rotates to landscape. -->
 <LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
     android:layout_width="match_parent"
     android:layout_height="match_parent"
@@ -72,8 +73,28 @@
                     android:layout_height="wrap_content"
                     android:layout_marginLeft="6dp"
                     android:text="收起面板" />
+
+                <Button
+                    android:id="@+id/button_toolbar_hide"
+                    style="@style/YsButtonGhost"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:layout_marginLeft="6dp"
+                    android:text="收起工具栏" />
             </LinearLayout>
         </HorizontalScrollView>
+
+        <!-- Floating way back when the toolbar is collapsed. -->
+        <Button
+            android:id="@+id/button_toolbar_show"
+            style="@style/YsButtonGhost"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_gravity="bottom|end"
+            android:layout_margin="4dp"
+            android:background="#CCFFFFFF"
+            android:text="工具栏"
+            android:visibility="gone" />
     </FrameLayout>
 
     <ScrollView
@@ -290,12 +311,6 @@
 
         <Spinner
             android:id="@+id/spinner_format"
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:layout_marginTop="10dp" />
-
-        <Spinner
-            android:id="@+id/spinner_keymap"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:layout_marginTop="10dp" />

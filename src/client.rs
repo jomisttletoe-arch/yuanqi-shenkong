@@ -2029,16 +2029,26 @@ async fn watch_client_config(
     }
 }
 
-/// The main frame loop. Returns `Some(message)` on a session-fatal
-/// error, `None` on a clean server close.
-#[allow(clippy::too_many_arguments)]
-
 // ---------------------------------------------------------------------------
 // Operator-request handling, shared by the server-relay dispatch
 // loop and P2P direct links: the same opt-in gates, caps and
 // refusals apply on both paths, and replies go to the sink the
 // request arrived on.
 // ---------------------------------------------------------------------------
+
+/// One live shell run in the registry: which sink owns it
+/// (relay vs a P2P direct link), its abort handle once
+/// spawned, and a token distinguishing this run from a later
+/// run reusing the session id.
+struct ShellTaskEntry {
+    owner_sink: u64,
+    abort: Option<AbortHandle>,
+    token: u64,
+}
+
+type ShellTasks = Arc<Mutex<HashMap<u32, ShellTaskEntry>>>;
+
+static NEXT_SHELL_TOKEN: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Clone)]
 struct OperatorCtx {
@@ -2053,8 +2063,10 @@ struct OperatorCtx {
     list_sem: Arc<Semaphore>,
     desktop_service: Arc<DesktopService>,
     tasks: Arc<TaskSet>,
-    /// Live shell runs: session id -> (owner sink id, abort).
-    shell_tasks: Arc<Mutex<HashMap<u32, (u64, AbortHandle)>>>,
+    /// Live shell runs by session id. Registered before the
+    /// run spawns so a dying P2P link can abort exactly its
+    /// own runs; removed by the run itself on completion.
+    shell_tasks: ShellTasks,
 }
 
 /// True for frames an operator sends a client (shell / file /
@@ -2117,16 +2129,104 @@ async fn handle_operator_frame(frame: Frame, sink: &FrameSink, ctx: &OperatorCtx
             }
             match ctx.shell_sem.clone().try_acquire_owned() {
                 Ok(permit) => {
+                    // Register before spawning: a dying P2P link
+                    // aborts exactly the runs it owns via this
+                    // registry, and a duplicate session id must
+                    // not overwrite (and orphan) a live run's
+                    // abort handle. The token lets the run
+                    // remove only its own entry on completion,
+                    // even if it finishes before the abort
+                    // handle is filled in below.
+                    let token = NEXT_SHELL_TOKEN.fetch_add(1, Ordering::SeqCst);
+                    let duplicate = {
+                        let mut shell_tasks = ctx.shell_tasks.lock().unwrap();
+                        match shell_tasks.entry(session_id) {
+                            std::collections::hash_map::Entry::Occupied(_) => true,
+                            std::collections::hash_map::Entry::Vacant(entry) => {
+                                entry.insert(ShellTaskEntry {
+                                    owner_sink: sink.id(),
+                                    abort: None,
+                                    token,
+                                });
+                                false
+                            }
+                        }
+                    };
+                    if duplicate {
+                        tracing::warn!("duplicate shell session id {}; refusing", session_id);
+                        send_ctrl_best_effort(
+                            sink,
+                            Frame::ShellExit {
+                                session_id,
+                                code: -1,
+                                message: "shell session id already in use".to_string(),
+                            },
+                        )
+                        .await;
+                        return true;
+                    }
                     tracing::info!("shell run requested (session {})", session_id);
-                    ctx.tasks.spawn(run_shell(
-                        sink.clone(),
-                        session_id,
-                        shell,
-                        command,
-                        timeout_secs,
-                        ctx.file_root.clone(),
-                        permit,
-                    ));
+                    let shell_tasks = ctx.shell_tasks.clone();
+                    let tasks = ctx.tasks.clone();
+                    let sink2 = sink.clone();
+                    let file_root = ctx.file_root.clone();
+                    let abort = ctx.tasks.spawn(async move {
+                        run_shell(
+                            sink2,
+                            session_id,
+                            shell,
+                            command,
+                            timeout_secs,
+                            file_root,
+                            permit,
+                            tasks,
+                        )
+                        .await;
+                        let mut shell_tasks = shell_tasks.lock().unwrap();
+                        if matches!(
+                            shell_tasks.get(&session_id),
+                            Some(e) if e.token == token
+                        ) {
+                            shell_tasks.remove(&session_id);
+                        }
+                    });
+                    match abort {
+                        Some(abort) => {
+                            let mut shell_tasks = ctx.shell_tasks.lock().unwrap();
+                            match shell_tasks.get_mut(&session_id) {
+                                Some(entry) if entry.token == token => {
+                                    entry.abort = Some(abort);
+                                }
+                                // Already finished and removed
+                                // itself, or torn down by the
+                                // owning link while spawning:
+                                // abort rather than run orphaned.
+                                _ => abort.abort(),
+                            }
+                        }
+                        None => {
+                            // Task set is shutting down; the run
+                            // never started.
+                            {
+                                let mut shell_tasks = ctx.shell_tasks.lock().unwrap();
+                                if matches!(
+                                    shell_tasks.get(&session_id),
+                                    Some(e) if e.token == token
+                                ) {
+                                    shell_tasks.remove(&session_id);
+                                }
+                            }
+                            send_ctrl_best_effort(
+                                sink,
+                                Frame::ShellExit {
+                                    session_id,
+                                    code: -1,
+                                    message: "client is shutting down".to_string(),
+                                },
+                            )
+                            .await;
+                        }
+                    }
                 }
                 Err(_) => {
                     tracing::warn!(
@@ -2173,8 +2273,7 @@ async fn handle_operator_frame(frame: Frame, sink: &FrameSink, ctx: &OperatorCtx
                     let root = ctx.file_root.clone();
                     ctx.tasks.spawn(async move {
                         let _permit = permit;
-                        let (ok, message, entries) = match handle_file_list(&root, &path).await
-                        {
+                        let (ok, message, entries) = match handle_file_list(&root, &path).await {
                             Ok((entries, note)) => (true, note, entries),
                             Err(e) => (false, sanitize_for_log(&e.to_string()), Vec::new()),
                         };
@@ -2451,7 +2550,11 @@ async fn handle_operator_frame(frame: Frame, sink: &FrameSink, ctx: &OperatorCtx
             let fmt = negotiate_format(format, owner_cfg.format);
             let cfg =
                 DesktopConfig::new(owner_cfg.fps.min(fps), owner_cfg.quality.min(quality), fmt);
-            if let Err(message) = ctx.desktop_service.start_with_sink(session_id, cfg, sink.clone()).await {
+            if let Err(message) = ctx
+                .desktop_service
+                .start_with_sink(session_id, cfg, sink.clone())
+                .await
+            {
                 send_ctrl_best_effort(
                     sink,
                     Frame::DesktopStartAck {
@@ -2476,13 +2579,15 @@ async fn handle_operator_frame(frame: Frame, sink: &FrameSink, ctx: &OperatorCtx
             key,
             pressed,
         } => {
-            ctx.desktop_service.input(session_id, kind, x, y, key, pressed);
+            ctx.desktop_service
+                .input(session_id, kind, x, y, key, pressed);
         }
         Frame::DesktopKeyframeRequest {
             session_id,
             last_good_seq,
         } => {
-            ctx.desktop_service.keyframe_request(session_id, last_good_seq);
+            ctx.desktop_service
+                .keyframe_request(session_id, last_good_seq);
         }
         Frame::DesktopMonitorsRequest { request_id, .. } => {
             // Display layout is part of screen sharing: a
@@ -2505,7 +2610,11 @@ async fn handle_operator_frame(frame: Frame, sink: &FrameSink, ctx: &OperatorCtx
                     },
                 )
                 .await;
-            } else if let Err(message) = ctx.desktop_service.monitors_with_sink(request_id, sink.clone()).await {
+            } else if let Err(message) = ctx
+                .desktop_service
+                .monitors_with_sink(request_id, sink.clone())
+                .await
+            {
                 send_ctrl_best_effort(
                     sink,
                     Frame::DesktopMonitors {
@@ -2518,7 +2627,10 @@ async fn handle_operator_frame(frame: Frame, sink: &FrameSink, ctx: &OperatorCtx
                 .await;
             }
         }
-        Frame::DesktopSelectMonitor { session_id, monitor } => {
+        Frame::DesktopSelectMonitor {
+            session_id,
+            monitor,
+        } => {
             if ctx.desktop.is_none() {
                 tracing::info!(
                     "display selection for session {} ignored: sharing not enabled",
@@ -2552,7 +2664,11 @@ async fn handle_operator_frame(frame: Frame, sink: &FrameSink, ctx: &OperatorCtx
                 )
                 .await;
             } else if enabled {
-                if let Err(message) = ctx.desktop_service.clipboard_enable_with_sink(session_id, sink.clone()).await {
+                if let Err(message) = ctx
+                    .desktop_service
+                    .clipboard_enable_with_sink(session_id, sink.clone())
+                    .await
+                {
                     send_ctrl_best_effort(
                         sink,
                         Frame::ClipboardSyncState {
@@ -2585,7 +2701,6 @@ async fn handle_operator_frame(frame: Frame, sink: &FrameSink, ctx: &OperatorCtx
     }
     true
 }
-
 
 // ---------------------------------------------------------------------------
 // P2P direct links (client side). An offer arrives over the relay
@@ -2620,14 +2735,11 @@ fn operator_frame_id(frame: &Frame) -> Option<(u8, u32)> {
         | Frame::DesktopStop { session_id }
         | Frame::DesktopInput { session_id, .. }
         | Frame::DesktopKeyframeRequest { session_id, .. }
-        | Frame::DesktopSelectMonitor { session_id, .. } => {
-            Some((ID_KIND_DESKTOP, *session_id))
+        | Frame::DesktopSelectMonitor { session_id, .. } => Some((ID_KIND_DESKTOP, *session_id)),
+        Frame::DesktopMonitorsRequest { request_id, .. } => Some((ID_KIND_MONITORS, *request_id)),
+        Frame::ClipboardSyncState { session_id, .. } | Frame::ClipboardSet { session_id, .. } => {
+            Some((ID_KIND_CLIPBOARD, *session_id))
         }
-        Frame::DesktopMonitorsRequest { request_id, .. } => {
-            Some((ID_KIND_MONITORS, *request_id))
-        }
-        Frame::ClipboardSyncState { session_id, .. }
-        | Frame::ClipboardSet { session_id, .. } => Some((ID_KIND_CLIPBOARD, *session_id)),
         _ => None,
     }
 }
@@ -2672,37 +2784,25 @@ fn reply_frame_id(frame: &Frame) -> Option<(u8, u32, bool)> {
         Frame::ShellOutput { session_id, .. } => Some((ID_KIND_SHELL, *session_id, false)),
         Frame::ShellExit { session_id, .. } => Some((ID_KIND_SHELL, *session_id, true)),
         Frame::FileListResult { request_id, .. } => Some((ID_KIND_FILE, *request_id, true)),
-        Frame::FileGetMeta {
-            request_id, ok, ..
-        } => Some((ID_KIND_FILE, *request_id, !*ok)),
+        Frame::FileGetMeta { request_id, ok, .. } => Some((ID_KIND_FILE, *request_id, !*ok)),
         Frame::FileData { request_id, .. } => Some((ID_KIND_FILE, *request_id, false)),
         Frame::FileDataEnd { request_id } => Some((ID_KIND_FILE, *request_id, true)),
-        Frame::FilePutAck {
-            request_id, ok, ..
-        } => Some((ID_KIND_FILE, *request_id, !*ok)),
+        Frame::FilePutAck { request_id, ok, .. } => Some((ID_KIND_FILE, *request_id, !*ok)),
         Frame::FileResult { request_id, .. } => Some((ID_KIND_FILE, *request_id, true)),
-        Frame::DesktopStartAck {
-            session_id, ok, ..
-        } => Some((ID_KIND_DESKTOP, *session_id, !*ok)),
+        Frame::DesktopStartAck { session_id, ok, .. } => Some((ID_KIND_DESKTOP, *session_id, !*ok)),
         Frame::DesktopFrame { session_id, .. } => Some((ID_KIND_DESKTOP, *session_id, false)),
         Frame::DesktopStop { session_id } => Some((ID_KIND_DESKTOP, *session_id, true)),
         Frame::DesktopSelectMonitorAck { session_id, .. } => {
             Some((ID_KIND_DESKTOP, *session_id, false))
         }
-        Frame::DesktopCursor { session_id, .. } => {
-            Some((ID_KIND_DESKTOP, *session_id, false))
-        }
-        Frame::DesktopMonitors { request_id, .. } => {
-            Some((ID_KIND_MONITORS, *request_id, true))
-        }
+        Frame::DesktopCursor { session_id, .. } => Some((ID_KIND_DESKTOP, *session_id, false)),
+        Frame::DesktopMonitors { request_id, .. } => Some((ID_KIND_MONITORS, *request_id, true)),
         Frame::ClipboardSyncState {
             session_id,
             enabled,
             ..
         } => Some((ID_KIND_CLIPBOARD, *session_id, !*enabled)),
-        Frame::ClipboardSet { session_id, .. } => {
-            Some((ID_KIND_CLIPBOARD, *session_id, false))
-        }
+        Frame::ClipboardSet { session_id, .. } => Some((ID_KIND_CLIPBOARD, *session_id, false)),
         _ => None,
     }
 }
@@ -2899,7 +2999,12 @@ async fn run_p2p_link(
             .map_err(|e| format!("p2p key generation failed: {}", e))?;
         let my_public = ephemeral.public_key();
         let keys = ephemeral
-            .derive(&peer_public_key, &token, &session_id, crate::p2p::Role::Client)
+            .derive(
+                &peer_public_key,
+                &token,
+                &session_id,
+                crate::p2p::Role::Client,
+            )
             .map_err(|e| format!("p2p key agreement failed: {}", e))?;
         Ok::<_, String>((local_port, my_candidates, my_public, keys))
     }
@@ -3026,11 +3131,14 @@ async fn run_p2p_link(
         let mut shell_tasks = ctx.shell_tasks.lock().unwrap();
         let ids: Vec<u32> = shell_tasks
             .iter()
-            .filter(|(_, (owner, _))| *owner == direct_sink_id)
+            .filter(|(_, e)| e.owner_sink == direct_sink_id)
             .map(|(id, _)| *id)
             .collect();
+        // An entry whose abort handle is not filled in yet is
+        // mid-spawn on another task; removing it here makes
+        // the spawner abort the run instead of registering it.
         ids.into_iter()
-            .filter_map(|id| shell_tasks.remove(&id).map(|(_, abort)| abort))
+            .filter_map(|id| shell_tasks.remove(&id).and_then(|e| e.abort))
             .collect()
     };
     for abort in owned_shells {
@@ -3601,8 +3709,62 @@ async fn kill_tree(child: &mut tokio::process::Child) {
     let _ = timeout(Duration::from_secs(5), child.wait()).await;
 }
 
+/// Kills the child's whole process tree if the shell task is
+/// dropped (aborted) before the child exits — link teardown
+/// and session teardown abort shell tasks, and neither
+/// `kill_on_drop` (child only) nor a dropped future runs the
+/// async `kill_tree`. Disarmed once the child has exited or
+/// been tree-killed, so a deliberately daemonised grandchild
+/// of a finished command is left alone.
+struct ChildTreeGuard {
+    pid: Option<u32>,
+    armed: bool,
+}
+
+impl ChildTreeGuard {
+    fn new(child: &tokio::process::Child) -> ChildTreeGuard {
+        ChildTreeGuard {
+            pid: child.id(),
+            armed: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for ChildTreeGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let Some(pid) = self.pid else { return };
+        #[cfg(unix)]
+        {
+            extern "C" {
+                fn killpg(pgrp: i32, sig: i32) -> i32;
+            }
+            unsafe {
+                killpg(pid as i32, 9);
+            }
+        }
+        #[cfg(windows)]
+        {
+            let _ = std::process::Command::new("taskkill")
+                .args(["/T", "/F", "/PID", &pid.to_string()])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn();
+        }
+        #[cfg(not(any(unix, windows)))]
+        let _ = pid;
+    }
+}
+
 /// Run one shell command and stream its output back, then report the
 /// exit code. The command text is never logged (audit H7).
+#[allow(clippy::too_many_arguments)]
 async fn run_shell(
     sink: FrameSink,
     session_id: u32,
@@ -3611,13 +3773,23 @@ async fn run_shell(
     timeout_secs: u32,
     file_root: PathBuf,
     _permit: tokio::sync::OwnedSemaphorePermit,
+    tasks: Arc<TaskSet>,
 ) {
     let timeout_dur = clamp_shell_timeout(timeout_secs);
-    let (code, message) =
-        match run_shell_inner(&sink, session_id, &shell, &command, timeout_dur, &file_root).await {
-            Ok(code) => (code, String::new()),
-            Err((code, message)) => (code, message),
-        };
+    let (code, message) = match run_shell_inner(
+        &sink,
+        session_id,
+        &shell,
+        &command,
+        timeout_dur,
+        &file_root,
+        &tasks,
+    )
+    .await
+    {
+        Ok(code) => (code, String::new()),
+        Err((code, message)) => (code, message),
+    };
     tracing::info!(
         "shell run finished (session {}): code={} {}",
         session_id,
@@ -3665,25 +3837,38 @@ async fn run_shell_inner(
     command: &str,
     timeout_dur: Duration,
     file_root: &Path,
+    tasks: &Arc<TaskSet>,
 ) -> Result<i32, (i32, String)> {
     let mut cmd = build_shell_command(shell, command).map_err(|e| (-1, format!("{}", e)))?;
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .current_dir(file_root);
+        .current_dir(file_root)
+        // Aborting the shell task (link/session teardown) must
+        // kill the child, not orphan it; the tree guard below
+        // extends that to grandchildren.
+        .kill_on_drop(true);
     let mut child = cmd
         .spawn()
         .map_err(|e| (-1, format!("cannot start shell: {}", e)))?;
+    let mut tree_guard = ChildTreeGuard::new(&child);
     let stdout = child.stdout.take().expect("stdout piped");
     let stderr = child.stderr.take().expect("stderr piped");
 
     // Reader tasks push (stream, chunk) into one bounded channel:
     // 1 = stdout, 2 = stderr. When both pipes hit EOF the channel
     // closes. Bounded, so a fast command pauses on the pipe instead
-    // of filling memory (audit C1).
+    // of filling memory (audit C1). The pumps belong to the
+    // session task set, so teardown aborts them with everything
+    // else instead of leaving them holding pipes/sink clones.
     let (out_tx, mut out_rx) = mpsc::channel::<(u8, Vec<u8>)>(32);
-    tokio::spawn(pump_pipe(1, stdout, out_tx.clone()));
-    tokio::spawn(pump_pipe(2, stderr, out_tx));
+    let pump_out = tasks.spawn(pump_pipe(1, stdout, out_tx.clone()));
+    let pump_err = tasks.spawn(pump_pipe(2, stderr, out_tx));
+    if pump_out.is_none() || pump_err.is_none() {
+        kill_tree(&mut child).await;
+        tree_guard.disarm();
+        return Err((-1, "client is shutting down".to_string()));
+    }
 
     let deadline = sleep(timeout_dur);
     tokio::pin!(deadline);
@@ -3706,11 +3891,15 @@ async fn run_shell_inner(
         tokio::select! {
             _ = &mut deadline => {
                 kill_tree(&mut child).await;
+                tree_guard.disarm();
                 return Err((-1, format!("command timed out after {}s", timeout_dur.as_secs())));
             }
             status = child.wait(), if exit_code.is_none() => {
                 match status {
                     Ok(s) => {
+                        // Child exited on its own: a daemonised
+                        // grandchild is no longer ours to kill.
+                        tree_guard.disarm();
                         exit_code = Some(s.code().unwrap_or(-1));
                         grace = Some(Box::pin(sleep(Duration::from_secs(2))));
                     }
@@ -3729,6 +3918,7 @@ async fn run_shell_inner(
                         total += data.len() as u64;
                         if total > SHELL_OUTPUT_CAP {
                             kill_tree(&mut child).await;
+                            tree_guard.disarm();
                             return Err((-1, format!(
                                 "output exceeded {} bytes; command killed",
                                 SHELL_OUTPUT_CAP
@@ -3745,6 +3935,7 @@ async fn run_shell_inner(
             res = sink.send_data(frame_to_send), if pending.is_some() => {
                 if res.is_err() {
                     kill_tree(&mut child).await;
+                    tree_guard.disarm();
                     return Err((-1, "operator disconnected".to_string()));
                 }
                 pending = None;
@@ -4092,7 +4283,10 @@ async fn finish_upload(mut state: UploadState) -> Result<String> {
         let _ = fs::remove_file(&state.temp_path).await;
         anyhow::bail!("sha256 mismatch: transfer corrupted");
     }
-    if let Err(e) = fs::rename(&state.temp_path, &state.final_path).await {
+    // rename_replace, not plain rename: on Windows rename
+    // refuses to overwrite, so uploading over an existing
+    // file failed there after a fully verified transfer.
+    if let Err(e) = crate::operator::rename_replace(&state.temp_path, &state.final_path).await {
         let _ = fs::remove_file(&state.temp_path).await;
         anyhow::bail!("cannot move upload into place: {}", e);
     }
@@ -4340,5 +4534,98 @@ mod tests {
         let s = random_suffix();
         assert_eq!(s.len(), 16);
         assert!(s.chars().all(|c| c.is_ascii_hexdigit()));
+    }
+
+    #[tokio::test]
+    async fn upload_finish_overwrites_existing_file() {
+        // Uploading over an existing file must replace it
+        // (plain rename refuses this on Windows; finish_upload
+        // goes through rename_replace).
+        let root = std::env::temp_dir().join(format!("yq-upload-{}", random_suffix()));
+        fs::create_dir_all(&root).await.unwrap();
+        let root = root.canonicalize().unwrap();
+        fs::write(root.join("file.txt"), b"old contents")
+            .await
+            .unwrap();
+        let data = b"new contents";
+        let mut hasher = Sha256::new();
+        hasher.update(data);
+        let mut hash = [0u8; 32];
+        hash.copy_from_slice(hasher.finalize().as_slice());
+        let mut state = prepare_upload(&root, "file.txt", data.len() as u64, &hash)
+            .await
+            .unwrap();
+        state.file.write_all(data).await.unwrap();
+        state.hasher.update(data);
+        state.received = data.len() as u64;
+        finish_upload(state).await.unwrap();
+        assert_eq!(
+            fs::read(root.join("file.txt")).await.unwrap(),
+            b"new contents"
+        );
+        let _ = fs::remove_dir_all(&root).await;
+    }
+
+    /// A shell run is registered (owner + abort handle) while
+    /// it runs, a duplicate session id is refused without
+    /// disturbing it, and aborting the registered handle
+    /// kills the whole process tree — the command's delayed
+    /// side effect must never happen.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn shell_run_registered_and_abort_kills_tree() {
+        let root = std::env::temp_dir().join(format!("yq-shell-{}", random_suffix()));
+        fs::create_dir_all(&root).await.unwrap();
+        let root = root.canonicalize().unwrap();
+        let marker = root.join("marker");
+        let (sink, _writer) = spawn_writer(tokio::io::sink());
+        let ctx = OperatorCtx {
+            enable_shell: true,
+            enable_files: false,
+            clipboard_sync: false,
+            desktop: None,
+            file_root: root.clone(),
+            uploads: Arc::new(Mutex::new(HashMap::new())),
+            shell_sem: Arc::new(Semaphore::new(MAX_SHELL_RUNS)),
+            transfer_sem: Arc::new(Semaphore::new(MAX_TRANSFERS)),
+            list_sem: Arc::new(Semaphore::new(MAX_LISTS)),
+            desktop_service: Arc::new(DesktopService::new(sink.clone())),
+            tasks: TaskSet::new(),
+            shell_tasks: Arc::new(Mutex::new(HashMap::new())),
+        };
+        let frame = |command: String| Frame::ShellRun {
+            session_id: 9,
+            client_id: 0,
+            shell: "sh".to_string(),
+            command,
+            timeout_secs: 30,
+        };
+        assert!(
+            handle_operator_frame(
+                frame(format!("sleep 1; touch {}", marker.display())),
+                &sink,
+                &ctx
+            )
+            .await
+        );
+        // Registered with this sink as owner and a live abort.
+        let abort = {
+            let shell_tasks = ctx.shell_tasks.lock().unwrap();
+            let entry = shell_tasks.get(&9).expect("shell run registered");
+            assert_eq!(entry.owner_sink, sink.id());
+            entry.abort.clone().expect("abort handle filled in")
+        };
+        // Duplicate id refused; original registration intact.
+        assert!(handle_operator_frame(frame("echo dup".to_string()), &sink, &ctx).await);
+        {
+            let shell_tasks = ctx.shell_tasks.lock().unwrap();
+            assert_eq!(shell_tasks.len(), 1);
+        }
+        abort.abort();
+        // Well past the sleep: the tree was killed, no marker.
+        tokio::time::sleep(Duration::from_millis(1600)).await;
+        assert!(!marker.exists(), "aborted shell tree still ran");
+        ctx.tasks.teardown().await;
+        let _ = fs::remove_dir_all(&root).await;
     }
 }

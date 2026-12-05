@@ -301,13 +301,17 @@ impl Adaptive {
     }
 
     /// Effective (fps, quality, scale) at the current level for
-    /// a session configured with `cfg` caps.
+    /// a session configured with `cfg` caps. The rung floors
+    /// (5/3/2 fps) are themselves capped by `cfg.fps`: `cfg` is
+    /// already `min(owner, operator)`, so a degraded rung must
+    /// never run *faster* than the owner allowed — with an owner
+    /// cap of 2 fps, level 1 used to jump to 5.
     pub fn params(&self, cfg: &DesktopConfig) -> (u8, u8, u8) {
         match self.level {
             0 => (cfg.fps, cfg.quality, 1),
-            1 => ((cfg.fps / 2).max(5), cfg.quality.min(20), 1),
-            2 => ((cfg.fps / 4).max(3), cfg.quality.min(15), 2),
-            _ => ((cfg.fps / 8).max(2), cfg.quality.min(10), 2),
+            1 => ((cfg.fps / 2).max(5).min(cfg.fps), cfg.quality.min(20), 1),
+            2 => ((cfg.fps / 4).max(3).min(cfg.fps), cfg.quality.min(15), 2),
+            _ => ((cfg.fps / 8).max(2).min(cfg.fps), cfg.quality.min(10), 2),
         }
     }
 }
@@ -345,19 +349,12 @@ pub fn downscale_half(rgb: &[u8], width: u16, height: u16) -> (Vec<u8>, u16, u16
 /// position: frame coordinates relative to the canvas origin,
 /// divided by the adaptive scale; `visible` false when the
 /// pointer is outside the canvas being shown (another display).
-pub fn cursor_frame(
-    session_id: u32,
-    geometry: &ViewGeometry,
-    scale: u8,
-    pos: (i32, i32),
-) -> Frame {
+pub fn cursor_frame(session_id: u32, geometry: &ViewGeometry, scale: u8, pos: (i32, i32)) -> Frame {
     let scale = scale.max(1) as i32;
     let x = (pos.0 - geometry.origin_x) / scale;
     let y = (pos.1 - geometry.origin_y) / scale;
-    let visible = x >= 0
-        && y >= 0
-        && x < geometry.width as i32 / scale
-        && y < geometry.height as i32 / scale;
+    let visible =
+        x >= 0 && y >= 0 && x < geometry.width as i32 / scale && y < geometry.height as i32 / scale;
     Frame::DesktopCursor {
         session_id,
         x: x.clamp(0, u16::MAX as i32) as u16,
@@ -392,6 +389,41 @@ pub fn apply_adaptive(
         scale
     );
     scale
+}
+
+/// Oversize-frame pressure: an encoded frame past the wire cap
+/// is skipped by the capture loops, but skipping alone never
+/// shrinks the next frame — a large canvas at full quality
+/// would skip every frame forever and the session would look
+/// frozen. Treat it as an adaptive pressure signal instead:
+/// step the level up (lower quality, then half resolution),
+/// reapply parameters, and force a keyframe next frame, so
+/// the session degrades until frames fit. Returns true when
+/// `encoded_len` is oversize (the caller must skip the frame
+/// and not commit the diff reference).
+#[allow(clippy::too_many_arguments)]
+pub fn note_encoded_frame_size(
+    adaptive: &mut Adaptive,
+    cfg: &DesktopConfig,
+    pacer: &mut FramePacer,
+    encoder: &mut FrameEncoder,
+    view: &Arc<Mutex<SessionView>>,
+    session_id: u32,
+    encoded_len: usize,
+    adapt_scale: &mut u8,
+    adapt_keyframe: &mut bool,
+) -> bool {
+    if encoded_len <= crate::protocol::MAX_FRAME_SIZE {
+        return false;
+    }
+    if adaptive.pressure() {
+        *adapt_scale = apply_adaptive(adaptive, cfg, pacer, encoder, view, session_id);
+    }
+    // Even at the top rung the next frame is a keyframe: the
+    // skipped frame may have been the reference the operator
+    // was waiting on.
+    *adapt_keyframe = true;
+    true
 }
 
 /// Negotiate the effective desktop format for one session.
@@ -743,9 +775,10 @@ impl FrameEncoder {
     /// encoder effort (and JPEG quality) changes.
     pub fn set_quality(&mut self, quality: u8) {
         self.cfg.quality = quality.clamp(1, 100);
-        self.diff.set_level(crate::diff::CompressionLevel::from_quality(
-            self.cfg.quality,
-        ));
+        self.diff
+            .set_level(crate::diff::CompressionLevel::from_quality(
+                self.cfg.quality,
+            ));
     }
 
     /// Mark a diff frame as queued: its pixels become the
@@ -1106,6 +1139,19 @@ pub fn keysym_to_vk(keysym: u32) -> Option<u16> {
         0xffe9 | 0xffea => Some(0x12),
         0xffe5 => Some(0x14),
         0xffbe..=0xffc9 => Some(0x70 + (keysym as u16 - 0xffbe)),
+        // Punctuation (US layout OEM keys); shifted variants share the
+        // same VK, the sender supplies Shift separately.
+        0x2d | 0x5f => Some(0xbd), // - _
+        0x3d | 0x2b => Some(0xbb), // = +
+        0x5b | 0x7b => Some(0xdb), // [ {
+        0x5d | 0x7d => Some(0xdd), // ] }
+        0x5c | 0x7c => Some(0xdc), // \ |
+        0x3b | 0x3a => Some(0xba), // ; :
+        0x27 | 0x22 => Some(0xde), // ' "
+        0x2c | 0x3c => Some(0xbc), // , <
+        0x2e | 0x3e => Some(0xbe), // . >
+        0x2f | 0x3f => Some(0xbf), // / ?
+        0x60 | 0x7e => Some(0xc0), // ` ~
         _ => None,
     }
 }
@@ -1561,7 +1607,12 @@ mod platform {
             for y in 0..h {
                 let row = &img.data[y * img.bytes_per_line..y * img.bytes_per_line + w * 4];
                 let out = &mut rgb[y * w * 3..(y + 1) * w * 3];
-                for (src, dst) in row.as_chunks::<4>().0.iter().zip(out.as_chunks_mut::<3>().0) {
+                for (src, dst) in row
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .zip(out.as_chunks_mut::<3>().0)
+                {
                     dst[0] = src[2];
                     dst[1] = src[1];
                     dst[2] = src[0];
@@ -1897,7 +1948,12 @@ mod platform {
             }
             if adaptive.tick() {
                 adapt_scale = super::apply_adaptive(
-                    &adaptive, &cfg, &mut pacer, &mut encoder, &view, session_id,
+                    &adaptive,
+                    &cfg,
+                    &mut pacer,
+                    &mut encoder,
+                    &view,
+                    session_id,
                 );
                 adapt_keyframe = true;
             }
@@ -2063,11 +2119,15 @@ mod platform {
             let kf_requested = keyframe.swap(false, std::sync::atomic::Ordering::SeqCst);
             if kf_requested && !geometry_changed && adaptive.pressure() {
                 adapt_scale = super::apply_adaptive(
-                    &adaptive, &cfg, &mut pacer, &mut encoder, &view, session_id,
+                    &adaptive,
+                    &cfg,
+                    &mut pacer,
+                    &mut encoder,
+                    &view,
+                    session_id,
                 );
             }
-            let force_keyframe =
-                kf_requested || geometry_changed || fell_back || adapt_keyframe;
+            let force_keyframe = kf_requested || geometry_changed || fell_back || adapt_keyframe;
             adapt_keyframe = false;
             let (rgb, frame_w, frame_h) = if adapt_scale == 2 {
                 super::downscale_half(&rgb, raw.width as u16, raw.height as u16)
@@ -2075,41 +2135,55 @@ mod platform {
                 (rgb, raw.width as u16, raw.height as u16)
             };
             let encode_started = std::time::Instant::now();
-            let (encoded, commit) = match encoder.encode(
-                seq,
-                frame_w,
-                frame_h,
-                &rgb,
-                force_keyframe,
+            let (encoded, commit) =
+                match encoder.encode(seq, frame_w, frame_h, &rgb, force_keyframe) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        tracing::info!(
+                            "desktop session {}: encode failed: {}; stopping",
+                            session_id,
+                            e
+                        );
+                        break;
+                    }
+                };
+            if super::note_encoded_frame_size(
+                &mut adaptive,
+                &cfg,
+                &mut pacer,
+                &mut encoder,
+                &view,
+                session_id,
+                encoded.len(),
+                &mut adapt_scale,
+                &mut adapt_keyframe,
             ) {
-                Ok(v) => v,
-                Err(e) => {
-                    tracing::info!(
-                        "desktop session {}: encode failed: {}; stopping",
-                        session_id,
-                        e
-                    );
-                    break;
-                }
-            };
-            if encoded.len() > crate::protocol::MAX_FRAME_SIZE {
                 // A full PNG (or a lossless diff keyframe) of a
                 // large canvas can pass the 16 MiB frame cap; skip
                 // it rather than breaking the channel. The diff
                 // reference is not advanced, so the next delta
-                // still builds on the last queued frame.
+                // still builds on the last queued frame — and the
+                // oversize frame is an adaptive pressure signal,
+                // so quality/resolution step down until frames
+                // fit instead of skipping forever.
                 tracing::info!(
-                    "desktop session {}: frame {} too large ({} bytes); skipped",
+                    "desktop session {}: frame {} too large ({} bytes); skipped, adaptive level {}",
                     session_id,
                     seq,
-                    encoded.len()
+                    encoded.len(),
+                    adaptive.level()
                 );
                 seq = seq.wrapping_add(1);
                 continue;
             }
             if encode_started.elapsed() > cfg.frame_interval() * 3 / 2 && adaptive.pressure() {
                 adapt_scale = super::apply_adaptive(
-                    &adaptive, &cfg, &mut pacer, &mut encoder, &view, session_id,
+                    &adaptive,
+                    &cfg,
+                    &mut pacer,
+                    &mut encoder,
+                    &view,
+                    session_id,
                 );
                 adapt_keyframe = true;
             }
@@ -2132,7 +2206,12 @@ mod platform {
                 Err(std::sync::mpsc::TrySendError::Full(_)) => {
                     if adaptive.pressure() {
                         adapt_scale = super::apply_adaptive(
-                            &adaptive, &cfg, &mut pacer, &mut encoder, &view, session_id,
+                            &adaptive,
+                            &cfg,
+                            &mut pacer,
+                            &mut encoder,
+                            &view,
+                            session_id,
                         );
                         adapt_keyframe = true;
                     }
@@ -2151,14 +2230,16 @@ mod platform {
                         &mut mask,
                     )
                 };
-                if ok != 0 { Some((rx, ry)) } else { None }
+                if ok != 0 {
+                    Some((rx, ry))
+                } else {
+                    None
+                }
             };
             if let Some(pos) = cursor_pos {
                 let frame = super::cursor_frame(session_id, &geometry, adapt_scale, pos);
                 if let Frame::DesktopCursor { x, y, visible, .. } = frame {
-                    if last_cursor != Some((x, y, visible))
-                        && tx.try_send(frame).is_ok()
-                    {
+                    if last_cursor != Some((x, y, visible)) && tx.try_send(frame).is_ok() {
                         last_cursor = Some((x, y, visible));
                     }
                 }
@@ -2692,7 +2773,12 @@ mod platform {
             for y in 0..height as usize {
                 let row = &bgr[y * stride..y * stride + width as usize * 3];
                 let out = &mut rgb[y * width as usize * 3..(y + 1) * width as usize * 3];
-                for (src, dst) in row.as_chunks::<3>().0.iter().zip(out.as_chunks_mut::<3>().0) {
+                for (src, dst) in row
+                    .as_chunks::<3>()
+                    .0
+                    .iter()
+                    .zip(out.as_chunks_mut::<3>().0)
+                {
                     dst[0] = src[2];
                     dst[1] = src[1];
                     dst[2] = src[0];
@@ -2795,7 +2881,12 @@ mod platform {
             }
             if adaptive.tick() {
                 adapt_scale = super::apply_adaptive(
-                    &adaptive, &cfg, &mut pacer, &mut encoder, &view, session_id,
+                    &adaptive,
+                    &cfg,
+                    &mut pacer,
+                    &mut encoder,
+                    &view,
+                    session_id,
                 );
                 adapt_keyframe = true;
             }
@@ -2871,11 +2962,15 @@ mod platform {
             let kf_requested = keyframe.swap(false, std::sync::atomic::Ordering::SeqCst);
             if kf_requested && !geometry_changed && adaptive.pressure() {
                 adapt_scale = super::apply_adaptive(
-                    &adaptive, &cfg, &mut pacer, &mut encoder, &view, session_id,
+                    &adaptive,
+                    &cfg,
+                    &mut pacer,
+                    &mut encoder,
+                    &view,
+                    session_id,
                 );
             }
-            let force_keyframe =
-                kf_requested || geometry_changed || fell_back || adapt_keyframe;
+            let force_keyframe = kf_requested || geometry_changed || fell_back || adapt_keyframe;
             adapt_keyframe = false;
             let (rgb, w, h) = if adapt_scale == 2 {
                 super::downscale_half(&rgb, w, h)
@@ -2894,14 +2989,27 @@ mod platform {
                     break;
                 }
             };
-            if encoded.len() > crate::protocol::MAX_FRAME_SIZE {
+            if super::note_encoded_frame_size(
+                &mut adaptive,
+                &cfg,
+                &mut pacer,
+                &mut encoder,
+                &view,
+                session_id,
+                encoded.len(),
+                &mut adapt_scale,
+                &mut adapt_keyframe,
+            ) {
                 // See the Linux loop: skip, do not commit the
-                // diff reference, keep the channel alive.
+                // diff reference, keep the channel alive, and
+                // step adaptive quality/resolution down so the
+                // next frames fit.
                 tracing::info!(
-                    "desktop session {}: frame {} too large ({} bytes); skipped",
+                    "desktop session {}: frame {} too large ({} bytes); skipped, adaptive level {}",
                     session_id,
                     seq,
-                    encoded.len()
+                    encoded.len(),
+                    adaptive.level()
                 );
                 seq = seq.wrapping_add(1);
                 continue;
@@ -2916,7 +3024,12 @@ mod platform {
             };
             if encode_started.elapsed() > cfg.frame_interval() * 3 / 2 && adaptive.pressure() {
                 adapt_scale = super::apply_adaptive(
-                    &adaptive, &cfg, &mut pacer, &mut encoder, &view, session_id,
+                    &adaptive,
+                    &cfg,
+                    &mut pacer,
+                    &mut encoder,
+                    &view,
+                    session_id,
                 );
                 adapt_keyframe = true;
             }
@@ -2926,7 +3039,12 @@ mod platform {
                 Err(std::sync::mpsc::TrySendError::Full(_)) => {
                     if adaptive.pressure() {
                         adapt_scale = super::apply_adaptive(
-                            &adaptive, &cfg, &mut pacer, &mut encoder, &view, session_id,
+                            &adaptive,
+                            &cfg,
+                            &mut pacer,
+                            &mut encoder,
+                            &view,
+                            session_id,
                         );
                         adapt_keyframe = true;
                     }
@@ -3237,6 +3355,10 @@ struct SessionEntry {
     /// P2P direct link's sink when the operator came direct.
     sink: FrameSink,
     generation: u64,
+    /// Which helper incarnation runs this session. A reader
+    /// task from an older, replaced helper must never end (or
+    /// feed frames into) sessions belonging to the new helper.
+    helper_generation: u64,
     size: Arc<Mutex<Option<(u16, u16)>>>,
     queue: Arc<InputQueue>,
     forwarder: tokio::task::AbortHandle,
@@ -3247,6 +3369,10 @@ struct SessionEntry {
 }
 
 struct HelperHandle {
+    /// Incarnation number, unique per spawned helper. The
+    /// reader task carries its generation and may only clean
+    /// up state tagged with it (see `take_helper_generation`).
+    generation: u64,
     cmd_tx: mpsc::Sender<Frame>,
     child: Arc<Mutex<Option<tokio::process::Child>>>,
 }
@@ -3254,16 +3380,19 @@ struct HelperHandle {
 struct ServiceInner {
     sessions: HashMap<u32, SessionEntry>,
     helper: Option<HelperHandle>,
+    next_helper_generation: u64,
     closing: bool,
     /// Live clipboard sync sessions (wire ids). Independent of
     /// desktop sessions: clipboard sync works with or without
     /// screen sharing, but shares the helper process so X11
     /// clipboard access is isolated the same way (audit H6).
-    /// session id -> reply sink (relay or direct link).
-    clipboard_sessions: HashMap<u32, FrameSink>,
+    /// session id -> (helper generation, reply sink); the
+    /// generation is 0 for the in-process injected backend,
+    /// which no helper reader may ever end.
+    clipboard_sessions: HashMap<u32, (u64, FrameSink)>,
     /// Display-list requests waiting on the helper, by request
-    /// id, with the reply sink for each.
-    monitor_requests: HashMap<u32, FrameSink>,
+    /// id: (helper generation, reply sink) for each.
+    monitor_requests: HashMap<u32, (u64, FrameSink)>,
 }
 
 /// Desktop sessions for one control connection, backed by a helper
@@ -3296,6 +3425,7 @@ impl DesktopService {
             inner: Arc::new(Mutex::new(ServiceInner {
                 sessions: HashMap::new(),
                 helper: None,
+                next_helper_generation: 1,
                 closing: false,
                 clipboard_sessions: HashMap::new(),
                 monitor_requests: HashMap::new(),
@@ -3332,7 +3462,7 @@ impl DesktopService {
         let generation = self.next_generation.fetch_add(1, Ordering::SeqCst);
         let queue = Arc::new(InputQueue::new());
         let size: Arc<Mutex<Option<(u16, u16)>>> = Arc::new(Mutex::new(None));
-        let cmd_tx = {
+        let (cmd_tx, helper_generation) = {
             let mut inner = self.inner.lock().unwrap();
             if inner.closing {
                 return Err("desktop service is shutting down".to_string());
@@ -3346,7 +3476,7 @@ impl DesktopService {
                     MAX_DESKTOP_SESSIONS
                 ));
             }
-            let cmd_tx = self.ensure_helper(&mut inner)?;
+            let (cmd_tx, helper_generation) = self.ensure_helper(&mut inner)?;
             // Serial input forwarder for this session (audit M4):
             // one task, queue order, generation checked at send.
             let fwd = tokio::spawn(input_forwarder(
@@ -3361,6 +3491,7 @@ impl DesktopService {
                 SessionEntry {
                     sink: sink.clone(),
                     generation,
+                    helper_generation,
                     size,
                     queue,
                     forwarder: fwd.abort_handle(),
@@ -3369,7 +3500,7 @@ impl DesktopService {
                     last_keyframe_request: None,
                 },
             );
-            cmd_tx
+            (cmd_tx, helper_generation)
         };
         let start = Frame::DesktopStart {
             session_id,
@@ -3405,10 +3536,18 @@ impl DesktopService {
                             e.queue.close();
                             e.forwarder.abort();
                         }
-                        // Kill the helper; its reader task ends the
-                        // remaining sessions cleanly.
-                        if let Some(helper) = inner.helper.take() {
-                            kill_child(&helper.child);
+                        // Kill the helper this session started on;
+                        // its reader task ends the remaining
+                        // sessions of that generation cleanly. If
+                        // a newer helper has already replaced it,
+                        // the new helper is not ours to kill.
+                        if matches!(
+                            inner.helper.as_ref(),
+                            Some(h) if h.generation == helper_generation
+                        ) {
+                            if let Some(helper) = inner.helper.take() {
+                                kill_child(&helper.child);
+                            }
                         }
                         true
                     }
@@ -3529,8 +3668,10 @@ impl DesktopService {
             if inner.monitor_requests.len() >= MAX_DESKTOP_SESSIONS {
                 return Err("too many display-list requests in flight".to_string());
             }
-            let cmd_tx = self.ensure_helper(&mut inner)?;
-            inner.monitor_requests.insert(request_id, sink);
+            let (cmd_tx, helper_generation) = self.ensure_helper(&mut inner)?;
+            inner
+                .monitor_requests
+                .insert(request_id, (helper_generation, sink));
             cmd_tx
         };
         let frame = Frame::DesktopMonitorsRequest {
@@ -3612,7 +3753,11 @@ impl DesktopService {
                     return Err("desktop service is shutting down".to_string());
                 }
                 let first = inner.clipboard_sessions.is_empty();
-                inner.clipboard_sessions.insert(session_id, sink.clone());
+                // Generation 0: in-process backend, no helper
+                // reader may end this session.
+                inner
+                    .clipboard_sessions
+                    .insert(session_id, (0, sink.clone()));
                 first
             };
             if first {
@@ -3648,8 +3793,10 @@ impl DesktopService {
             if inner.closing {
                 return Err("desktop service is shutting down".to_string());
             }
-            let cmd_tx = self.ensure_helper(&mut inner)?;
-            inner.clipboard_sessions.insert(session_id, sink);
+            let (cmd_tx, helper_generation) = self.ensure_helper(&mut inner)?;
+            inner
+                .clipboard_sessions
+                .insert(session_id, (helper_generation, sink));
             cmd_tx
         };
         let frame = Frame::ClipboardSyncState {
@@ -3722,7 +3869,7 @@ impl DesktopService {
             .unwrap()
             .clipboard_sessions
             .get(&session_id)
-            .cloned();
+            .map(|(_, sink)| sink.clone());
         let live = session_sink.is_some();
         if !live {
             tracing::info!(
@@ -3791,7 +3938,7 @@ impl DesktopService {
                 .unwrap()
                 .clipboard_sessions
                 .iter()
-                .map(|(id, sink)| (*id, sink.clone()))
+                .map(|(id, (_, sink))| (*id, sink.clone()))
                 .collect()
         };
         let sessions_notice = sessions.clone();
@@ -3888,7 +4035,7 @@ impl DesktopService {
                 inner
                     .clipboard_sessions
                     .iter()
-                    .filter(|(_, sink)| sink.id() == sink_id)
+                    .filter(|(_, (_, sink))| sink.id() == sink_id)
                     .map(|(id, _)| *id)
                     .collect(),
             )
@@ -3938,10 +4085,17 @@ impl DesktopService {
 
     /// Spawn the helper if it is not running. Caller holds the
     /// inner lock; spawning is quick and does not block on IO.
-    fn ensure_helper(&self, inner: &mut ServiceInner) -> Result<mpsc::Sender<Frame>, String> {
+    /// Returns the command channel and the helper's generation,
+    /// which the caller tags its session/request with.
+    fn ensure_helper(
+        &self,
+        inner: &mut ServiceInner,
+    ) -> Result<(mpsc::Sender<Frame>, u64), String> {
         if let Some(helper) = &inner.helper {
-            return Ok(helper.cmd_tx.clone());
+            return Ok((helper.cmd_tx.clone(), helper.generation));
         }
+        let generation = inner.next_helper_generation;
+        inner.next_helper_generation = generation.wrapping_add(1).max(1);
         let exe = std::env::current_exe()
             .map_err(|e| format!("cannot find own executable for desktop helper: {}", e))?;
         let mut child = tokio::process::Command::new(&exe)
@@ -3971,15 +4125,16 @@ impl DesktopService {
         let sink = self.sink.clone();
         let child2 = child.clone();
         tokio::spawn(async move {
-            helper_reader(stdout, inner2, sink, child2).await;
+            helper_reader(stdout, inner2, sink, child2, generation).await;
         });
 
-        tracing::info!("desktop helper started");
+        tracing::info!("desktop helper started (generation {})", generation);
         inner.helper = Some(HelperHandle {
+            generation,
             cmd_tx: cmd_tx.clone(),
             child,
         });
-        Ok(cmd_tx)
+        Ok((cmd_tx, generation))
     }
 }
 
@@ -4025,14 +4180,76 @@ fn request_keyframe(inner: &Arc<Mutex<ServiceInner>>, session_id: u32, last_good
     }
 }
 
+/// End-of-helper cleanup for one helper generation: clear the
+/// current-helper slot only if it still holds that generation,
+/// and take out exactly the desktop/clipboard/monitor state
+/// tagged with it. State belonging to a newer helper (spawned
+/// after this one was killed, before its reader noticed EOF)
+/// is untouched — the old reader must never kill the new
+/// helper's sessions or orphan the new helper by clearing its
+/// handle. Returns (closing, ended desktop sessions as
+/// (id, acked, sink), ended clipboard sessions, ended monitor
+/// requests) for the caller to notify.
+#[allow(clippy::type_complexity)]
+fn take_helper_generation(
+    inner: &mut ServiceInner,
+    generation: u64,
+) -> (
+    bool,
+    Vec<(u32, bool, FrameSink)>,
+    Vec<(u32, FrameSink)>,
+    Vec<(u32, FrameSink)>,
+) {
+    if matches!(inner.helper.as_ref(), Some(h) if h.generation == generation) {
+        inner.helper = None;
+    }
+    let ended_ids: Vec<u32> = inner
+        .sessions
+        .iter()
+        .filter(|(_, e)| e.helper_generation == generation)
+        .map(|(id, _)| *id)
+        .collect();
+    let mut ended = Vec::new();
+    for id in ended_ids {
+        if let Some(entry) = inner.sessions.remove(&id) {
+            entry.queue.close();
+            entry.forwarder.abort();
+            ended.push((id, entry.acked, entry.sink.clone()));
+        }
+    }
+    let clipboard_ids: Vec<u32> = inner
+        .clipboard_sessions
+        .iter()
+        .filter(|(_, (gen, _))| *gen == generation)
+        .map(|(id, _)| *id)
+        .collect();
+    let clipboard_ended: Vec<(u32, FrameSink)> = clipboard_ids
+        .into_iter()
+        .filter_map(|id| inner.clipboard_sessions.remove(&id).map(|(_, s)| (id, s)))
+        .collect();
+    let monitor_ids: Vec<u32> = inner
+        .monitor_requests
+        .iter()
+        .filter(|(_, (gen, _))| *gen == generation)
+        .map(|(id, _)| *id)
+        .collect();
+    let monitor_ended: Vec<(u32, FrameSink)> = monitor_ids
+        .into_iter()
+        .filter_map(|id| inner.monitor_requests.remove(&id).map(|(_, s)| (id, s)))
+        .collect();
+    (inner.closing, ended, clipboard_ended, monitor_ended)
+}
+
 /// Forward helper output frames to the control channel; on helper
-/// EOF/death, end every session cleanly (audit H6: the tunnel
-/// client survives, only desktop sessions end).
+/// EOF/death, end that helper generation's sessions cleanly
+/// (audit H6: the tunnel client survives, only desktop
+/// sessions end).
 async fn helper_reader(
     mut stdout: tokio::process::ChildStdout,
     inner: Arc<Mutex<ServiceInner>>,
     sink: FrameSink,
     child: Arc<Mutex<Option<tokio::process::Child>>>,
+    generation: u64,
 ) {
     loop {
         let frame = match read_frame(&mut stdout).await {
@@ -4043,6 +4260,17 @@ async fn helper_reader(
                 break;
             }
         };
+        // Frames from a replaced/killed helper generation are
+        // stale: a session id may already belong to a session
+        // on the new helper, and the old helper's tail frames
+        // must not ack, stop, or feed it. (EOF cleanup below
+        // still ends this generation's own sessions.)
+        {
+            let inner = inner.lock().unwrap();
+            if !matches!(inner.helper.as_ref(), Some(h) if h.generation == generation) {
+                continue;
+            }
+        }
         match frame {
             Frame::DesktopFrame { session_id, .. } => {
                 let session_sink = {
@@ -4124,7 +4352,10 @@ async fn helper_reader(
             Frame::DesktopMonitors { request_id, .. } => {
                 let pending = {
                     let mut inner = inner.lock().unwrap();
-                    inner.monitor_requests.remove(&request_id)
+                    inner
+                        .monitor_requests
+                        .remove(&request_id)
+                        .map(|(_, sink)| sink)
                 };
                 if let Some(request_sink) = pending {
                     let _ = tokio::time::timeout(
@@ -4180,7 +4411,10 @@ async fn helper_reader(
                 // session so later text for it is ignored.
                 let session_sink = {
                     let mut inner = inner.lock().unwrap();
-                    let session_sink = inner.clipboard_sessions.get(&session_id).cloned();
+                    let session_sink = inner
+                        .clipboard_sessions
+                        .get(&session_id)
+                        .map(|(_, sink)| sink.clone());
                     if session_sink.is_some()
                         && matches!(frame, Frame::ClipboardSyncState { enabled: false, .. })
                     {
@@ -4201,23 +4435,13 @@ async fn helper_reader(
             }
         }
     }
-    // Helper is gone (X IO error, crash, kill, or our shutdown).
+    // Helper is gone (X IO error, crash, kill, or our
+    // shutdown). End only this generation's sessions: a newer
+    // helper may already be running its own.
     kill_child(&child);
     let (closing, ended, clipboard_ended, monitor_ended) = {
         let mut inner = inner.lock().unwrap();
-        inner.helper = None;
-        let ended: Vec<(u32, bool, FrameSink)> = inner
-            .sessions
-            .drain()
-            .map(|(id, entry)| {
-                entry.queue.close();
-                entry.forwarder.abort();
-                (id, entry.acked, entry.sink.clone())
-            })
-            .collect();
-        let clipboard_ended: Vec<(u32, FrameSink)> = inner.clipboard_sessions.drain().collect();
-        let monitor_ended: Vec<(u32, FrameSink)> = inner.monitor_requests.drain().collect();
-        (inner.closing, ended, clipboard_ended, monitor_ended)
+        take_helper_generation(&mut inner, generation)
     };
     if !closing && (!ended.is_empty() || !clipboard_ended.is_empty() || !monitor_ended.is_empty()) {
         if !ended.is_empty() {
@@ -4864,6 +5088,93 @@ mod tests {
     }
 
     #[test]
+    fn adaptive_fps_never_exceeds_owner_cap() {
+        // cfg.fps is min(owner, operator); the rung floors must
+        // not push a degraded session above it at any level.
+        for cap in [1u8, 2, 3, 4, 5, 9, 30, 60] {
+            let cfg = DesktopConfig::new(cap, 70, DesktopFormat::Diff);
+            let mut a = Adaptive::new();
+            for _ in 0..4 {
+                let (fps, _, _) = a.params(&cfg);
+                assert!(
+                    fps <= cap,
+                    "level {} fps {} exceeds owner cap {}",
+                    a.level(),
+                    fps,
+                    cap
+                );
+                assert!(fps >= 1);
+                a.pressure();
+            }
+        }
+        // The concrete regression: owner cap 2, level 1 was 5.
+        let cfg = DesktopConfig::new(2, 70, DesktopFormat::Diff);
+        let mut a = Adaptive::new();
+        assert!(a.pressure());
+        assert_eq!(a.params(&cfg).0, 2);
+    }
+
+    #[test]
+    fn oversize_frame_triggers_adaptive_pressure() {
+        let cfg = DesktopConfig::new(30, 70, DesktopFormat::Png);
+        let mut adaptive = Adaptive::new();
+        let mut pacer = FramePacer::new(cfg.frame_interval());
+        let mut encoder = FrameEncoder::new(cfg);
+        let view = Arc::new(Mutex::new(SessionView::new()));
+        let mut scale = 1u8;
+        let mut keyframe = false;
+        // A frame that fits: no pressure, no state change.
+        assert!(!note_encoded_frame_size(
+            &mut adaptive,
+            &cfg,
+            &mut pacer,
+            &mut encoder,
+            &view,
+            7,
+            crate::protocol::MAX_FRAME_SIZE,
+            &mut scale,
+            &mut keyframe,
+        ));
+        assert_eq!(adaptive.level(), 0);
+        assert!(!keyframe);
+        // Oversize frames step the level up each time (quality,
+        // then half resolution) and force a keyframe, instead
+        // of being skipped at full quality forever.
+        for want_level in 1..=3u8 {
+            assert!(note_encoded_frame_size(
+                &mut adaptive,
+                &cfg,
+                &mut pacer,
+                &mut encoder,
+                &view,
+                7,
+                crate::protocol::MAX_FRAME_SIZE + 1,
+                &mut scale,
+                &mut keyframe,
+            ));
+            assert_eq!(adaptive.level(), want_level);
+            assert!(keyframe, "oversize forces next keyframe");
+            keyframe = false;
+        }
+        assert_eq!(scale, 2, "top rungs run at half resolution");
+        assert_eq!(view.lock().unwrap().scale, 2);
+        // At the top rung it still reports oversize + keyframe.
+        assert!(note_encoded_frame_size(
+            &mut adaptive,
+            &cfg,
+            &mut pacer,
+            &mut encoder,
+            &view,
+            7,
+            crate::protocol::MAX_FRAME_SIZE + 1,
+            &mut scale,
+            &mut keyframe,
+        ));
+        assert_eq!(adaptive.level(), 3);
+        assert!(keyframe);
+    }
+
+    #[test]
     fn downscale_half_box_averages() {
         // 4x2: left block all 40, right block 0/100/200/255 mix.
         let mut rgb = vec![40u8; 4 * 2 * 3];
@@ -4875,7 +5186,7 @@ mod tests {
         assert_eq!((w, h), (2, 1));
         assert_eq!(out[0], 40);
         assert_eq!(out[3], 138); // (0+100+200+255)/4
-        // Odd edges drop the last row/column.
+                                 // Odd edges drop the last row/column.
         let (_, w, h) = downscale_half(&[0u8; 5 * 3 * 3], 5, 3);
         assert_eq!((w, h), (2, 1));
     }
@@ -5334,5 +5645,62 @@ mod tests {
             let _ = q.push(key);
         }
         assert!(!q.push(key));
+    }
+
+    #[tokio::test]
+    async fn old_helper_reader_cleanup_spares_new_helper() {
+        // Generation 1 was killed and generation 2 already
+        // spawned with its own session/clipboard/monitor state
+        // when generation 1's reader finally sees EOF. Its
+        // cleanup must end only generation-1 state and leave
+        // the new helper handle (and its sessions) alone.
+        let (sink, _writer) = crate::sink::spawn_writer(tokio::io::sink());
+        let (cmd_tx, _cmd_rx) = mpsc::channel::<Frame>(1);
+        let entry = |helper_generation: u64| SessionEntry {
+            sink: sink.clone(),
+            generation: helper_generation,
+            helper_generation,
+            size: Arc::new(Mutex::new(None)),
+            queue: Arc::new(InputQueue::new()),
+            forwarder: tokio::spawn(async {}).abort_handle(),
+            acked: true,
+            stopping_since: None,
+            last_keyframe_request: None,
+        };
+        let mut inner = ServiceInner {
+            sessions: HashMap::from([(1, entry(1)), (2, entry(2))]),
+            helper: Some(HelperHandle {
+                generation: 2,
+                cmd_tx,
+                child: Arc::new(Mutex::new(None)),
+            }),
+            next_helper_generation: 3,
+            closing: false,
+            clipboard_sessions: HashMap::from([
+                (1, (1, sink.clone())),
+                (2, (2, sink.clone())),
+                (3, (0, sink.clone())),
+            ]),
+            monitor_requests: HashMap::from([(1, (1, sink.clone())), (2, (2, sink.clone()))]),
+        };
+        let (closing, ended, clipboard_ended, monitor_ended) =
+            take_helper_generation(&mut inner, 1);
+        assert!(!closing);
+        assert_eq!(ended.len(), 1);
+        assert_eq!(ended[0].0, 1);
+        assert_eq!(clipboard_ended.len(), 1);
+        assert_eq!(monitor_ended.len(), 1);
+        // New helper and its state survive; in-process
+        // clipboard (generation 0) survives too.
+        assert_eq!(inner.helper.as_ref().map(|h| h.generation), Some(2));
+        assert!(inner.sessions.contains_key(&2));
+        assert!(inner.clipboard_sessions.contains_key(&2));
+        assert!(inner.clipboard_sessions.contains_key(&3));
+        assert!(inner.monitor_requests.contains_key(&2));
+        // The current generation's own cleanup does clear it.
+        let (_, ended, _, _) = take_helper_generation(&mut inner, 2);
+        assert_eq!(ended.len(), 1);
+        assert!(inner.helper.is_none());
+        assert!(inner.sessions.is_empty());
     }
 }

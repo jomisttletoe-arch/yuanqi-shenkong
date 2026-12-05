@@ -29,7 +29,11 @@
 //!   never blocks.
 //!
 //! The writer drains with biased priority: control first, then data,
-//! then the desktop mailbox. Sending `DesktopStop` via
+//! then the desktop mailbox — but bounded: after a short streak of
+//! control/data frames a queued desktop frame is served next, so a
+//! bulk transfer cannot starve the desktop (or vice versa), and the
+//! mailbox itself rotates round-robin across sessions. Sending
+//! `DesktopStop` via
 //! `send_control` also clears that session's mailbox entry, so a
 //! queued frame cannot be delivered after the stop.
 //!
@@ -99,8 +103,17 @@ impl std::error::Error for SinkError {}
 /// Desktop mailbox shared between the sink clones and the writer
 /// task: one queue per session (see module docs).
 struct Mailbox {
-    frames: Mutex<HashMap<u32, VecDeque<Frame>>>,
+    inner: Mutex<MailboxInner>,
     notify: Notify,
+}
+
+struct MailboxInner {
+    frames: HashMap<u32, VecDeque<Frame>>,
+    /// Session served most recently by `take_one`, for
+    /// round-robin fairness: always taking the lowest session
+    /// id let one busy session starve every other session for
+    /// as long as it kept its queue non-empty.
+    last_served: Option<u32>,
 }
 
 /// True when `frame` is a diff keyframe (payload flags bit 0,
@@ -115,10 +128,31 @@ fn is_diff_keyframe(frame: &Frame) -> bool {
     )
 }
 
+fn frame_format(frame: &Frame) -> Option<u8> {
+    match frame {
+        Frame::DesktopFrame { format, .. } => Some(*format),
+        _ => None,
+    }
+}
+
+fn frame_bytes(frame: &Frame) -> usize {
+    match frame {
+        Frame::DesktopFrame { data, .. } => data.len(),
+        _ => 0,
+    }
+}
+
+fn queue_bytes(queue: &VecDeque<Frame>) -> usize {
+    queue.iter().map(frame_bytes).sum()
+}
+
 impl Mailbox {
     fn new() -> Self {
         Mailbox {
-            frames: Mutex::new(HashMap::new()),
+            inner: Mutex::new(MailboxInner {
+                frames: HashMap::new(),
+                last_served: None,
+            }),
             notify: Notify::new(),
         }
     }
@@ -130,60 +164,73 @@ impl Mailbox {
     /// queue in order up to the caps, and on overflow the whole
     /// diff queue (plus the incoming delta) is dropped instead
     /// of just the oldest — see the module docs.
+    ///
+    /// The byte cap applies to every format, not just diff: a
+    /// queue of full PNG/JPEG frames is bounded by the same
+    /// [`DESKTOP_QUEUE_CAP_BYTES`], and a single frame larger
+    /// than the cap is dropped (reported) rather than queued —
+    /// the producer's keyframe/pressure path then degrades
+    /// quality/resolution until frames fit, instead of the
+    /// mailbox holding an unbounded frame per session.
     fn put(&self, session_id: u32, frame: Frame) -> bool {
-        let format = match &frame {
-            Frame::DesktopFrame { format, .. } => *format,
-            _ => return false,
+        let Some(format) = frame_format(&frame) else {
+            return false;
         };
-        let mut frames = self.frames.lock().unwrap_or_else(|e| e.into_inner());
-        let queue = frames.entry(session_id).or_default();
+        let incoming_bytes = frame_bytes(&frame);
+        let incoming_keyframe = is_diff_keyframe(&frame);
+        let self_contained = format != DESKTOP_FORMAT_DIFF || incoming_keyframe;
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let queue = inner.frames.entry(session_id).or_default();
         let mut dropped = false;
         if format != DESKTOP_FORMAT_DIFF {
             // A full frame supersedes any unsent full frame; queued
             // diff frames stay (they precede it in seq order).
             let before = queue.len();
-            queue.retain(|f| {
-                matches!(f, Frame::DesktopFrame { format: fmt, .. }
-                    if *fmt == DESKTOP_FORMAT_DIFF)
-            });
+            queue.retain(|f| frame_format(f) == Some(DESKTOP_FORMAT_DIFF));
             dropped = queue.len() != before;
         }
-        let incoming_keyframe = is_diff_keyframe(&frame);
-        queue.push_back(frame);
-        let over_cap = queue.len() > DESKTOP_QUEUE_CAP_FRAMES
-            || queue
-                .iter()
-                .map(|f| match f {
-                    Frame::DesktopFrame { data, .. } => data.len(),
-                    _ => 0,
-                })
-                .sum::<usize>()
-                > DESKTOP_QUEUE_CAP_BYTES;
+        if incoming_bytes > DESKTOP_QUEUE_CAP_BYTES {
+            // Hard byte cap for every format: never queue a
+            // frame that alone busts it. Queued older frames
+            // stay; only the oversize incoming frame drops.
+            if queue.is_empty() {
+                inner.frames.remove(&session_id);
+            }
+            drop(inner);
+            self.notify.notify_one();
+            return true;
+        }
+        let over_cap = queue.len() + 1 > DESKTOP_QUEUE_CAP_FRAMES
+            || queue_bytes(queue) + incoming_bytes > DESKTOP_QUEUE_CAP_BYTES;
         if over_cap {
             dropped = true;
-            if format == DESKTOP_FORMAT_DIFF {
-                // Chain broken: every queued delta (and the
-                // incoming one) is undecodable now. Drop them
-                // all; keep only an incoming keyframe, which
-                // restarts the chain by itself. Full frames in
-                // the queue are self-contained and stay.
-                let incoming = queue.pop_back();
-                queue.retain(|f| {
-                    !matches!(f, Frame::DesktopFrame { format: fmt, .. }
-                        if *fmt == DESKTOP_FORMAT_DIFF)
-                });
-                if incoming_keyframe {
-                    if let Some(frame) = incoming {
-                        queue.push_back(frame);
+            if self_contained {
+                // The incoming frame needs no reference, so
+                // every queued frame is superseded by it:
+                // drop them all and keep only the incoming
+                // frame (which fits the byte cap by itself).
+                queue.clear();
+                queue.push_back(frame);
+            } else {
+                // Delta overflow: the chain is broken, so every
+                // queued delta (and the incoming one) is
+                // undecodable now. Drop them all; full frames
+                // are self-contained and stay, subject to the
+                // byte cap.
+                queue.retain(|f| frame_format(f) != Some(DESKTOP_FORMAT_DIFF));
+                while queue_bytes(queue) > DESKTOP_QUEUE_CAP_BYTES {
+                    if queue.pop_front().is_none() {
+                        break;
                     }
                 }
-            } else {
-                while queue.len() > DESKTOP_QUEUE_CAP_FRAMES {
-                    queue.pop_front();
+                if queue.is_empty() {
+                    inner.frames.remove(&session_id);
                 }
             }
+        } else {
+            queue.push_back(frame);
         }
-        drop(frames);
+        drop(inner);
         // notify_one stores a permit when nobody is waiting yet, so
         // a frame put before the writer parks is not missed.
         self.notify.notify_one();
@@ -191,41 +238,53 @@ impl Mailbox {
     }
 
     fn clear(&self, session_id: u32) {
-        self.frames
+        self.inner
             .lock()
             .unwrap_or_else(|e| e.into_inner())
+            .frames
             .remove(&session_id);
     }
 
     fn clear_all(&self) {
-        self.frames
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clear();
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.frames.clear();
+        inner.last_served = None;
     }
 
-    /// Take one pending frame (lowest session id first, queue
-    /// order within a session). If more remain, re-notify so the
-    /// writer comes back after re-checking the control/data
-    /// channels.
+    /// Take one pending frame, round-robin across sessions:
+    /// the next session id after the one served last (wrapping
+    /// to the smallest), queue order within a session. If more
+    /// remain, re-notify so the writer comes back after
+    /// re-checking the control/data channels.
     fn take_one(&self) -> Option<Frame> {
-        let mut frames = self.frames.lock().unwrap_or_else(|e| e.into_inner());
-        let key = frames.keys().min().copied()?;
-        let queue = frames.get_mut(&key)?;
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let key = match inner.last_served {
+            Some(last) => inner
+                .frames
+                .keys()
+                .filter(|k| **k > last)
+                .min()
+                .or_else(|| inner.frames.keys().min())
+                .copied()?,
+            None => inner.frames.keys().min().copied()?,
+        };
+        inner.last_served = Some(key);
+        let queue = inner.frames.get_mut(&key)?;
         let frame = queue.pop_front();
         if queue.is_empty() {
-            frames.remove(&key);
+            inner.frames.remove(&key);
         }
-        if !frames.is_empty() {
+        if !inner.frames.is_empty() {
             self.notify.notify_one();
         }
         frame
     }
 
     fn is_empty(&self) -> bool {
-        self.frames
+        self.inner
             .lock()
             .unwrap_or_else(|e| e.into_inner())
+            .frames
             .is_empty()
     }
 }
@@ -449,11 +508,28 @@ async fn writer_loop<W>(
 {
     let mut control_open = true;
     let mut data_open = true;
+    // Fairness bound: at most this many consecutive control/data
+    // frames before a queued desktop frame gets its turn. Strict
+    // priority let a bulk transfer (data channel never empty)
+    // starve the desktop mailbox indefinitely.
+    const MAX_NON_DESKTOP_STREAK: u32 = 8;
+    let mut non_desktop_streak: u32 = 0;
     'outer: loop {
-        // Fast path with strict priority: control, then data, then
+        if non_desktop_streak >= MAX_NON_DESKTOP_STREAK {
+            if let Some(frame) = mailbox.take_one() {
+                non_desktop_streak = 0;
+                if write_frame(&mut writer, &frame).await.is_err() {
+                    break 'outer;
+                }
+                continue 'outer;
+            }
+            non_desktop_streak = 0;
+        }
+        // Fast path with priority: control, then data, then
         // one desktop frame, without parking.
         match control_rx.try_recv() {
             Ok(frame) => {
+                non_desktop_streak += 1;
                 if write_frame(&mut writer, &frame).await.is_err() {
                     break 'outer;
                 }
@@ -464,6 +540,7 @@ async fn writer_loop<W>(
         }
         match data_rx.try_recv() {
             Ok(frame) => {
+                non_desktop_streak += 1;
                 if write_frame(&mut writer, &frame).await.is_err() {
                     break 'outer;
                 }
@@ -481,6 +558,7 @@ async fn writer_loop<W>(
             // All sink clones dropped: flush one last desktop frame
             // batch, then finish.
             if let Some(frame) = mailbox.take_one() {
+                non_desktop_streak = 0;
                 if write_frame(&mut writer, &frame).await.is_err() {
                     break 'outer;
                 }
@@ -490,6 +568,7 @@ async fn writer_loop<W>(
         }
         if !mailbox.is_empty() {
             if let Some(frame) = mailbox.take_one() {
+                non_desktop_streak = 0;
                 if write_frame(&mut writer, &frame).await.is_err() {
                     break 'outer;
                 }
@@ -508,6 +587,7 @@ async fn writer_loop<W>(
             frame = control_rx.recv(), if control_open => {
                 match frame {
                     Some(frame) => {
+                        non_desktop_streak += 1;
                         if write_frame(&mut writer, &frame).await.is_err() {
                             break 'outer;
                         }
@@ -518,6 +598,7 @@ async fn writer_loop<W>(
             frame = data_rx.recv(), if data_open => {
                 match frame {
                     Some(frame) => {
+                        non_desktop_streak += 1;
                         if write_frame(&mut writer, &frame).await.is_err() {
                             break 'outer;
                         }
@@ -649,6 +730,104 @@ mod tests {
         assert!(sink.mailbox.take_one().is_none());
     }
 
+    fn sized_frame(session_id: u32, seq: u32, format: u8, bytes: usize) -> Frame {
+        let mut data = vec![0u8; bytes];
+        if format == DESKTOP_FORMAT_DIFF && bytes >= 2 {
+            data[0] = 1; // diff version; flags byte stays 0 (delta)
+        }
+        Frame::DesktopFrame {
+            session_id,
+            seq,
+            width: 2,
+            height: 2,
+            format,
+            data,
+        }
+    }
+
+    #[test]
+    fn desktop_mailbox_byte_cap_applies_to_all_formats() {
+        let (sink, _c, _d) = detached_sink();
+        // A single full frame past the byte cap is dropped and
+        // reported, for PNG (0) and JPEG (1) alike — it used
+        // to queue unbounded because only the frame count was
+        // enforced for non-diff formats.
+        for format in [0u8, 1, DESKTOP_FORMAT_DIFF] {
+            assert!(
+                sink.send_desktop(sized_frame(7, 1, format, DESKTOP_QUEUE_CAP_BYTES + 1)),
+                "oversize format {} must report the drop",
+                format
+            );
+            assert!(
+                sink.mailbox.take_one().is_none(),
+                "oversize format {} must not queue",
+                format
+            );
+        }
+        // Queued bytes stay within the cap across formats:
+        // diff frames filling most of the cap, then a full
+        // frame that would bust it supersedes them instead of
+        // stacking on top.
+        let chunk = DESKTOP_QUEUE_CAP_BYTES / 2;
+        assert!(!sink.send_desktop(sized_frame(7, 1, DESKTOP_FORMAT_DIFF, chunk)));
+        assert!(!sink.send_desktop(sized_frame(7, 2, DESKTOP_FORMAT_DIFF, chunk - 16)));
+        assert!(
+            sink.send_desktop(sized_frame(7, 3, 0, chunk)),
+            "full frame busting the byte cap reports superseded diffs"
+        );
+        match sink.mailbox.take_one() {
+            Some(Frame::DesktopFrame {
+                seq, format, data, ..
+            }) => {
+                assert_eq!((seq, format), (3, 0));
+                assert!(data.len() <= DESKTOP_QUEUE_CAP_BYTES);
+            }
+            other => panic!("wrong frame: {:?}", other),
+        }
+        assert!(sink.mailbox.take_one().is_none());
+        // A delta that busts the byte cap drops the diff chain
+        // but keeps a queued self-contained full frame.
+        assert!(!sink.send_desktop(sized_frame(7, 4, 1, chunk)));
+        assert!(!sink.send_desktop(sized_frame(7, 5, DESKTOP_FORMAT_DIFF, chunk - 16)));
+        assert!(sink.send_desktop(sized_frame(7, 6, DESKTOP_FORMAT_DIFF, chunk)));
+        match sink.mailbox.take_one() {
+            Some(Frame::DesktopFrame { seq, format, .. }) => {
+                assert_eq!((seq, format), (4, 1), "full frame survives delta overflow");
+            }
+            other => panic!("wrong frame: {:?}", other),
+        }
+        assert!(sink.mailbox.take_one().is_none());
+    }
+
+    #[test]
+    fn desktop_mailbox_serves_sessions_round_robin() {
+        let (sink, _c, _d) = detached_sink();
+        // Session 1 keeps refilling; sessions 2 and 3 must
+        // still get served in rotation instead of starving
+        // behind the lowest id.
+        for seq in 0..3 {
+            assert!(!sink.send_desktop(sized_frame(1, seq, DESKTOP_FORMAT_DIFF, 4)));
+        }
+        assert!(!sink.send_desktop(desktop_frame(2, 20)));
+        assert!(!sink.send_desktop(desktop_frame(3, 30)));
+        let mut served = Vec::new();
+        for _ in 0..5 {
+            match sink.mailbox.take_one() {
+                Some(Frame::DesktopFrame {
+                    session_id, seq, ..
+                }) => served.push((session_id, seq)),
+                other => panic!("wrong frame: {:?}", other),
+            }
+        }
+        // Lowest-id-first would serve (1,0),(1,1),(1,2) before
+        // ever reaching sessions 2 and 3.
+        assert_eq!(
+            served,
+            [(1, 0), (2, 20), (3, 30), (1, 1), (1, 2)],
+            "rotation reaches every session before repeating"
+        );
+    }
+
     #[tokio::test]
     async fn desktop_stop_clears_mailbox() {
         let (sink, mut control_rx, _d) = detached_sink();
@@ -763,5 +942,46 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn writer_does_not_starve_desktop_behind_bulk_data() {
+        // A tiny duplex buffer wedges the writer mid-frame while
+        // bulk data and one desktop frame queue up. Strict
+        // priority would deliver the desktop frame last (21st);
+        // the fairness bound must interleave it early.
+        let (writer_side, mut reader_side) = tokio::io::duplex(1024);
+        let (sink, writer_task) = spawn_writer(writer_side);
+        for i in 0..20u8 {
+            sink.send_data(Frame::StreamData {
+                stream_id: 1,
+                data: vec![i; 8192],
+            })
+            .await
+            .unwrap();
+        }
+        sink.send_desktop(desktop_frame(3, 1));
+        let mut desktop_at = None;
+        for pos in 0..21 {
+            let frame = tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                read_frame(&mut reader_side),
+            )
+            .await
+            .unwrap()
+            .unwrap()
+            .expect("frame");
+            if matches!(frame, Frame::DesktopFrame { .. }) {
+                desktop_at = Some(pos);
+            }
+        }
+        let desktop_at = desktop_at.expect("desktop frame delivered");
+        assert!(
+            desktop_at <= 10,
+            "desktop frame starved behind bulk data at position {}",
+            desktop_at
+        );
+        sink.close();
+        writer_task.abort();
     }
 }

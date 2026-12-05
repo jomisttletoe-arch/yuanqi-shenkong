@@ -106,6 +106,15 @@ pub struct RateSample {
 /// Default graph window: two minutes at one sample per second.
 pub const DEFAULT_HISTORY_CAP: usize = 120;
 
+/// Hard cap on any single rate sample (bytes/sec, per direction).
+/// A sampler hiccup — two snapshots microseconds apart with a
+/// bulk transfer's worth of bytes between them — would otherwise
+/// divide into an astronomic rate that poisons `peak_bps` and the
+/// graph scale for the rest of the session. 4 GiB/s (32 Gbit/s)
+/// is far above anything this tunnel carries; a sample at the cap
+/// still reads as "very fast", just not as a broken axis.
+pub const MAX_RATE_BPS: f64 = 4.0 * 1024.0 * 1024.0 * 1024.0;
+
 /// Bounded history of recent rates derived from cumulative
 /// snapshots. Feed it [`TrafficSnapshot`]s with the elapsed seconds
 /// since the previous sample; it keeps at most `cap` samples.
@@ -144,8 +153,11 @@ impl RateHistory {
     pub fn sample(&mut self, snapshot: TrafficSnapshot, elapsed_secs: f64) -> RateSample {
         let rate = match self.last {
             Some(prev) if elapsed_secs > 0.0 && elapsed_secs.is_finite() => RateSample {
-                up_bps: snapshot.up_bytes.saturating_sub(prev.up_bytes) as f64 / elapsed_secs,
-                down_bps: snapshot.down_bytes.saturating_sub(prev.down_bytes) as f64 / elapsed_secs,
+                up_bps: (snapshot.up_bytes.saturating_sub(prev.up_bytes) as f64 / elapsed_secs)
+                    .min(MAX_RATE_BPS),
+                down_bps: (snapshot.down_bytes.saturating_sub(prev.down_bytes) as f64
+                    / elapsed_secs)
+                    .min(MAX_RATE_BPS),
             },
             _ => RateSample::default(),
         };
@@ -174,8 +186,11 @@ impl RateHistory {
     }
 
     /// Highest rate seen in either direction since creation.
+    /// Never above [`MAX_RATE_BPS`]: samples are capped on the
+    /// way in, and the cap is re-applied here so the peak can
+    /// never report an uncapped value.
     pub fn peak_bps(&self) -> f64 {
-        self.peak_bps
+        self.peak_bps.min(MAX_RATE_BPS)
     }
 
     /// Highest rate in the retained window (graph scale).
@@ -344,6 +359,36 @@ mod tests {
             1.0,
         );
         assert_eq!(r.up_bps, 1000.0);
+    }
+
+    #[test]
+    fn rate_history_caps_peak_against_tiny_elapsed() {
+        let mut h = RateHistory::new(10);
+        h.sample(TrafficSnapshot::default(), 1.0);
+        // A bulk delta over a microsecond-scale elapsed would
+        // divide into ~1e15 B/s; the sample, current, window
+        // peak and all-time peak must all stay at the cap.
+        let r = h.sample(
+            TrafficSnapshot {
+                up_bytes: 1_000_000_000,
+                down_bytes: 500_000_000,
+            },
+            0.000_001,
+        );
+        assert_eq!(r.up_bps, MAX_RATE_BPS);
+        assert_eq!(r.down_bps, MAX_RATE_BPS);
+        assert_eq!(h.current().up_bps, MAX_RATE_BPS);
+        assert_eq!(h.peak_bps(), MAX_RATE_BPS);
+        assert_eq!(h.window_peak_bps(), MAX_RATE_BPS);
+        // A later sane sample does not raise the peak past it.
+        h.sample(
+            TrafficSnapshot {
+                up_bytes: 1_000_001_000,
+                down_bytes: 500_000_000,
+            },
+            1.0,
+        );
+        assert_eq!(h.peak_bps(), MAX_RATE_BPS);
     }
 
     #[test]

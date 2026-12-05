@@ -757,8 +757,27 @@ class P2pLink internal constructor(
         }
     }
 
+    /** Graceful close: queue FIN and let the link thread wind down. */
     fun close() {
         closeFlag.set(true)
+    }
+
+    /**
+     * Immediate close for disconnect cleanup: wake blocked readers
+     * (EOF) and writers (closed queue) and close the socket now,
+     * instead of leaving them parked until FIN is acked or the
+     * dead-timeout fires. Idempotent.
+     */
+    fun closeNow() {
+        closeFlag.set(true)
+        writeQueue.close()
+        readQueue.clear()
+        readQueue.offer(ByteArray(0))
+        closedFlag = true
+        try {
+            socket.close()
+        } catch (ignored: Exception) {
+        }
     }
 
     internal fun start() {

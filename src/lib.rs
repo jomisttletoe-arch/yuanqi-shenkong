@@ -6,8 +6,8 @@
 //! frames as the CLI operator commands, through a persistent
 //! [`session::OperatorSession`].
 
-pub mod clipboard;
 pub mod client;
+pub mod clipboard;
 pub mod config;
 pub mod dashboard;
 pub mod desktop;

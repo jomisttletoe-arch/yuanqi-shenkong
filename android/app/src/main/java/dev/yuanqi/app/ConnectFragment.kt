@@ -214,15 +214,14 @@ class ConnectFragment : Fragment() {
         }
     }
 
-    /** Switching profiles disconnects both roles first, so
-     *  credentials never mix across profiles. */
+    /** Switching profiles disconnects both roles (serialized in
+     *  MainActivity.transitionProfile), so credentials never mix
+     *  across profiles and no stale selection/P2P state survives. */
     private fun switchProfile(index: Int) {
         val state = activity().state
         saveFields()
-        activity().stopTunnel()
-        Thread({ activity().dropOperator() }, "ys-profile-drop").start()
         try {
-            state.switchProfile(index)
+            activity().transitionProfile { state.switchProfile(index) }
             state.appendLog("switched to profile ${state.activeProfileName()}")
             binding.textProfileStatus.text =
                 "已切换到档案「${state.activeProfileName()}」，点连接即可用这个档案连接"
@@ -238,9 +237,8 @@ class ConnectFragment : Fragment() {
         val state = activity().state
         saveFields()
         try {
-            state.addProfile(binding.editProfileName.text.toString())
-            activity().stopTunnel()
-            Thread({ activity().dropOperator() }, "ys-profile-drop").start()
+            val name = binding.editProfileName.text.toString()
+            activity().transitionProfile { state.addProfile(name) }
             state.appendLog("added profile ${state.activeProfileName()}")
             binding.textProfileStatus.text =
                 "已新增档案「${state.activeProfileName()}」（复制当前设置，改完点连接）"
@@ -269,9 +267,7 @@ class ConnectFragment : Fragment() {
         val state = activity().state
         val name = state.activeProfileName()
         try {
-            state.deleteActiveProfile()
-            activity().stopTunnel()
-            Thread({ activity().dropOperator() }, "ys-profile-drop").start()
+            activity().transitionProfile { state.deleteActiveProfile() }
             state.appendLog("deleted profile $name")
             binding.textProfileStatus.text =
                 "已删除档案「$name」，当前档案「${state.activeProfileName()}」"

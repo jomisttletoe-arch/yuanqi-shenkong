@@ -106,11 +106,7 @@ impl Entry {
         // connection happened to ask first.
         let mut roles = Vec::new();
         for role in [Role::Operator, Role::Client] {
-            if self
-                .waiters
-                .iter()
-                .any(|w| w.role == role && !w.cancelled)
-            {
+            if self.waiters.iter().any(|w| w.role == role && !w.cancelled) {
                 roles.push(role);
             }
         }
@@ -197,20 +193,38 @@ pub struct TrustPromptRegistry {
     notify: Notify,
     event_tx: mpsc::Sender<BackendEvent>,
     timeout: Duration,
+    /// Wakes the UI when a prompt event is queued (None in tests).
+    repaint_ctx: Option<egui::Context>,
 }
 
 impl TrustPromptRegistry {
-    pub fn new(event_tx: mpsc::Sender<BackendEvent>) -> Arc<Self> {
-        Self::with_timeout(event_tx, TRUST_PROMPT_TIMEOUT)
+    pub fn new(event_tx: mpsc::Sender<BackendEvent>, ctx: egui::Context) -> Arc<Self> {
+        Self::with_ctx(event_tx, TRUST_PROMPT_TIMEOUT, Some(ctx))
     }
 
+    #[cfg(test)]
     fn with_timeout(event_tx: mpsc::Sender<BackendEvent>, timeout: Duration) -> Arc<Self> {
+        Self::with_ctx(event_tx, timeout, None)
+    }
+
+    fn with_ctx(
+        event_tx: mpsc::Sender<BackendEvent>,
+        timeout: Duration,
+        repaint_ctx: Option<egui::Context>,
+    ) -> Arc<Self> {
         Arc::new(TrustPromptRegistry {
             state: Mutex::new(RegistryState::default()),
             notify: Notify::new(),
             event_tx,
             timeout,
+            repaint_ctx,
         })
+    }
+
+    fn request_repaint(&self) {
+        if let Some(ctx) = &self.repaint_ctx {
+            ctx.request_repaint();
+        }
     }
 
     /// Build the core prompt callback for one role.
@@ -227,8 +241,7 @@ impl TrustPromptRegistry {
     /// resolve to `Reject`.
     pub async fn prompt(&self, role: Role, req: TrustPromptRequest) -> TrustDecision {
         let key = (
-            normalize_endpoint(&req.server)
-                .unwrap_or_else(|_| req.server.trim().to_lowercase()),
+            normalize_endpoint(&req.server).unwrap_or_else(|_| req.server.trim().to_lowercase()),
             req.fingerprint,
         );
         let (entry_id, waiter_id, events) = {
@@ -435,9 +448,7 @@ impl TrustPromptRegistry {
                 if anyone_left {
                     if matches!(state.entries[idx].state, EntryState::Active { .. }) {
                         let queued = state.queued_count();
-                        events.push(BackendEvent::TrustPrompt(
-                            state.entries[idx].info(queued),
-                        ));
+                        events.push(BackendEvent::TrustPrompt(state.entries[idx].info(queued)));
                     }
                 } else {
                     events.extend(state.decide(id, TrustDecision::Reject, self.timeout));
@@ -456,8 +467,10 @@ impl TrustPromptRegistry {
             let mut state = self.state.lock().unwrap();
             let mut events = Vec::new();
             if let Some(idx) = state.entries.iter().position(|e| e.id == entry_id) {
-                if let Some(waiter) =
-                    state.entries[idx].waiters.iter_mut().find(|w| w.id == waiter_id)
+                if let Some(waiter) = state.entries[idx]
+                    .waiters
+                    .iter_mut()
+                    .find(|w| w.id == waiter_id)
                 {
                     waiter.cancelled = true;
                 }
@@ -473,6 +486,7 @@ impl TrustPromptRegistry {
             // Best effort: the UI is already unreachable.
             let _ = self.event_tx.try_send(ev);
         }
+        self.request_repaint();
     }
 
     /// Backend shutdown: every open prompt rejects.
@@ -495,16 +509,21 @@ impl TrustPromptRegistry {
         for ev in events {
             let _ = self.event_tx.try_send(ev);
         }
+        self.request_repaint();
     }
 
     /// Send a prompt event to the UI, waiting briefly for room in
     /// the bounded channel. False means the UI is gone or wedged;
     /// callers then reject rather than wait forever.
     async fn emit(&self, ev: BackendEvent) -> bool {
-        tokio::time::timeout(Duration::from_secs(2), self.event_tx.send(ev))
+        let sent = tokio::time::timeout(Duration::from_secs(2), self.event_tx.send(ev))
             .await
             .map(|r| r.is_ok())
-            .unwrap_or(false)
+            .unwrap_or(false);
+        if sent {
+            self.request_repaint();
+        }
+        sent
     }
 }
 
@@ -613,10 +632,7 @@ pub fn effective_known_hosts_path(configured: Option<&Path>) -> Option<PathBuf> 
 }
 
 /// Saved pin for `server`, for display in the connection card.
-pub fn saved_pin(
-    server: &str,
-    known_hosts: Option<&Path>,
-) -> Result<Option<Fingerprint>, String> {
+pub fn saved_pin(server: &str, known_hosts: Option<&Path>) -> Result<Option<Fingerprint>, String> {
     known_host_fingerprint(server, known_hosts).map_err(|e| e.to_string())
 }
 
@@ -644,10 +660,7 @@ mod tests {
         }
     }
 
-    fn registry() -> (
-        Arc<TrustPromptRegistry>,
-        mpsc::Receiver<BackendEvent>,
-    ) {
+    fn registry() -> (Arc<TrustPromptRegistry>, mpsc::Receiver<BackendEvent>) {
         let (tx, rx) = mpsc::channel(64);
         (
             TrustPromptRegistry::with_timeout(tx, Duration::from_millis(300)),
@@ -667,14 +680,20 @@ mod tests {
         let (reg, mut rx) = registry();
         let op = tokio::spawn({
             let reg = reg.clone();
-            async move { reg.prompt(Role::Operator, req("Example.COM.:7000", 0xAA)).await }
+            async move {
+                reg.prompt(Role::Operator, req("Example.COM.:7000", 0xAA))
+                    .await
+            }
         });
         let info = next_prompt(&mut rx).await;
         assert_eq!(info.roles, vec![Role::Operator]);
         // Same endpoint (normalized) + same fingerprint, other role.
         let cl = tokio::spawn({
             let reg = reg.clone();
-            async move { reg.prompt(Role::Client, req("example.com:7000", 0xAA)).await }
+            async move {
+                reg.prompt(Role::Client, req("example.com:7000", 0xAA))
+                    .await
+            }
         });
         let updated = next_prompt(&mut rx).await;
         assert_eq!(updated.id, info.id);
@@ -694,7 +713,10 @@ mod tests {
         let (reg, mut rx) = registry();
         let first = tokio::spawn({
             let reg = reg.clone();
-            async move { reg.prompt(Role::Operator, req("a.example:7000", 0x01)).await }
+            async move {
+                reg.prompt(Role::Operator, req("a.example:7000", 0x01))
+                    .await
+            }
         });
         let info1 = next_prompt(&mut rx).await;
         let second = tokio::spawn({
@@ -726,7 +748,10 @@ mod tests {
         let (reg, mut rx) = registry();
         let waiter = tokio::spawn({
             let reg = reg.clone();
-            async move { reg.prompt(Role::Operator, req("a.example:7000", 0x03)).await }
+            async move {
+                reg.prompt(Role::Operator, req("a.example:7000", 0x03))
+                    .await
+            }
         });
         let info = next_prompt(&mut rx).await;
         assert_eq!(waiter.await.unwrap(), TrustDecision::Reject);
@@ -741,7 +766,10 @@ mod tests {
         let (reg, mut rx) = registry();
         let op = tokio::spawn({
             let reg = reg.clone();
-            async move { reg.prompt(Role::Operator, req("a.example:7000", 0x04)).await }
+            async move {
+                reg.prompt(Role::Operator, req("a.example:7000", 0x04))
+                    .await
+            }
         });
         let info = next_prompt(&mut rx).await;
         let cl = tokio::spawn({
@@ -764,7 +792,10 @@ mod tests {
         let (reg, mut rx) = registry();
         let op = tokio::spawn({
             let reg = reg.clone();
-            async move { reg.prompt(Role::Operator, req("a.example:7000", 0x05)).await }
+            async move {
+                reg.prompt(Role::Operator, req("a.example:7000", 0x05))
+                    .await
+            }
         });
         let info1 = next_prompt(&mut rx).await;
         let cl = tokio::spawn({
@@ -838,10 +869,7 @@ mod tests {
         let path = dir.join("known_hosts.toml");
         std::fs::write(
             &path,
-            format!(
-                "[hosts]\n\"127.0.0.1:7000\" = \"{}\"\n",
-                fp(0x66)
-            ),
+            format!("[hosts]\n\"127.0.0.1:7000\" = \"{}\"\n", fp(0x66)),
         )
         .unwrap();
         assert_eq!(
@@ -853,14 +881,8 @@ mod tests {
         assert_eq!(saved_pin("127.0.0.1:7000", Some(&path)).unwrap(), None);
         assert!(!forget_saved_pin("127.0.0.1:7000", Some(&path)).unwrap());
         // Effective path: configured wins, empty means core default.
-        assert_eq!(
-            effective_known_hosts_path(Some(&path)),
-            Some(path.clone())
-        );
-        assert_eq!(
-            effective_known_hosts_path(None),
-            default_known_hosts_path()
-        );
+        assert_eq!(effective_known_hosts_path(Some(&path)), Some(path.clone()));
+        assert_eq!(effective_known_hosts_path(None), default_known_hosts_path());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

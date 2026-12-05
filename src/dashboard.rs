@@ -21,15 +21,18 @@
 //!   filesystem paths: version, uptime, connected clients (id,
 //!   name, peer), their forwards/domains, open stream/UDP-session
 //!   counts, configured rate limits, and traffic totals.
-//! - Requests are capped (16 KiB head, 5 s read timeout), only
+//! - Requests are capped (16 KiB head, 5 s per-read timeout and
+//!   a 10 s total connection deadline, at most 64 concurrent
+//!   connections / 16 per source IP), only
 //!   GET is served, and responses carry `Cache-Control: no-store`
 //!   plus a restrictive CSP for the HTML page.
 
 use sha2::{Digest, Sha256};
+use std::collections::HashMap;
 use std::future::Future;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -39,8 +42,68 @@ use tokio::time::timeout;
 pub const DEFAULT_DASHBOARD_ADDR: &str = "127.0.0.1:7500";
 /// Request head cap.
 const MAX_HEAD_BYTES: usize = 16 * 1024;
-/// Per-request read/write deadline.
+/// Per-read/write deadline inside one connection.
 const IO_TIMEOUT: Duration = Duration::from_secs(5);
+/// Total deadline for one dashboard connection, from accept to
+/// response written. Without it a slow-drip client could hold a
+/// connection (and a task) almost forever by sending one byte
+/// just inside each per-read timeout, and a wedged snapshot
+/// provider would hang the connection with no bound at all.
+const CONN_DEADLINE: Duration = Duration::from_secs(10);
+/// Concurrent dashboard connection caps (total / per source IP).
+/// Excess connections are dropped at accept time, before any
+/// task or buffer is spent on them.
+pub const MAX_DASHBOARD_CONNECTIONS: usize = 64;
+pub const MAX_DASHBOARD_CONNECTIONS_PER_IP: usize = 16;
+
+/// Global + per-IP concurrent connection caps for the dashboard.
+struct DashLimiter {
+    inner: Mutex<(usize, HashMap<IpAddr, usize>)>,
+    max_total: usize,
+    max_per_ip: usize,
+}
+
+struct DashGuard {
+    limiter: Arc<DashLimiter>,
+    ip: IpAddr,
+}
+
+impl DashLimiter {
+    fn new(max_total: usize, max_per_ip: usize) -> Arc<DashLimiter> {
+        Arc::new(DashLimiter {
+            inner: Mutex::new((0, HashMap::new())),
+            max_total,
+            max_per_ip,
+        })
+    }
+
+    fn try_acquire(self: &Arc<Self>, ip: IpAddr) -> Option<DashGuard> {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let per_ip = inner.1.get(&ip).copied().unwrap_or(0);
+        if inner.0 >= self.max_total || per_ip >= self.max_per_ip {
+            return None;
+        }
+        inner.0 += 1;
+        *inner.1.entry(ip).or_insert(0) += 1;
+        Some(DashGuard {
+            limiter: self.clone(),
+            ip,
+        })
+    }
+}
+
+impl Drop for DashGuard {
+    fn drop(&mut self) {
+        let mut inner = self.limiter.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.0 = inner.0.saturating_sub(1);
+        if let Some(count) = inner.1.get_mut(&self.ip) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                inner.1.remove(&self.ip);
+            }
+        }
+    }
+}
 
 /// One forward/domain row in the snapshot.
 #[derive(Debug, Clone, Default)]
@@ -361,7 +424,23 @@ async fn respond(stream: &mut TcpStream, status: &str, content_type: &str, body:
     let _ = stream.shutdown().await;
 }
 
-async fn handle_conn(mut stream: TcpStream, expected: Option<[u8; 32]>, snapshot: SnapshotFn) {
+async fn handle_conn(
+    stream: TcpStream,
+    expected: Option<[u8; 32]>,
+    snapshot: SnapshotFn,
+    deadline: Duration,
+) {
+    // One total deadline for the whole connection: head read,
+    // snapshot and response write together. On expiry the future
+    // (and with it the socket) is dropped.
+    let _ = timeout(deadline, handle_conn_inner(stream, expected, snapshot)).await;
+}
+
+async fn handle_conn_inner(
+    mut stream: TcpStream,
+    expected: Option<[u8; 32]>,
+    snapshot: SnapshotFn,
+) {
     // Read the request head (capped). Bodies are never read: this
     // is a read-only GET surface.
     let mut buf = Vec::with_capacity(4096);
@@ -454,15 +533,44 @@ async fn handle_conn(mut stream: TcpStream, expected: Option<[u8; 32]>, snapshot
 /// is aborted (config reload / shutdown). Binding is the caller's
 /// job so a reload can pre-bind the new address before swapping.
 pub async fn serve_dashboard(listener: TcpListener, token: Option<String>, snapshot: SnapshotFn) {
+    serve_dashboard_capped(
+        listener,
+        token,
+        snapshot,
+        MAX_DASHBOARD_CONNECTIONS,
+        MAX_DASHBOARD_CONNECTIONS_PER_IP,
+        CONN_DEADLINE,
+    )
+    .await
+}
+
+async fn serve_dashboard_capped(
+    listener: TcpListener,
+    token: Option<String>,
+    snapshot: SnapshotFn,
+    max_total: usize,
+    max_per_ip: usize,
+    deadline: Duration,
+) {
     let expected = token.as_deref().map(token_digest);
+    let limiter = DashLimiter::new(max_total, max_per_ip);
     let mut backoff = Duration::from_millis(100);
     loop {
         match listener.accept().await {
-            Ok((stream, _peer)) => {
+            Ok((stream, peer)) => {
                 backoff = Duration::from_millis(100);
+                let Some(guard) = limiter.try_acquire(peer.ip()) else {
+                    tracing::warn!(
+                        "dashboard connection from {} refused: connection cap reached",
+                        peer
+                    );
+                    drop(stream);
+                    continue;
+                };
                 let snapshot = snapshot.clone();
                 tokio::spawn(async move {
-                    handle_conn(stream, expected, snapshot).await;
+                    let _guard = guard;
+                    handle_conn(stream, expected, snapshot, deadline).await;
                 });
             }
             Err(e) => {
@@ -567,5 +675,99 @@ mod tests {
         assert!(json.contains("\"app.example.com\""));
         assert!(json.contains("\"http_port\": 8080"));
         assert!(json.contains("\"https_port\": null"));
+    }
+
+    fn test_snapshot() -> SnapshotFn {
+        Arc::new(|| Box::pin(async { DashboardSnapshot::default() }))
+    }
+
+    #[tokio::test]
+    async fn connection_cap_refuses_excess_and_recovers() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(serve_dashboard_capped(
+            listener,
+            None,
+            test_snapshot(),
+            1,
+            10,
+            Duration::from_secs(5),
+        ));
+        // First connection holds the only slot with a partial head.
+        let mut first = TcpStream::connect(addr).await.unwrap();
+        first.write_all(b"GET / HTTP/1.1\r\n").await.unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        // Second is refused at accept: closed without a response.
+        let mut second = TcpStream::connect(addr).await.unwrap();
+        second.write_all(b"GET / HTTP/1.1\r\n\r\n").await.unwrap();
+        let mut buf = [0u8; 64];
+        let n = timeout(Duration::from_secs(2), second.read(&mut buf))
+            .await
+            .expect("refused connection must close promptly")
+            .unwrap_or(0);
+        assert_eq!(n, 0, "over-cap connection got a response");
+        // Once the first goes away the slot frees up.
+        drop(first);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let mut third = TcpStream::connect(addr).await.unwrap();
+        third.write_all(b"GET / HTTP/1.1\r\n\r\n").await.unwrap();
+        let n = timeout(Duration::from_secs(2), third.read(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(String::from_utf8_lossy(&buf[..n]).contains("200"));
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn total_deadline_kills_slow_drip_and_wedged_snapshot() {
+        // Slow drip: partial head, then silence. The per-read
+        // timeout alone would allow this for a long time; the
+        // total deadline must close it.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(serve_dashboard_capped(
+            listener,
+            None,
+            test_snapshot(),
+            10,
+            10,
+            Duration::from_millis(200),
+        ));
+        let mut conn = TcpStream::connect(addr).await.unwrap();
+        conn.write_all(b"G").await.unwrap();
+        let mut buf = [0u8; 64];
+        let n = timeout(Duration::from_secs(2), conn.read(&mut buf))
+            .await
+            .expect("slow-drip connection must be closed by the deadline")
+            .unwrap_or(0);
+        assert_eq!(n, 0);
+        server.abort();
+
+        // Wedged snapshot provider: the deadline covers it too.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let wedged: SnapshotFn = Arc::new(|| {
+            Box::pin(async {
+                tokio::time::sleep(Duration::from_secs(30)).await;
+                DashboardSnapshot::default()
+            })
+        });
+        let server = tokio::spawn(serve_dashboard_capped(
+            listener,
+            None,
+            wedged,
+            10,
+            10,
+            Duration::from_millis(200),
+        ));
+        let mut conn = TcpStream::connect(addr).await.unwrap();
+        conn.write_all(b"GET / HTTP/1.1\r\n\r\n").await.unwrap();
+        let n = timeout(Duration::from_secs(2), conn.read(&mut buf))
+            .await
+            .expect("wedged snapshot must be cut by the deadline")
+            .unwrap_or(0);
+        assert_eq!(n, 0);
+        server.abort();
     }
 }

@@ -370,7 +370,10 @@ impl ProfileStore {
             .enumerate()
             .any(|(i, p)| Some(i) != except && p.name == name)
         {
-            return Err(format!("档案名已存在 profile name already exists: {}", name));
+            return Err(format!(
+                "档案名已存在 profile name already exists: {}",
+                name
+            ));
         }
         Ok(name)
     }
@@ -461,7 +464,9 @@ pub fn validate_profile_name(name: &str) -> Result<(), String> {
         return Err("档案名最长 64 字 profile name is at most 64 characters".to_string());
     }
     if name.chars().any(|c| c.is_control()) {
-        return Err("档案名不能含控制字符 profile name must not contain control characters".to_string());
+        return Err(
+            "档案名不能含控制字符 profile name must not contain control characters".to_string(),
+        );
     }
     Ok(())
 }
@@ -713,12 +718,8 @@ impl GuiConfig {
                 // GUIs. No profiles => old single-config file,
                 // migrated to one 默认 profile.
                 let profiles = loaded_profiles
-                    .and_then(|list| {
-                        ProfileStore::from_loaded(list, active_name.as_deref())
-                    })
-                    .unwrap_or_else(|| {
-                        ProfileStore::single(DEFAULT_PROFILE_NAME, flat.clone())
-                    });
+                    .and_then(|list| ProfileStore::from_loaded(list, active_name.as_deref()))
+                    .unwrap_or_else(|| ProfileStore::single(DEFAULT_PROFILE_NAME, flat.clone()));
                 let config = profiles.active_config().clone();
                 LoadedConfig {
                     config,
@@ -1165,7 +1166,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-#[test]
+    #[test]
     fn old_single_config_migrates_to_default_profile() {
         let dir = temp_dir("profile-migrate");
         let path = dir.join("gui.toml");

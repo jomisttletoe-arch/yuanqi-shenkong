@@ -56,10 +56,14 @@ class ClientsFragment : Fragment() {
     private fun refresh() {
         binding.textStatus.text = "正在读取在线设备…"
         showError(null)
+        val generation = activity().state.operatorGeneration
         Thread({
             try {
                 val clients = activity().operator().listClients()
-                activity().state.clients = clients
+                // A profile switch meanwhile owns the client list now.
+                if (activity().state.operatorGeneration == generation) {
+                    activity().state.clients = clients
+                }
                 activity().runOnUiThread {
                     if (_binding == null) return@runOnUiThread
                     showClients(clients)
@@ -67,7 +71,7 @@ class ClientsFragment : Fragment() {
                         if (clients.isEmpty()) "现在没有设备在线" else "共 ${clients.size} 台设备在线"
                 }
             } catch (e: Exception) {
-                activity().dropOperator()
+                activity().dropOperator(generation)
                 activity().runOnUiThread {
                     if (_binding == null) return@runOnUiThread
                     binding.textStatus.text = ""

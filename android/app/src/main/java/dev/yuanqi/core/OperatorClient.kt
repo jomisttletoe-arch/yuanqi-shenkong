@@ -9,8 +9,10 @@
 // announce OperatorHello, then route requests to a chosen tunnel
 // client — run a shell command, list a directory, download a file,
 // upload a file, watch a desktop. Downloads and uploads are verified
-// end to end with size + SHA-256, and a failed verification deletes the
-// half-written file instead of leaving it in place.
+// end to end with size + SHA-256; downloads land in a temp file first
+// (size-capped, never writing past the announced size) and are only
+// renamed over the target after verification, so a failed or hostile
+// transfer never truncates or deletes an existing local file.
 //
 // One persistent connection serves all operations: a background read
 // thread dispatches frames to the request that is waiting for them
@@ -170,6 +172,7 @@ class OperatorClient(
     }
 
     private fun runP2pAttempt(clientId: Int) {
+        val attemptGeneration = generation
         try {
             val serverAddr = try {
                 java.net.InetSocketAddress(
@@ -183,6 +186,9 @@ class OperatorClient(
             val requestId = nextId.getAndIncrement()
             val future = CompletableFuture<Frame>()
             pending[requestId] = future
+            // Route ownership: a P2pAnswer arriving over another
+            // client's direct link must not complete this request.
+            routes[requestId] = clientId
             val answer = try {
                 send(
                     Frame.P2pRequest(
@@ -200,7 +206,9 @@ class OperatorClient(
                 return
             } finally {
                 pending.remove(requestId)
+                routes.remove(requestId)
             }
+            if (generation != attemptGeneration) return
             if (answer !is Frame.P2pAnswer) return
             if (!answer.ok) {
                 p2pListener?.onState(
@@ -222,8 +230,10 @@ class OperatorClient(
             val link = p2pEstablish(
                 localPort, peerCandidates, keys, answer.sessionId, P2pRole.OPERATOR
             )
-            if (!p2pEnabled || !isConnected()) {
-                link.close()
+            if (!p2pEnabled || !isConnected() ||
+                generation != attemptGeneration
+            ) {
+                link.closeNow()
                 return
             }
             directLinks[clientId] = link
@@ -233,9 +243,12 @@ class OperatorClient(
             )
             directReadLoop(clientId, link)
         } catch (e: Exception) {
-            p2pListener?.onState(
-                clientId, false, "", "${e.message}; staying on relay"
-            )
+            // No stale status after disconnect / profile switch.
+            if (generation == attemptGeneration) {
+                p2pListener?.onState(
+                    clientId, false, "", "${e.message}; staying on relay"
+                )
+            }
         } finally {
             p2pAttempts.remove(clientId)
         }
@@ -264,6 +277,12 @@ class OperatorClient(
      * pending one-shot requests fail so callers can retry.
      */
     private fun onDirectLinkDead(clientId: Int) {
+        if (!isConnected()) {
+            // Full disconnect cleanup already failed every pending
+            // call and cleared state; restarting sessions over a
+            // dead relay (or reporting stale P2P state) is wrong.
+            return
+        }
         p2pListener?.onState(
             clientId, false, "", "direct link lost; back on relay"
         )
@@ -333,9 +352,17 @@ class OperatorClient(
     @Volatile
     private var connectingSocket: Socket? = null
 
-    /** Bumped by disconnect() so a connect in flight aborts before auth. */
+    /** Bumped by cleanup so a connect in flight aborts before auth. */
     @Volatile
     private var generation = 0
+
+    /** Why the connection was torn down; queue consumers poll this
+     *  (in short slices) so disconnect wakes them immediately
+     *  instead of leaving them parked until their long deadline. */
+    @Volatile
+    private var closedCause: IOException? = null
+
+    private val cleanupLock = Any()
 
     /** TLS facts of the current/last operator connection, if any. */
     @Volatile
@@ -379,6 +406,7 @@ class OperatorClient(
     @Throws(IOException::class)
     fun connect() {
         if (isConnected()) return
+        closedCause = null
         val connectGeneration = generation
         val connection = TlsConnector.connect(serverHost, serverPort, tlsOptions) { tlsSocket ->
             connectingSocket = tlsSocket
@@ -408,6 +436,9 @@ class OperatorClient(
                 null -> throw IOException("server closed connection during auth")
                 else -> throw IOException("server sent an unexpected frame during auth")
             }
+            if (generation != connectGeneration) {
+                throw IOException("operator disconnected while connecting")
+            }
             send(Frame.OperatorHello)
         } catch (e: IOException) {
             closeQuietly(s)
@@ -425,16 +456,74 @@ class OperatorClient(
 
     /** Close the operator connection. Pending calls fail with IOException. */
     fun disconnect() {
-        generation++
-        for (link in directLinks.values) link.close()
-        directLinks.clear()
-        closeQuietly(connectingSocket)
-        connectingSocket = null
-        closeQuietly(socket)
-        socket = null
-        out = null
-        clipboardListeners.clear()
-        failAllPending(IOException("operator disconnected"))
+        cleanup(IOException("operator disconnected"))
+    }
+
+    /**
+     * Unified teardown for disconnect(), a dead read loop, and a
+     * queue-overflow abort: bump the generation (in-flight connects
+     * and P2P attempts abort), force-close direct links and sockets
+     * (waking their readers), wake every queue consumer with a
+     * terminal frame, fail every pending future, notify clipboard
+     * listeners, and clear all session/route/listener state so a
+     * reconnect starts clean. Idempotent.
+     */
+    private fun cleanup(cause: IOException) {
+        val links: List<P2pLink>
+        val queuesSnapshot: Map<Int, LinkedBlockingQueue<Frame>>
+        val clipboardSnapshot: Map<Int, ClipboardListener>
+        val desktopSnapshot: Map<Int, DesktopListener>
+        synchronized(cleanupLock) {
+            generation++
+            closedCause = cause
+            links = directLinks.values.toList()
+            directLinks.clear()
+            p2pAttempts.clear()
+            queuesSnapshot = HashMap(queues)
+            queues.clear()
+            clipboardSnapshot = HashMap(clipboardListeners)
+            clipboardListeners.clear()
+            desktopSnapshot = HashMap(desktopListeners)
+            clipboardClients.clear()
+            desktopListeners.clear()
+            desktopLastSeq.clear()
+            desktopDiffDecoders.clear()
+            desktopParams.clear()
+            routes.clear()
+            closeQuietly(connectingSocket)
+            connectingSocket = null
+            closeQuietly(socket)
+            socket = null
+            out = null
+        }
+        // Force-close: graceful close() would leave direct readers
+        // parked until the link dead-timeout.
+        for (link in links) link.closeNow()
+        // Wake shell/download consumers now. Shell consumers take
+        // the ShellExit; download consumers take the FileDataEnd
+        // and then see closedCause and fail (temp file deleted,
+        // target untouched). A full queue is drained first — the
+        // terminal frame matters more than queued chunks.
+        for ((id, queue) in queuesSnapshot) {
+            queue.clear()
+            queue.offer(Frame.ShellExit(id, -1, cause.message ?: "disconnected"))
+            queue.offer(Frame.FileDataEnd(id))
+        }
+        // Desktop consumers have no disconnect callback; a failed
+        // ack is how the UI learns the session is gone and resets.
+        for (listener in desktopSnapshot.values) {
+            try {
+                listener.onAck(false, cause.message ?: "operator disconnected", 0, 0)
+            } catch (ignored: Exception) {
+            }
+        }
+        for (listener in clipboardSnapshot.values) {
+            try {
+                listener.onState(false, cause.message ?: "operator disconnected")
+            } catch (ignored: Exception) {
+            }
+        }
+        failAllPending(cause)
     }
 
     // -- clients ----------------------------------------------------------
@@ -488,8 +577,13 @@ class OperatorClient(
             while (true) {
                 val remaining = deadlineMs - System.currentTimeMillis()
                 if (remaining <= 0) throw IOException("timed out waiting for shell result")
-                val frame = queue.poll(remaining, TimeUnit.MILLISECONDS)
-                    ?: throw IOException("timed out waiting for shell result")
+                val frame = queue.poll(
+                    minOf(remaining, POLL_SLICE_MS), TimeUnit.MILLISECONDS
+                )
+                if (frame == null) {
+                    closedCause?.let { throw it }
+                    continue
+                }
                 when (frame) {
                     is Frame.ShellOutput -> {
                         if (frame.sessionId == sessionId) {
@@ -540,8 +634,13 @@ class OperatorClient(
 
     /**
      * Download [remotePath] from client [clientId] into [localFile],
-     * verifying size + SHA-256. A failed verification deletes the
-     * half-written file. [onProgress] gets (received, total) bytes.
+     * verifying size + SHA-256. The announced size is capped
+     * ([MAX_DOWNLOAD_SIZE]); bytes land in a temp file in the same
+     * directory and never exceed the announced size, and the temp
+     * file is renamed over [localFile] only after verification —
+     * a failed, oversize or disconnected transfer deletes the temp
+     * file and leaves any existing [localFile] untouched.
+     * [onProgress] gets (received, total) bytes.
      */
     @Throws(IOException::class)
     fun downloadFile(
@@ -558,6 +657,7 @@ class OperatorClient(
         queues[requestId] = queue
         val metaFuture = CompletableFuture<Frame>()
         pending[requestId] = metaFuture
+        var tmpFile: File? = null
         try {
             sendTo(clientId, Frame.FileGet(requestId, clientId, remotePath))
             val meta = try {
@@ -568,21 +668,44 @@ class OperatorClient(
             if (meta !is Frame.FileGetMeta) throw IOException("server sent an unexpected frame")
             if (!meta.ok) throw IOException("download failed: ${meta.message}")
             val expectedSize = meta.size
+            if (expectedSize < 0 || expectedSize > MAX_DOWNLOAD_SIZE) {
+                throw IOException(
+                    "download too large: $expectedSize bytes " +
+                        "(max ${MAX_DOWNLOAD_SIZE / (1024 * 1024)} MiB)"
+                )
+            }
             val expectedHash = meta.sha256
             pending.remove(requestId)
 
+            val parent = localFile.absoluteFile.parentFile
+                ?: throw IOException("download target has no directory")
+            parent.mkdirs()
+            val tmp = File.createTempFile(".ys-download-", ".tmp", parent)
+            tmpFile = tmp
             val digest = MessageDigest.getInstance("SHA-256")
             var received = 0L
-            FileOutputStream(localFile).use { fileOut ->
+            FileOutputStream(tmp).use { fileOut ->
                 val deadlineMs = System.currentTimeMillis() + 600_000
-                while (true) {
+                var done = false
+                while (!done) {
                     val remaining = deadlineMs - System.currentTimeMillis()
                     if (remaining <= 0) throw IOException("timed out waiting for file data")
-                    val frame = queue.poll(remaining, TimeUnit.MILLISECONDS)
-                        ?: throw IOException("timed out waiting for file data")
+                    val frame = queue.poll(
+                        minOf(remaining, POLL_SLICE_MS), TimeUnit.MILLISECONDS
+                    )
+                    if (frame == null) {
+                        closedCause?.let { throw it }
+                        continue
+                    }
                     when (frame) {
                         is Frame.FileData -> {
                             if (frame.requestId == requestId) {
+                                if (frame.data.size > expectedSize - received) {
+                                    throw IOException(
+                                        "received more than announced size " +
+                                            "($expectedSize bytes)"
+                                    )
+                                }
                                 received += frame.data.size
                                 digest.update(frame.data)
                                 fileOut.write(frame.data)
@@ -590,22 +713,40 @@ class OperatorClient(
                             }
                         }
                         is Frame.FileDataEnd -> {
-                            if (frame.requestId == requestId) break
+                            if (frame.requestId == requestId) {
+                                // Cleanup also offers FileDataEnd to
+                                // wake us; that is a failure, not a
+                                // completed transfer.
+                                closedCause?.let { throw it }
+                                done = true
+                            }
                         }
                         else -> { /* not for this transfer; ignore */ }
                     }
                 }
             }
             if (received != expectedSize) {
-                localFile.delete()
                 throw IOException("size mismatch: received $received bytes, expected $expectedSize")
             }
             val actual = digest.digest()
             if (!actual.contentEquals(expectedHash)) {
-                localFile.delete()
                 throw IOException("sha256 mismatch: download corrupted")
             }
+            // Verified: move into place (same directory, so the
+            // rename is atomic on the same filesystem).
+            if (!tmp.renameTo(localFile)) {
+                // Some filesystems refuse to rename over an
+                // existing file; only now is the old target removed.
+                if (localFile.exists() && !localFile.delete()) {
+                    throw IOException("cannot replace existing download target")
+                }
+                if (!tmp.renameTo(localFile)) {
+                    throw IOException("cannot move downloaded file into place")
+                }
+            }
+            tmpFile = null
         } finally {
+            tmpFile?.delete()
             queues.remove(requestId)
             pending.remove(requestId)
             routes.remove(requestId)
@@ -766,6 +907,7 @@ class OperatorClient(
             return result.monitors
         } finally {
             pending.remove(requestId)
+            routes.remove(requestId)
         }
     }
 
@@ -861,17 +1003,29 @@ class OperatorClient(
             // connection broke; fall through to cleanup
         } finally {
             closeQuietly(ownSocket)
-            // Only clear shared state when this loop still owns the
-            // current connection (a reconnect may have replaced it).
+            // Only tear down shared state when this loop still owns
+            // the current connection (a reconnect may have replaced
+            // it); cleanup wakes every consumer, not just futures.
             if (socket === ownSocket) {
-                socket = null
-                out = null
-                failAllPending(IOException("server closed the connection"))
+                cleanup(IOException("server closed the connection"))
             }
         }
     }
 
+    /**
+     * Route one inbound frame. [sourceClientId] is set when the
+     * frame arrived over that client's P2P direct link: such a
+     * frame may only complete requests/sessions routed to that
+     * same client (routes[id] == sourceClientId). Without this, any
+     * client with a direct link could forge shell/file/desktop/
+     * clipboard answers for another client's session ids. Relay
+     * frames (source null) come from the server, which routes by
+     * construction. Server-only answers (ClientsList) are never
+     * accepted over a direct link.
+     */
     private fun dispatch(frame: Frame, sourceClientId: Int? = null) {
+        fun owned(id: Int): Boolean =
+            sourceClientId == null || routes[id] == sourceClientId
         when (frame) {
             is Frame.Ping -> {
                 try {
@@ -883,26 +1037,62 @@ class OperatorClient(
                 } catch (ignored: IOException) {
                 }
             }
-            is Frame.P2pAnswer -> pending[frame.requestId]?.complete(frame)
+            is Frame.P2pAnswer -> {
+                if (owned(frame.requestId)) {
+                    pending[frame.requestId]?.complete(frame)
+                }
+            }
             is Frame.Pong -> { /* keepalive answer; nothing to do */ }
-            is Frame.ClientsList -> listClientsFuture?.complete(frame.clients)
-            is Frame.ShellOutput -> offerBounded(frame.sessionId, frame)
-            is Frame.ShellExit -> offerBounded(frame.sessionId, frame)
-            is Frame.FileListResult -> pending[frame.requestId]?.complete(frame)
-            is Frame.FileGetMeta -> pending[frame.requestId]?.complete(frame)
-            is Frame.FileData -> offerBounded(frame.requestId, frame)
-            is Frame.FileDataEnd -> offerBounded(frame.requestId, frame)
-            is Frame.FilePutAck -> pending[frame.requestId]?.complete(frame)
-            is Frame.FileResult -> pending[frame.requestId]?.complete(frame)
+            is Frame.ClientsList -> {
+                if (sourceClientId == null) {
+                    listClientsFuture?.complete(frame.clients)
+                }
+            }
+            is Frame.ShellOutput -> {
+                if (owned(frame.sessionId)) offerBounded(frame.sessionId, frame)
+            }
+            is Frame.ShellExit -> {
+                if (owned(frame.sessionId)) offerBounded(frame.sessionId, frame)
+            }
+            is Frame.FileListResult -> {
+                if (owned(frame.requestId)) {
+                    pending[frame.requestId]?.complete(frame)
+                }
+            }
+            is Frame.FileGetMeta -> {
+                if (owned(frame.requestId)) {
+                    pending[frame.requestId]?.complete(frame)
+                }
+            }
+            is Frame.FileData -> {
+                if (owned(frame.requestId)) offerBounded(frame.requestId, frame)
+            }
+            is Frame.FileDataEnd -> {
+                if (owned(frame.requestId)) offerBounded(frame.requestId, frame)
+            }
+            is Frame.FilePutAck -> {
+                if (owned(frame.requestId)) {
+                    pending[frame.requestId]?.complete(frame)
+                }
+            }
+            is Frame.FileResult -> {
+                if (owned(frame.requestId)) {
+                    pending[frame.requestId]?.complete(frame)
+                }
+            }
             is Frame.DesktopStartAck -> {
+                if (!owned(frame.sessionId)) return
                 desktopListeners[frame.sessionId]?.onAck(frame.ok, frame.message, frame.width, frame.height)
                 if (!frame.ok) {
                     desktopListeners.remove(frame.sessionId)
                     desktopLastSeq.remove(frame.sessionId)
                     desktopDiffDecoders.remove(frame.sessionId)
+                    desktopParams.remove(frame.sessionId)
+                    routes.remove(frame.sessionId)
                 }
             }
             is Frame.DesktopFrame -> {
+                if (!owned(frame.sessionId)) return
                 val listener = desktopListeners[frame.sessionId] ?: return
                 if (frame.format == DESKTOP_FORMAT_DIFF) {
                     // Diff frames are judged by the decoder (base
@@ -955,12 +1145,20 @@ class OperatorClient(
                 listener.onFrame(frame.seq, frame.width, frame.height, frame.format, frame.data)
             }
             is Frame.DesktopStop -> {
+                if (!owned(frame.sessionId)) return
                 desktopListeners.remove(frame.sessionId)
                 desktopLastSeq.remove(frame.sessionId)
                 desktopDiffDecoders.remove(frame.sessionId)
+                desktopParams.remove(frame.sessionId)
+                routes.remove(frame.sessionId)
             }
-            is Frame.DesktopMonitors -> pending[frame.requestId]?.complete(frame)
+            is Frame.DesktopMonitors -> {
+                if (owned(frame.requestId)) {
+                    pending[frame.requestId]?.complete(frame)
+                }
+            }
             is Frame.DesktopSelectMonitorAck -> {
+                if (!owned(frame.sessionId)) return
                 // Canvas changed: the next frame is a keyframe at
                 // the new size; reset diff state so a delta that
                 // raced the switch cannot tear the picture.
@@ -970,17 +1168,25 @@ class OperatorClient(
                 )
             }
             is Frame.DesktopCursor -> {
-                desktopListeners[frame.sessionId]?.onCursor(frame.x, frame.y, frame.visible)
+                if (owned(frame.sessionId)) {
+                    desktopListeners[frame.sessionId]
+                        ?.onCursor(frame.x, frame.y, frame.visible)
+                }
             }
             is Frame.ClipboardSyncState -> {
+                if (!owned(frame.sessionId)) return
                 val listener = clipboardListeners[frame.sessionId]
                 if (!frame.enabled) {
                     clipboardListeners.remove(frame.sessionId)
+                    clipboardClients.remove(frame.sessionId)
+                    routes.remove(frame.sessionId)
                 }
                 listener?.onState(frame.enabled, frame.message)
             }
             is Frame.ClipboardSet -> {
-                clipboardListeners[frame.sessionId]?.onText(frame.data)
+                if (owned(frame.sessionId)) {
+                    clipboardListeners[frame.sessionId]?.onText(frame.data)
+                }
             }
             else -> { /* tunnel-only or unknown frame; ignore */ }
         }
@@ -995,12 +1201,13 @@ class OperatorClient(
     private fun offerBounded(id: Int, frame: Frame) {
         val queue = queues[id] ?: return
         if (!queue.offer(frame)) {
-            disconnect()
+            cleanup(IOException("stream consumer too slow; connection closed"))
         }
     }
 
     private fun failAllPending(e: IOException) {
         listClientsFuture?.completeExceptionally(e)
+        listClientsFuture = null
         for (f in pending.values) f.completeExceptionally(e)
         pending.clear()
     }
@@ -1015,5 +1222,11 @@ class OperatorClient(
     companion object {
         /** Streaming queue bound: 256 frames x 32 KiB chunks = 8 MiB max. */
         private const val QUEUE_CAP = 256
+
+        /** Largest download accepted (mirrors the Rust MAX_FILE_SIZE). */
+        private const val MAX_DOWNLOAD_SIZE = 100L * 1024 * 1024
+
+        /** Queue poll slice, so closedCause is noticed promptly. */
+        private const val POLL_SLICE_MS = 250L
     }
 }

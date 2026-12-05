@@ -37,6 +37,9 @@
 //! # Optional: per-client tokens. When this table is non-empty the
 //! # shared [server] token no longer authenticates clients; each
 //! # client must present its own token and announce the matching name.
+//! # Per-name rules (client_ports / client_domains / client_rates)
+//! # require this table: under the shared token any client could
+//! # claim any name, so the server refuses that combination.
 //! # [server.client_tokens]
 //! # office-pc = "YOUR-SECRET-PER-CLIENT-TOKEN-32-CHARS-MIN"
 //!
@@ -224,6 +227,8 @@ pub struct ServerSection {
     #[serde(default)]
     pub client_rates: HashMap<String, u64>,
     /// Enable the read-only status dashboard (default off).
+    /// `false` disables it unconditionally, even when
+    /// `dashboard_listen` / `dashboard_token` are also present.
     pub dashboard: Option<bool>,
     /// Dashboard bind address (default 127.0.0.1:7500). A
     /// non-loopback bind requires `dashboard_token`.
@@ -677,8 +682,8 @@ mod tests {
         );
         let d = DomainForward::parse("app.example.com:8443", ForwardKind::HttpsDomain).unwrap();
         assert_eq!((d.local_host.as_str(), d.local_port), ("127.0.0.1", 8443));
-        let d = DomainForward::parse("app.example.com:[::1]:8443", ForwardKind::HttpsDomain)
-            .unwrap();
+        let d =
+            DomainForward::parse("app.example.com:[::1]:8443", ForwardKind::HttpsDomain).unwrap();
         assert_eq!((d.local_host.as_str(), d.local_port), ("::1", 8443));
         assert!(DomainForward::parse("app.example.com:80", ForwardKind::Tcp).is_err());
         assert!(DomainForward::parse("not a domain:80", ForwardKind::HttpDomain).is_err());

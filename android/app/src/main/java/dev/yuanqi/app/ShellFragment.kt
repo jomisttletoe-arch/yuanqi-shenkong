@@ -95,6 +95,7 @@ class ShellFragment : Fragment() {
         binding.textOutput.text = ""
         binding.textExit.text = "运行中…"
         binding.buttonRun.isEnabled = false
+        val generation = activity().state.operatorGeneration
         Thread({
             try {
                 val code = activity().operator().runShell(
@@ -131,7 +132,7 @@ class ShellFragment : Fragment() {
                     binding.buttonRun.isEnabled = true
                 }
             } catch (e: Exception) {
-                activity().dropOperator()
+                activity().dropOperator(generation)
                 activity().runOnUiThread {
                     if (_binding == null) return@runOnUiThread
                     binding.textExit.text = ""

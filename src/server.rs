@@ -80,6 +80,13 @@ pub const MAX_UDP_PPS_PER_SESSION: u32 = 1000;
 const GATEWAY_HEAD_CAP: usize = 16 * 1024;
 /// Gateway head read deadline.
 const GATEWAY_HEAD_TIMEOUT: Duration = Duration::from_secs(10);
+/// Concurrent gateway connections still in the head-read/routing
+/// phase (total / per source IP). Established streams are capped
+/// separately per client; without this, unauthenticated slow-loris
+/// connections to the gateway ports could spawn tasks without
+/// bound for the whole head deadline.
+pub const MAX_GATEWAY_CONNECTIONS: usize = 2048;
+pub const MAX_GATEWAY_CONNECTIONS_PER_IP: usize = 256;
 /// Per-client open proxied streams cap.
 pub const MAX_STREAMS_PER_CLIENT: usize = 512;
 /// Per-client concurrent shell runs cap.
@@ -331,6 +338,15 @@ impl LiveConfig {
         }
     }
 
+    /// Any per-client-name rule configured (port/domain allowlist
+    /// or rate override). Such rules are only meaningful when the
+    /// name is bound to a per-client credential.
+    fn has_per_name_rules(&self) -> bool {
+        !self.client_ports.is_empty()
+            || !self.client_domains.is_empty()
+            || !self.client_rates.is_empty()
+    }
+
     fn gateway_enabled(&self, kind: ForwardKind) -> bool {
         match kind {
             ForwardKind::HttpDomain => self.http_port.is_some(),
@@ -342,12 +358,16 @@ impl LiveConfig {
 
 /// Dashboard options from the three config/CLI parts. Any part
 /// present enables the dashboard; the bind defaults to loopback.
+/// An explicit `dashboard = false` disables it unconditionally,
+/// even when a listen address or token is also present (a stale
+/// token left in the file must not resurrect a dashboard the
+/// operator turned off).
 pub fn dashboard_from_parts(
     enabled: Option<bool>,
     listen: Option<&str>,
     token: Option<String>,
 ) -> Result<Option<DashboardOptions>> {
-    if enabled == Some(false) && listen.is_none() && token.is_none() {
+    if enabled == Some(false) {
         return Ok(None);
     }
     if enabled != Some(true) && listen.is_none() && token.is_none() {
@@ -375,6 +395,13 @@ enum Credential {
 
 struct Credentials {
     entries: Vec<([u8; 32], Credential)>,
+    /// Digests of every credential token (shared, operator,
+    /// per-client), for checking a dashboard token introduced by
+    /// hot reload against them. The dashboard token itself is
+    /// deliberately not in here.
+    credential_digests: Vec<[u8; 32]>,
+    /// True when per-client tokens bind names to credentials.
+    named_clients: bool,
 }
 
 fn token_digest(token: &str) -> [u8; 32] {
@@ -453,7 +480,46 @@ impl Credentials {
                 );
             }
         }
-        Ok(Credentials { entries })
+        // Per-name rules (port/domain allowlists, rate overrides)
+        // key on the hello name. Under the shared client token any
+        // client can claim any name, so the rules would be
+        // unenforceable decoration — refuse the combination at
+        // startup instead of silently pretending they protect
+        // something.
+        if opts.client_tokens.is_empty()
+            && (!opts.client_ports.is_empty()
+                || !opts.client_domains.is_empty()
+                || !opts.client_rates.is_empty())
+        {
+            anyhow::bail!(
+                "per-client rules (client_ports / client_domains / client_rates) \
+                 require per-client tokens (client_tokens): with the shared \
+                 client token any client can claim any name, so name-keyed \
+                 rules cannot be enforced"
+            );
+        }
+        // The dashboard token must differ from every credential
+        // token: it is a read-only status credential and must
+        // never double as a client/operator credential (or the
+        // reverse). Checked manually (not via `push`) so that
+        // `credential_digests` below excludes it.
+        if let Some(token) = opts.dashboard.as_ref().and_then(|d| d.token.as_ref()) {
+            validate_token(token, "dashboard token")?;
+            let digest = token_digest(token);
+            if seen_digests.iter().any(|d| digests_match(d, &digest)) {
+                anyhow::bail!(
+                    "dashboard token duplicates another configured token; \
+                     dashboard, client, operator and per-client tokens \
+                     must all differ"
+                );
+            }
+        }
+        let credential_digests = seen_digests;
+        Ok(Credentials {
+            entries,
+            credential_digests,
+            named_clients: !opts.client_tokens.is_empty(),
+        })
     }
 
     /// Match a presented token against every configured credential
@@ -472,6 +538,36 @@ impl Credentials {
 
     fn has_operator(&self) -> bool {
         self.entries.iter().any(|(_, c)| *c == Credential::Operator)
+    }
+
+    /// Validate a (possibly reloaded) live config against the
+    /// startup credentials: per-name rules need named clients, and
+    /// a dashboard token must not duplicate any credential token.
+    fn check_live_config(&self, live: &LiveConfig) -> Result<()> {
+        if !self.named_clients && live.has_per_name_rules() {
+            anyhow::bail!(
+                "per-client rules (client_ports / client_domains / client_rates) \
+                 require per-client tokens (client_tokens): with the shared \
+                 client token any client can claim any name, so name-keyed \
+                 rules cannot be enforced; restart with per-client tokens \
+                 to use them"
+            );
+        }
+        if let Some(token) = live.dashboard.as_ref().and_then(|d| d.token.as_ref()) {
+            let digest = token_digest(token);
+            if self
+                .credential_digests
+                .iter()
+                .any(|d| digests_match(d, &digest))
+            {
+                anyhow::bail!(
+                    "dashboard token duplicates another configured token; \
+                     dashboard, client, operator and per-client tokens \
+                     must all differ"
+                );
+            }
+        }
+        Ok(())
     }
 }
 
@@ -584,9 +680,26 @@ impl AuthLimiter {
 }
 
 /// Global + per-IP concurrent connection caps.
-#[derive(Default)]
 struct ConnLimiter {
     inner: StdMutex<(usize, HashMap<IpAddr, usize>)>,
+    max_total: usize,
+    max_per_ip: usize,
+}
+
+impl Default for ConnLimiter {
+    fn default() -> Self {
+        ConnLimiter::new(MAX_CONNECTIONS, MAX_CONNECTIONS_PER_IP)
+    }
+}
+
+impl ConnLimiter {
+    fn new(max_total: usize, max_per_ip: usize) -> ConnLimiter {
+        ConnLimiter {
+            inner: StdMutex::new((0, HashMap::new())),
+            max_total,
+            max_per_ip,
+        }
+    }
 }
 
 struct ConnGuard {
@@ -598,7 +711,7 @@ impl ConnLimiter {
     fn try_acquire(self: &Arc<Self>, ip: IpAddr) -> Option<ConnGuard> {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let per_ip = inner.1.get(&ip).copied().unwrap_or(0);
-        if inner.0 >= MAX_CONNECTIONS || per_ip >= MAX_CONNECTIONS_PER_IP {
+        if inner.0 >= self.max_total || per_ip >= self.max_per_ip {
             return None;
         }
         inner.0 += 1;
@@ -717,6 +830,48 @@ struct PendingEntry {
     last_activity: Instant,
     /// True once the client acknowledged / started answering.
     established: bool,
+    /// Absolute expiry for long-running requests whose legitimate
+    /// silence can exceed the idle TTL (a shell command with its
+    /// own timeout): the entry lives until this instant no matter
+    /// how quiet it is, and expires then even if output trickles.
+    deadline: Option<Instant>,
+}
+
+/// How long a shell pending entry may live: the command's own
+/// timeout (0 = 60 s default, capped at 3600 s, mirroring the
+/// client clamp) plus grace for the exit frame to arrive. A
+/// silent long-running command must not be killed by the generic
+/// idle TTL at 120 s.
+fn shell_pending_lifetime(timeout_secs: u32) -> Duration {
+    let effective = if timeout_secs == 0 {
+        60
+    } else {
+        timeout_secs.min(3600)
+    };
+    Duration::from_secs(effective as u64 + 30)
+}
+
+/// Whether a pending entry has expired at `now`.
+fn pending_expired(kind: PendingKind, entry: &PendingEntry, now: Instant) -> bool {
+    match kind {
+        // Clipboard sync is a long-lived session that may sit idle
+        // for hours between copies; it ends on disconnect/stop.
+        PendingKind::Clipboard => false,
+        // An established desktop session is likewise long-lived:
+        // a static screen (or a paused capture) sends nothing for
+        // far longer than the idle TTL. It ends on stop,
+        // disconnect, or operator disconnect — not TTL. Only the
+        // pre-ack wait is TTL-bound.
+        PendingKind::Desktop if entry.established => false,
+        // A shell lives by its command timeout, not by output
+        // activity: silence is not death, and output past the
+        // deadline does not extend it.
+        PendingKind::Shell => match entry.deadline {
+            Some(deadline) => now > deadline,
+            None => now.duration_since(entry.last_activity) > PENDING_TTL,
+        },
+        _ => now.duration_since(entry.last_activity) > PENDING_TTL,
+    }
 }
 
 type PendingKey = (u32, PendingKind, u32); // (operator session, kind, wire id)
@@ -1308,13 +1463,7 @@ impl Hub {
                 let now = Instant::now();
                 let keys: Vec<PendingKey> = pending
                     .iter()
-                    // Clipboard sync is a long-lived session like
-                    // desktop, but may sit idle for hours between
-                    // copies; it ends on disconnect/stop, not TTL.
-                    .filter(|((_, kind, _), e)| {
-                        *kind != PendingKind::Clipboard
-                            && now.duration_since(e.last_activity) > PENDING_TTL
-                    })
+                    .filter(|((_, kind, _), e)| pending_expired(*kind, e, now))
                     .map(|(k, _)| *k)
                     .collect();
                 keys.into_iter()
@@ -1364,6 +1513,8 @@ struct ServerState {
     live: RwLock<LiveConfig>,
     auth_limiter: Arc<AuthLimiter>,
     conn_limiter: Arc<ConnLimiter>,
+    /// Cap on gateway connections in the head-read/routing phase.
+    gateway_limiter: Arc<ConnLimiter>,
     hub: Arc<Hub>,
     /// Process-wide traffic total; each connection counts into a
     /// child of this (see `handle_connection`).
@@ -1395,6 +1546,24 @@ struct ReloadBaseline {
     tls_cert_dir: Option<PathBuf>,
     tls_names: Vec<String>,
     tls_client_ca: Option<PathBuf>,
+    /// Which credential/mTLS keys the config file itself held at
+    /// startup. Deleting one of those keys is a removal attempt,
+    /// not "unchanged": credentials cannot be removed (or mTLS
+    /// turned off) by hot reload, and silently keeping the old
+    /// value would leave the operator believing a compromised
+    /// token / the mTLS requirement is gone when it is not.
+    /// Keys that came from CLI/env instead stay absent-tolerant.
+    file_keys: FileCredentialKeys,
+}
+
+#[derive(Default, Clone, Copy)]
+struct FileCredentialKeys {
+    token: bool,
+    operator_token: bool,
+    client_tokens: bool,
+    tls_cert: bool,
+    tls_key: bool,
+    tls_client_ca: bool,
 }
 
 impl ReloadBaseline {
@@ -1414,6 +1583,22 @@ impl ReloadBaseline {
             tls_cert_dir: opts.tls.cert_dir.clone(),
             tls_names: opts.tls.names.clone(),
             tls_client_ca: opts.tls.client_ca.clone(),
+            file_keys: FileCredentialKeys::default(),
+        }
+    }
+
+    /// Record which credential/mTLS keys the startup config file
+    /// held, so a later deletion of one is caught by `check_file`.
+    fn note_file_presence(&mut self, cfg: &FileConfig) {
+        if let Some(srv) = &cfg.server {
+            self.file_keys = FileCredentialKeys {
+                token: srv.token.is_some(),
+                operator_token: srv.operator_token.is_some(),
+                client_tokens: !srv.client_tokens.is_empty(),
+                tls_cert: srv.tls_cert.is_some(),
+                tls_key: srv.tls_key.is_some(),
+                tls_client_ca: srv.tls_client_ca.is_some(),
+            };
         }
     }
 
@@ -1426,6 +1611,36 @@ impl ReloadBaseline {
             .server
             .as_ref()
             .ok_or_else(|| anyhow::anyhow!("config file has no [server] section"))?;
+        // Deleting a credential/mTLS key that the file held at
+        // startup is rejected whole: the old value stays active
+        // until a restart, and the operator is told so instead of
+        // believing the removal took effect.
+        let removed = |what: &str| -> anyhow::Error {
+            anyhow::anyhow!(
+                "{} was removed from the config file: credentials and mTLS \
+                 cannot be removed by hot reload and the old value is still \
+                 active; restart required, reload rejected",
+                what
+            )
+        };
+        if self.file_keys.token && srv.token.is_none() {
+            return Err(removed("client token"));
+        }
+        if self.file_keys.operator_token && srv.operator_token.is_none() {
+            return Err(removed("operator token"));
+        }
+        if self.file_keys.client_tokens && srv.client_tokens.is_empty() {
+            return Err(removed("per-client tokens"));
+        }
+        if self.file_keys.tls_client_ca && srv.tls_client_ca.is_none() {
+            return Err(removed("tls_client_ca (mTLS)"));
+        }
+        if self.file_keys.tls_cert && srv.tls_cert.is_none() {
+            return Err(removed("tls_cert"));
+        }
+        if self.file_keys.tls_key && srv.tls_key.is_none() {
+            return Err(removed("tls_key"));
+        }
         if let Some(listen) = &srv.listen {
             let addr = crate::config::parse_socket_addr(listen)
                 .map_err(|e| anyhow::anyhow!("bad listen in config: {}", e))?;
@@ -1492,6 +1707,7 @@ pub async fn run_server(opts: ServerOptions) -> Result<()> {
     let credentials = Credentials::build(&opts)?;
     let live = LiveConfig::from_options(&opts);
     live.validate()?;
+    credentials.check_live_config(&live)?;
     if opts.http_port == Some(opts.listen.port()) && opts.bind_host == opts.listen.ip() {
         anyhow::bail!("http_port collides with the control listen address");
     }
@@ -1532,7 +1748,14 @@ pub async fn run_server(opts: ServerOptions) -> Result<()> {
         );
     }
     let listener = TcpListener::bind(opts.listen).await?;
-    let baseline = ReloadBaseline::from_options(&opts);
+    let mut baseline = ReloadBaseline::from_options(&opts);
+    if let Some(config_path) = &opts.config_path {
+        // Remember which credential/mTLS keys the file held, so
+        // deleting one later is a rejected removal, not a silent
+        // keep-the-old-value (see ReloadBaseline::file_keys).
+        let cfg = FileConfig::load(config_path)?;
+        baseline.note_file_presence(&cfg);
+    }
     let state = Arc::new(ServerState {
         credentials,
         bind_host: opts.bind_host,
@@ -1540,6 +1763,10 @@ pub async fn run_server(opts: ServerOptions) -> Result<()> {
         live: RwLock::new(live),
         auth_limiter: Arc::new(AuthLimiter::default()),
         conn_limiter: Arc::new(ConnLimiter::default()),
+        gateway_limiter: Arc::new(ConnLimiter::new(
+            MAX_GATEWAY_CONNECTIONS,
+            MAX_GATEWAY_CONNECTIONS_PER_IP,
+        )),
         hub: Arc::new(Hub::new()),
         traffic_total: TrafficCounters::new(),
         mtls_required: identity.client_auth_required,
@@ -1562,10 +1789,7 @@ pub async fn run_server(opts: ServerOptions) -> Result<()> {
     // back to the observed-IP guess and punching may still work.
     match crate::p2p::bind_reuse_udp_addr(opts.listen) {
         Ok(socket) => {
-            tracing::info!(
-                "p2p udp reflector listening on udp/{}",
-                opts.listen.port()
-            );
+            tracing::info!("p2p udp reflector listening on udp/{}", opts.listen.port());
             tokio::spawn(crate::p2p::run_reflector(socket));
         }
         Err(e) => {
@@ -2553,12 +2777,22 @@ async fn run_tunnel_loop(
                 )
                 .await;
             }
-            Frame::DesktopCursor { session_id, x, y, visible } => {
+            Frame::DesktopCursor {
+                session_id,
+                x,
+                y,
+                visible,
+            } => {
                 relay_to_operator(
                     &session,
                     &[PendingKind::Desktop],
                     session_id,
-                    Frame::DesktopCursor { session_id, x, y, visible },
+                    Frame::DesktopCursor {
+                        session_id,
+                        x,
+                        y,
+                        visible,
+                    },
                     false,
                 )
                 .await;
@@ -2659,9 +2893,10 @@ async fn run_tunnel_loop(
                             (
                                 true,
                                 p.token,
-                                crate::p2p::format_candidates(
-                                    &crate::p2p::with_observed(&parsed, peer.ip()),
-                                ),
+                                crate::p2p::format_candidates(&crate::p2p::with_observed(
+                                    &parsed,
+                                    peer.ip(),
+                                )),
                                 message,
                             )
                         } else if ok {
@@ -3534,9 +3769,21 @@ async fn gateway_loop(state: Arc<ServerState>, listener: TcpListener, kind: Forw
         match listener.accept().await {
             Ok((conn, peer)) => {
                 backoff = Duration::from_millis(100);
+                let Some(guard) = state.gateway_limiter.try_acquire(peer.ip()) else {
+                    tracing::warn!(
+                        "{} gateway connection from {} refused: connection cap reached",
+                        kind.as_str(),
+                        peer
+                    );
+                    drop(conn);
+                    continue;
+                };
                 set_keepalive(&conn);
                 let state = state.clone();
                 tokio::spawn(async move {
+                    // Held for the head-read/routing phase; once
+                    // routed, the stream is capped per client.
+                    let _guard = guard;
                     handle_gateway_conn(state, conn, peer, kind).await;
                 });
             }
@@ -4039,6 +4286,7 @@ async fn reload_config(state: &Arc<ServerState>, path: &std::path::Path) -> Resu
     state.baseline.check_file(&cfg)?;
     let candidate = LiveConfig::from_file(&cfg)?;
     candidate.validate()?;
+    state.credentials.check_live_config(&candidate)?;
     let prebound = prebind_gateways_and_dashboard(state, &candidate).await?;
     // Point of no return: swap, install, reconcile.
     *state.live.write().await = candidate.clone();
@@ -4111,6 +4359,7 @@ async fn start_pending(
     operator_tx: &FrameSink,
     operator_state: &Arc<OperatorState>,
     original_id: u32,
+    deadline: Option<Instant>,
     build_frame: impl FnOnce(u32) -> Frame,
 ) -> std::result::Result<u32, String> {
     let wire_id = {
@@ -4154,11 +4403,24 @@ async fn start_pending(
                 original_id,
                 last_activity: Instant::now(),
                 established: false,
+                deadline,
             },
         );
         wire_id
     };
     let frame = build_frame(wire_id);
+    // Pre-validate: an over-long string field (shell command,
+    // path) fails this request with a visible error instead of
+    // being dropped by the writer task while the operator waits
+    // for a reply that will never come.
+    if let Err(e) = frame.validate_encodable() {
+        session
+            .pending
+            .lock()
+            .await
+            .remove(&(operator_id, kind, wire_id));
+        return Err(format!("request cannot be sent: {}", e));
+    }
     let sent = timeout(Duration::from_secs(5), session.tx.send_control(frame))
         .await
         .map(|r| r.is_ok())
@@ -4244,6 +4506,7 @@ async fn run_operator_loop(
                         &tx,
                         &op_state,
                         session_id,
+                        Some(Instant::now() + shell_pending_lifetime(timeout_secs)),
                         |wire_id| Frame::ShellRun {
                             session_id: wire_id,
                             client_id,
@@ -4291,6 +4554,7 @@ async fn run_operator_loop(
                         &tx,
                         &op_state,
                         request_id,
+                        None,
                         |wire_id| Frame::FileList {
                             request_id: wire_id,
                             client_id,
@@ -4338,6 +4602,7 @@ async fn run_operator_loop(
                         &tx,
                         &op_state,
                         request_id,
+                        None,
                         |wire_id| Frame::FileGet {
                             request_id: wire_id,
                             client_id,
@@ -4392,6 +4657,7 @@ async fn run_operator_loop(
                         &tx,
                         &op_state,
                         request_id,
+                        None,
                         |wire_id| Frame::FilePut {
                             request_id: wire_id,
                             client_id,
@@ -4551,6 +4817,7 @@ async fn run_operator_loop(
                         &tx,
                         &op_state,
                         session_id,
+                        None,
                         |wire_id| Frame::DesktopStart {
                             session_id: wire_id,
                             client_id,
@@ -4685,6 +4952,7 @@ async fn run_operator_loop(
                         &tx,
                         &op_state,
                         request_id,
+                        None,
                         |wire_id| Frame::DesktopMonitorsRequest {
                             request_id: wire_id,
                             client_id,
@@ -4705,7 +4973,10 @@ async fn run_operator_loop(
                     }
                 }
             },
-            Frame::DesktopSelectMonitor { session_id, monitor } => {
+            Frame::DesktopSelectMonitor {
+                session_id,
+                monitor,
+            } => {
                 let target = op_state
                     .desktop_sessions
                     .lock()
@@ -4752,6 +5023,7 @@ async fn run_operator_loop(
                         &tx,
                         &op_state,
                         session_id,
+                        None,
                         |wire_id| Frame::ClipboardSyncState {
                             session_id: wire_id,
                             enabled: true,
@@ -4921,11 +5193,7 @@ async fn run_operator_loop(
                             }
                         };
                         if over_cap {
-                            send_operator(
-                                &tx,
-                                refuse("too many pending p2p requests"),
-                            )
-                            .await;
+                            send_operator(&tx, refuse("too many pending p2p requests")).await;
                             continue;
                         }
                         let offer_candidates = crate::p2p::format_candidates(
@@ -5046,6 +5314,214 @@ mod tests {
         // Shared client token no longer authenticates once per-client
         // tokens exist.
         assert_eq!(creds.match_token(CLIENT_TOKEN), None);
+    }
+
+    #[test]
+    fn dashboard_false_disables_unconditionally() {
+        // Stale listen/token left in the file must not resurrect
+        // a dashboard the operator explicitly turned off.
+        assert!(
+            dashboard_from_parts(Some(false), Some("127.0.0.1:7500"), Some("d".repeat(32)),)
+                .unwrap()
+                .is_none()
+        );
+        assert!(dashboard_from_parts(Some(false), None, None)
+            .unwrap()
+            .is_none());
+        // Without the explicit false, a token alone still enables.
+        assert!(dashboard_from_parts(None, None, Some("d".repeat(32)))
+            .unwrap()
+            .is_some());
+    }
+
+    #[test]
+    fn shared_token_with_per_name_rules_refused() {
+        // Each per-name rule kind under the shared token: refused.
+        for mutate in [
+            (|o: &mut ServerOptions| {
+                o.client_ports.insert("office".to_string(), vec![8080]);
+            }) as fn(&mut ServerOptions),
+            |o: &mut ServerOptions| {
+                o.client_domains
+                    .insert("office".to_string(), vec!["app.example.com".to_string()]);
+            },
+            |o: &mut ServerOptions| {
+                o.client_rates.insert("office".to_string(), 1024);
+            },
+        ] {
+            let mut opts = test_options("127.0.0.1:0".parse().unwrap());
+            mutate(&mut opts);
+            let err = Credentials::build(&opts).err().expect("must refuse");
+            assert!(err.to_string().contains("per-client tokens"), "{}", err);
+        }
+        // With a per-client token binding the name, rules are fine.
+        let mut opts = test_options("127.0.0.1:0".parse().unwrap());
+        opts.client_tokens.insert(
+            "office".to_string(),
+            "per-client-token-for-tests-012345678".to_string(),
+        );
+        opts.client_ports.insert("office".to_string(), vec![8080]);
+        assert!(Credentials::build(&opts).is_ok());
+        // Reload path: introducing rules under shared auth is
+        // refused by check_live_config too.
+        let opts = test_options("127.0.0.1:0".parse().unwrap());
+        let creds = Credentials::build(&opts).unwrap();
+        let mut live = LiveConfig::from_options(&opts);
+        live.client_rates.insert("office".to_string(), 1024);
+        assert!(creds.check_live_config(&live).is_err());
+    }
+
+    #[test]
+    fn dashboard_token_must_differ_from_credentials() {
+        // At startup, against each credential kind.
+        for dup in [CLIENT_TOKEN, OPERATOR_TOKEN] {
+            let mut opts = test_options("127.0.0.1:0".parse().unwrap());
+            opts.dashboard = Some(DashboardOptions {
+                listen: "127.0.0.1:7500".parse().unwrap(),
+                token: Some(dup.to_string()),
+            });
+            assert!(Credentials::build(&opts).is_err(), "dup {:?}", dup);
+        }
+        let mut opts = test_options("127.0.0.1:0".parse().unwrap());
+        opts.client_tokens.insert(
+            "office".to_string(),
+            "per-client-token-for-tests-012345678".to_string(),
+        );
+        opts.dashboard = Some(DashboardOptions {
+            listen: "127.0.0.1:7500".parse().unwrap(),
+            token: Some("per-client-token-for-tests-012345678".to_string()),
+        });
+        assert!(Credentials::build(&opts).is_err());
+        // A distinct dashboard token is fine, and re-checking the
+        // same live config (reload with no change) still passes:
+        // the dashboard token is not in credential_digests.
+        let mut opts = test_options("127.0.0.1:0".parse().unwrap());
+        opts.dashboard = Some(DashboardOptions {
+            listen: "127.0.0.1:7500".parse().unwrap(),
+            token: Some("dashboard-token-for-tests-0123456789".to_string()),
+        });
+        let creds = Credentials::build(&opts).unwrap();
+        let live = LiveConfig::from_options(&opts);
+        assert!(creds.check_live_config(&live).is_ok());
+        // Reload introducing a dashboard token equal to the
+        // operator token is refused.
+        let mut live = LiveConfig::from_options(&opts);
+        live.dashboard = Some(DashboardOptions {
+            listen: "127.0.0.1:7500".parse().unwrap(),
+            token: Some(OPERATOR_TOKEN.to_string()),
+        });
+        assert!(creds.check_live_config(&live).is_err());
+    }
+
+    #[test]
+    fn reload_deleting_credential_or_mtls_key_refused() {
+        let mut opts = test_options("127.0.0.1:0".parse().unwrap());
+        opts.tls.client_ca = Some(PathBuf::from("ca.pem"));
+        let mut baseline = ReloadBaseline::from_options(&opts);
+        let full: FileConfig = toml::from_str(&format!(
+            "[server]\nlisten = \"127.0.0.1:0\"\ntoken = \"{}\"\n\
+             operator_token = \"{}\"\ntls_client_ca = \"ca.pem\"\n",
+            CLIENT_TOKEN, OPERATOR_TOKEN
+        ))
+        .unwrap();
+        baseline.note_file_presence(&full);
+        assert!(baseline.check_file(&full).is_ok());
+        // Deleting each credential/mTLS key is a rejected removal
+        // that names the restart requirement.
+        for text in [
+            format!(
+                "[server]\noperator_token = \"{}\"\ntls_client_ca = \"ca.pem\"\n",
+                OPERATOR_TOKEN
+            ),
+            format!(
+                "[server]\ntoken = \"{}\"\ntls_client_ca = \"ca.pem\"\n",
+                CLIENT_TOKEN
+            ),
+            format!(
+                "[server]\ntoken = \"{}\"\noperator_token = \"{}\"\n",
+                CLIENT_TOKEN, OPERATOR_TOKEN
+            ),
+        ] {
+            let cfg: FileConfig = toml::from_str(&text).unwrap();
+            let err = baseline.check_file(&cfg).unwrap_err();
+            assert!(err.to_string().contains("restart required"), "{}", err);
+            assert!(err.to_string().contains("removed"), "{}", err);
+        }
+        // Keys that were never in the file (CLI/env supplied)
+        // stay absent-tolerant.
+        let cli_baseline = ReloadBaseline::from_options(&opts);
+        let bare: FileConfig = toml::from_str("[server]\n").unwrap();
+        assert!(cli_baseline.check_file(&bare).is_ok());
+    }
+
+    #[tokio::test]
+    async fn pending_ttl_spares_established_desktop_and_long_shell() {
+        let (sink, _writer) = spawn_writer(tokio::io::sink());
+        let entry = |established: bool, idle_secs: u64, deadline: Option<Instant>| PendingEntry {
+            operator_id: 1,
+            operator_tx: sink.clone(),
+            operator_state: Arc::new(OperatorState::default()),
+            original_id: 1,
+            last_activity: Instant::now() - Duration::from_secs(idle_secs),
+            established,
+            deadline,
+        };
+        let now = Instant::now();
+        // Established desktop idle for an hour: not expired.
+        assert!(!pending_expired(
+            PendingKind::Desktop,
+            &entry(true, 3600, None),
+            now
+        ));
+        // Desktop still waiting for its ack past the TTL: expired.
+        assert!(pending_expired(
+            PendingKind::Desktop,
+            &entry(false, 3600, None),
+            now
+        ));
+        // Silent shell inside its command timeout: not expired,
+        // even though idle far past the generic TTL.
+        let shell_deadline = now + Duration::from_secs(600);
+        assert!(!pending_expired(
+            PendingKind::Shell,
+            &entry(false, 3600, Some(shell_deadline)),
+            now
+        ));
+        // Shell past its deadline: expired even if recently active.
+        assert!(pending_expired(
+            PendingKind::Shell,
+            &entry(true, 1, Some(now - Duration::from_secs(1))),
+            now
+        ));
+        // Lifetime mirrors the client clamp plus grace.
+        assert_eq!(shell_pending_lifetime(0), Duration::from_secs(90));
+        assert_eq!(shell_pending_lifetime(600), Duration::from_secs(630));
+        assert_eq!(shell_pending_lifetime(999_999), Duration::from_secs(3630));
+        // Ordinary requests still expire on idle TTL.
+        assert!(pending_expired(
+            PendingKind::FileList,
+            &entry(false, 3600, None),
+            now
+        ));
+        assert!(!pending_expired(
+            PendingKind::Clipboard,
+            &entry(true, 3600, None),
+            now
+        ));
+    }
+
+    #[test]
+    fn gateway_limiter_caps_total_and_per_ip() {
+        let limiter = Arc::new(ConnLimiter::new(3, 2));
+        let a: IpAddr = "192.0.2.1".parse().unwrap();
+        let b: IpAddr = "192.0.2.2".parse().unwrap();
+        let _g1 = limiter.try_acquire(a).unwrap();
+        let g2 = limiter.try_acquire(a).unwrap();
+        assert!(limiter.try_acquire(a).is_none(), "per-IP cap");
+        let _g3 = limiter.try_acquire(b).unwrap();
+        assert!(limiter.try_acquire(b).is_none(), "total cap");
+        drop(g2);
+        assert!(limiter.try_acquire(b).is_some(), "slot freed on drop");
     }
 
     #[test]

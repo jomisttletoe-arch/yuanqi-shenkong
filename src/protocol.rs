@@ -57,6 +57,11 @@ fn max_frame_size_for(ty: u8) -> usize {
         // plus its 6-byte header.
         FRAME_UDP_PACKET => 64 * 1024,
         FRAME_DESKTOP_FRAME => MAX_FRAME_SIZE,
+        // Fixed layout: session_id u32 + x u16 + y u16 + visible u8
+        // (+ type byte = 10 bytes). A small allowance keeps a future
+        // field addition from being a hard break, but a cursor frame
+        // must never be a bulk-allocation vector.
+        FRAME_DESKTOP_CURSOR => 64,
         FRAME_FILE_LIST_RESULT | FRAME_CLIENTS_LIST => 4 * 1024 * 1024,
         FRAME_AUTH_RESPONSE
         | FRAME_SERVER_READY
@@ -100,7 +105,13 @@ fn max_frame_size_for(ty: u8) -> usize {
         | FRAME_P2P_REQUEST
         | FRAME_P2P_OFFER
         | FRAME_P2P_ANSWER => 64 * 1024,
-        _ => MAX_FRAME_SIZE, // Unknown: forward compatibility.
+        // Unknown (future) types: forward compatibility is kept for
+        // control-sized frames, which is what new message kinds are;
+        // a multi-megabyte unknown frame is not a plausible future
+        // control message and must not force a huge allocation (or
+        // head-of-line block the channel) on an old peer. Bulk data
+        // belongs in a known data type with its own cap.
+        _ => 64 * 1024,
     }
 }
 
@@ -1407,7 +1418,10 @@ fn get_candidates(src: &[u8], pos: &mut usize) -> io::Result<Vec<String>> {
 
 fn get_session_id(src: &[u8], pos: &mut usize) -> io::Result<[u8; 16]> {
     if src.len() < *pos + 16 {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "short session id"));
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "short session id",
+        ));
     }
     let mut id = [0u8; 16];
     id.copy_from_slice(&src[*pos..*pos + 16]);
@@ -1498,6 +1512,26 @@ impl Frame {
             Frame::P2pAnswer { .. } => FRAME_P2P_ANSWER,
             Frame::Unknown { ty, .. } => *ty,
         }
+    }
+
+    /// Check that this frame can be encoded within its per-type
+    /// size cap: every u16-length-prefixed string fits, list counts
+    /// are within their caps, and the encoded size fits
+    /// `max_frame_size_for`. Senders that can report an error to
+    /// their caller should check this *before* queueing the frame,
+    /// so an over-long string (a shell command, a path, a client
+    /// name) fails that one request instead of reaching the writer
+    /// task, where an encode error used to kill the whole control
+    /// connection.
+    pub fn validate_encodable(&self) -> io::Result<()> {
+        let payload = self.encode_payload()?;
+        if payload.len() > max_frame_size_for(self.frame_type()) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "frame too large for its type",
+            ));
+        }
+        Ok(())
     }
 
     /// Serialize the frame (without the 4-byte length prefix).
@@ -1834,7 +1868,10 @@ impl Frame {
                     buf.push(if m.primary { 1 } else { 0 });
                 }
             }
-            Frame::DesktopSelectMonitor { session_id, monitor } => {
+            Frame::DesktopSelectMonitor {
+                session_id,
+                monitor,
+            } => {
                 buf.push(FRAME_DESKTOP_SELECT_MONITOR);
                 put_u32(&mut buf, *session_id);
                 buf.push(*monitor);
@@ -1855,7 +1892,12 @@ impl Frame {
                 put_u32(&mut buf, *width);
                 put_u32(&mut buf, *height);
             }
-            Frame::DesktopCursor { session_id, x, y, visible } => {
+            Frame::DesktopCursor {
+                session_id,
+                x,
+                y,
+                visible,
+            } => {
                 buf.push(FRAME_DESKTOP_CURSOR);
                 put_u32(&mut buf, *session_id);
                 put_u16(&mut buf, *x);
@@ -2436,7 +2478,10 @@ impl Frame {
                 let session_id = get_u32(payload, &mut pos)?;
                 let monitor = get_u8(payload, &mut pos)?;
                 ensure_end(payload, pos)?;
-                Frame::DesktopSelectMonitor { session_id, monitor }
+                Frame::DesktopSelectMonitor {
+                    session_id,
+                    monitor,
+                }
             }
             FRAME_DESKTOP_SELECT_MONITOR_ACK => {
                 let session_id = get_u32(payload, &mut pos)?;
@@ -2461,7 +2506,12 @@ impl Frame {
                 let y = get_u16(payload, &mut pos)?;
                 let visible = get_bool(payload, &mut pos)?;
                 ensure_end(payload, pos)?;
-                Frame::DesktopCursor { session_id, x, y, visible }
+                Frame::DesktopCursor {
+                    session_id,
+                    x,
+                    y,
+                    visible,
+                }
             }
             FRAME_REGISTER_UDP_FORWARD => {
                 let remote_port = get_u16(payload, &mut pos)?;
@@ -2658,9 +2708,13 @@ impl Frame {
 
 /// Write one frame to `writer`.
 ///
-/// Fails (without writing a partial frame) when a string field
-/// exceeds the u16 length prefix or the encoded frame exceeds its
-/// per-type size cap.
+/// A frame that cannot be encoded (a string field over the u16
+/// length prefix, or an encoded size over its per-type cap) is
+/// dropped with a warning and reported as `Ok(0)` bytes written:
+/// one bad frame must never kill the connection or its writer
+/// task. Callers that need to know should check
+/// [`Frame::validate_encodable`] before queueing. Genuine I/O
+/// errors still fail.
 pub async fn write_frame<W>(writer: &mut W, frame: &Frame) -> io::Result<()>
 where
     W: AsyncWrite + Unpin,
@@ -2674,13 +2728,25 @@ pub async fn write_frame_counted<W>(writer: &mut W, frame: &Frame) -> io::Result
 where
     W: AsyncWrite + Unpin,
 {
-    let payload = frame.encode_payload()?;
-    if payload.len() > max_frame_size_for(frame.frame_type()) {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "frame too large for its type",
-        ));
-    }
+    let payload = match frame.encode_payload() {
+        Ok(payload) if payload.len() <= max_frame_size_for(frame.frame_type()) => payload,
+        Ok(_) => {
+            tracing::warn!(
+                "dropping unencodable frame type {:#04x}: exceeds its size cap",
+                frame.frame_type()
+            );
+            return Ok(0);
+        }
+        Err(e) if e.kind() == io::ErrorKind::InvalidInput => {
+            tracing::warn!(
+                "dropping unencodable frame type {:#04x}: {}",
+                frame.frame_type(),
+                e
+            );
+            return Ok(0);
+        }
+        Err(e) => return Err(e),
+    };
     let len = payload.len() as u32;
     writer.write_all(&len.to_be_bytes()).await?;
     writer.write_all(&payload).await?;
@@ -2918,7 +2984,10 @@ mod tests {
         assert!(Frame::decode_payload(&p).is_ok());
         p.push(0);
         assert!(Frame::decode_payload(&p).is_err(), "trailing byte rejected");
-        assert!(Frame::decode_payload(&p[..5]).is_err(), "short frame rejected");
+        assert!(
+            Frame::decode_payload(&p[..5]).is_err(),
+            "short frame rejected"
+        );
     }
 
     #[test]
@@ -2939,11 +3008,21 @@ mod tests {
 
     #[test]
     fn desktop_cursor_round_trip() {
-        let f = Frame::DesktopCursor { session_id: 7, x: 640, y: 400, visible: true };
+        let f = Frame::DesktopCursor {
+            session_id: 7,
+            x: 640,
+            y: 400,
+            visible: true,
+        };
         assert_eq!(f.frame_type(), FRAME_DESKTOP_CURSOR);
         assert!(f.is_control());
         match round_trip(&f) {
-            Frame::DesktopCursor { session_id, x, y, visible } => {
+            Frame::DesktopCursor {
+                session_id,
+                x,
+                y,
+                visible,
+            } => {
                 assert_eq!((session_id, x, y, visible), (7, 640, 400, true));
             }
             other => panic!("wrong frame: {:?}", other),
@@ -3074,7 +3153,10 @@ mod tests {
         p.push(1);
         p.extend_from_slice(&0u16.to_be_bytes()); // empty message
         p.extend_from_slice(&((MAX_MONITORS + 1) as u32).to_be_bytes());
-        assert!(Frame::decode_payload(&p).is_err(), "count over cap rejected");
+        assert!(
+            Frame::decode_payload(&p).is_err(),
+            "count over cap rejected"
+        );
         // Encoding more than the cap fails instead of truncating.
         let many: Vec<MonitorInfo> = (0..=MAX_MONITORS)
             .map(|i| MonitorInfo {
@@ -3200,6 +3282,71 @@ mod tests {
             name: "n".repeat(65_535),
         };
         assert!(f.encode_payload().is_ok());
+    }
+
+    #[tokio::test]
+    async fn unencodable_frame_is_dropped_not_fatal() {
+        // Over-long u16-prefixed string: validate_encodable reports
+        // it up front, and write_frame drops just that frame; the
+        // next frame still goes out on the same connection.
+        let bad = Frame::ShellRun {
+            session_id: 1,
+            client_id: 1,
+            shell: "sh".to_string(),
+            command: "x".repeat(65_536),
+            timeout_secs: 60,
+        };
+        assert!(bad.validate_encodable().is_err());
+        let mut buf: Vec<u8> = Vec::new();
+        write_frame(&mut buf, &bad).await.unwrap();
+        assert!(buf.is_empty(), "nothing partial may be written");
+        write_frame(&mut buf, &Frame::Ping).await.unwrap();
+        let mut cur = std::io::Cursor::new(buf);
+        assert!(matches!(
+            read_frame(&mut cur).await.unwrap(),
+            Some(Frame::Ping)
+        ));
+        // Over the per-type cap (but encodable) is dropped the same way.
+        let big = Frame::StreamData {
+            stream_id: 1,
+            data: vec![0u8; 300 * 1024],
+        };
+        assert!(big.validate_encodable().is_err());
+        let mut buf: Vec<u8> = Vec::new();
+        assert_eq!(write_frame_counted(&mut buf, &big).await.unwrap(), 0);
+        assert!(buf.is_empty());
+    }
+
+    #[tokio::test]
+    async fn desktop_cursor_and_unknown_caps_are_tight() {
+        assert_eq!(max_frame_size_for(FRAME_DESKTOP_CURSOR), 64);
+        // A cursor frame declaring a bulk size is rejected on the
+        // type byte, before the body is read.
+        let mut wire = Vec::new();
+        wire.extend_from_slice(&(1024 * 1024u32).to_be_bytes());
+        wire.push(FRAME_DESKTOP_CURSOR);
+        let mut cur = std::io::Cursor::new(wire);
+        assert!(read_frame(&mut cur).await.is_err());
+        // Unknown types keep control-sized forward compatibility
+        // only: 64 KiB, not the 16 MiB bulk cap.
+        assert_eq!(max_frame_size_for(0x3B), 64 * 1024);
+        let mut wire = Vec::new();
+        wire.extend_from_slice(&(1024 * 1024u32).to_be_bytes());
+        wire.push(0x3B);
+        let mut cur = std::io::Cursor::new(wire);
+        assert!(read_frame(&mut cur).await.is_err());
+        // A small unknown frame still decodes as Unknown.
+        let mut wire = Vec::new();
+        wire.extend_from_slice(&4u32.to_be_bytes());
+        wire.extend_from_slice(&[0x3B, 1, 2, 3]);
+        let mut cur = std::io::Cursor::new(wire);
+        match read_frame(&mut cur).await.unwrap() {
+            Some(Frame::Unknown { ty, payload }) => {
+                assert_eq!(ty, 0x3B);
+                assert_eq!(payload, vec![1, 2, 3]);
+            }
+            other => panic!("expected Unknown, got {:?}", other),
+        }
     }
 
     #[test]
@@ -3453,7 +3600,10 @@ mod tests {
                 session_id: 7,
                 data: data.clone(),
             }) {
-                Frame::ClipboardSet { session_id, data: d2 } => {
+                Frame::ClipboardSet {
+                    session_id,
+                    data: d2,
+                } => {
                     assert_eq!(session_id, 7);
                     assert_eq!(d2, data);
                 }
@@ -3511,7 +3661,10 @@ mod tests {
     }
     #[test]
     fn p2p_signalling_round_trip_and_redacted_debug() {
-        let candidates = vec!["192.168.1.5:5000".to_string(), "203.0.113.9:5000".to_string()];
+        let candidates = vec![
+            "192.168.1.5:5000".to_string(),
+            "203.0.113.9:5000".to_string(),
+        ];
         match round_trip(&Frame::P2pRequest {
             request_id: 7,
             client_id: 3,

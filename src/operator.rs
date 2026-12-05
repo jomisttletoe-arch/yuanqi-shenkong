@@ -25,11 +25,11 @@ use crate::protocol::{read_frame, read_frame_limited, ClientInfo, Frame, DATA_CH
 use crate::sink::{spawn_writer, FrameSink};
 use crate::stats::TrafficCounters;
 use crate::tls::{connect_tls, ClientTlsOptions};
-use std::sync::Arc;
 use anyhow::{Context, Result};
 use sha2::{Digest, Sha256};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::fs;
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
@@ -38,6 +38,51 @@ use tokio::time::timeout;
 
 /// Total deadline for one file transfer (audit H10).
 const TRANSFER_DEADLINE: Duration = Duration::from_secs(600);
+/// Bound on one control-frame send awaiting sink capacity.
+/// Every operator send carries a deadline: a wedged writer
+/// (full sink queue, dead peer) must fail the command, never
+/// hang it past the wait deadline that follows.
+const SEND_TIMEOUT: Duration = Duration::from_secs(10);
+/// Bound on one bulk data-frame send awaiting sink capacity
+/// (upload chunks): generous for a slow-but-draining peer,
+/// finite for a wedged one.
+const DATA_SEND_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Send a control frame, giving up at `deadline`.
+async fn send_control_by(
+    sink: &FrameSink,
+    frame: Frame,
+    deadline: Instant,
+    what: &str,
+) -> Result<()> {
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        anyhow::bail!("timed out sending {}", what);
+    }
+    match timeout(remaining, sink.send_control(frame)).await {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(_)) => Err(anyhow::anyhow!("control writer gone")),
+        Err(_) => Err(anyhow::anyhow!("timed out sending {}", what)),
+    }
+}
+
+/// Send a data frame, giving up at `deadline`.
+async fn send_data_by(sink: &FrameSink, frame: Frame, deadline: Instant, what: &str) -> Result<()> {
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        anyhow::bail!("timed out sending {}", what);
+    }
+    match timeout(remaining, sink.send_data(frame)).await {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(_)) => Err(anyhow::anyhow!("control writer gone")),
+        Err(_) => Err(anyhow::anyhow!("timed out sending {}", what)),
+    }
+}
+
+/// The earlier of a total deadline and a per-send cap from now.
+fn send_deadline(total: Instant, cap: Duration) -> Instant {
+    total.min(Instant::now() + cap)
+}
 /// Desktop frame file caps (audit M8).
 const MAX_DESKTOP_FRAME_FILE: usize = 16 * 1024 * 1024;
 const MAX_DESKTOP_TOTAL_BYTES: u64 = 512 * 1024 * 1024;
@@ -98,11 +143,15 @@ async fn connect_operator(
     tracing::info!("connected to {} over {}", server, tls_info);
     let (mut reader, writer) = tokio::io::split(stream);
     let (sink, _writer_task) = spawn_writer(writer);
-    sink.send_control(Frame::AuthRequest {
-        token: token.to_string(),
-    })
-    .await
-    .map_err(|_| anyhow::anyhow!("control writer gone"))?;
+    send_control_by(
+        &sink,
+        Frame::AuthRequest {
+            token: token.to_string(),
+        },
+        Instant::now() + SEND_TIMEOUT,
+        "auth request",
+    )
+    .await?;
     let auth = timeout(
         Duration::from_secs(10),
         read_frame_limited(&mut reader, 64 * 1024),
@@ -116,15 +165,17 @@ async fn connect_operator(
         }
         _ => anyhow::bail!("server sent an unexpected frame during auth"),
     }
-    sink.send_control(Frame::OperatorHello)
-        .await
-        .map_err(|_| anyhow::anyhow!("control writer gone"))?;
+    send_control_by(
+        &sink,
+        Frame::OperatorHello,
+        Instant::now() + SEND_TIMEOUT,
+        "operator hello",
+    )
+    .await?;
     let (relay_tx, relay_rx) = mpsc::channel(256);
     tokio::spawn(async move {
         loop {
-            let item = read_frame(&mut reader)
-                .await
-                .map_err(|e| e.to_string());
+            let item = read_frame(&mut reader).await.map_err(|e| e.to_string());
             let done = !matches!(item, Ok(Some(_)));
             if relay_tx.send(item).await.is_err() || done {
                 break;
@@ -176,7 +227,9 @@ where
         .map_err(|_| anyhow::anyhow!("timed out waiting for {}", what))?;
         match src {
             Src::Relay(Some(Ok(Some(Frame::Ping)))) => {
-                let _ = conn.sink.send_control(Frame::Pong).await;
+                // Droppable: a Pong must never block the wait
+                // past its deadline behind a full sink queue.
+                let _ = conn.sink.try_send_control(Frame::Pong);
             }
             Src::Relay(Some(Ok(Some(f)))) if pred(&f) => return Ok(f),
             Src::Relay(Some(Ok(Some(_)))) => continue,
@@ -188,7 +241,7 @@ where
             }
             Src::Direct(Some(Frame::Ping)) => {
                 if let Some(direct) = &conn.direct {
-                    let _ = direct.sink.send_control(Frame::Pong).await;
+                    let _ = direct.sink.try_send_control(Frame::Pong);
                 }
             }
             Src::Direct(Some(f)) if pred(&f) => return Ok(f),
@@ -227,16 +280,17 @@ fn describe_clients(clients: &[ClientInfo]) -> String {
 /// clients (audit H8). The explicit selector "first" picks the
 /// first connected client.
 async fn resolve_client(conn: &mut OperatorConn, selector: &Option<String>) -> Result<u32> {
-    conn.sink
-        .send_control(Frame::ListClients)
-        .await
-        .map_err(|_| anyhow::anyhow!("control writer gone"))?;
-    let frame = wait_for(
-        conn,
-        Instant::now() + Duration::from_secs(10),
-        "client list",
-        |f| matches!(f, Frame::ClientsList { .. }),
+    let deadline = Instant::now() + Duration::from_secs(10);
+    send_control_by(
+        &conn.sink.clone(),
+        Frame::ListClients,
+        deadline,
+        "client list request",
     )
+    .await?;
+    let frame = wait_for(conn, deadline, "client list", |f| {
+        matches!(f, Frame::ClientsList { .. })
+    })
     .await?;
     let clients = match frame {
         Frame::ClientsList { clients } => clients,
@@ -403,9 +457,7 @@ fn is_powershell_parameter(arg: &str) -> bool {
         Some(v) => {
             !v.is_empty()
                 && v.chars()
-                    .all(|c| {
-                        c.is_alphanumeric() || matches!(c, '-' | '_' | '.' | '/' | '\\' | ':')
-                    })
+                    .all(|c| c.is_alphanumeric() || matches!(c, '-' | '_' | '.' | '/' | '\\' | ':'))
         }
     }
 }
@@ -561,7 +613,6 @@ fn quote_cmd_arg(arg: &str) -> String {
     out
 }
 
-
 /// With `--p2p`, try to establish an encrypted UDP direct link
 /// to the client before issuing the request. Any failure is
 /// reported on stderr and the command proceeds over relay —
@@ -577,11 +628,7 @@ async fn maybe_p2p(conn: &mut OperatorConn, server: &str, client_id: u32, enable
     }
 }
 
-async fn establish_p2p(
-    conn: &mut OperatorConn,
-    server: &str,
-    client_id: u32,
-) -> Result<String> {
+async fn establish_p2p(conn: &mut OperatorConn, server: &str, client_id: u32) -> Result<String> {
     let server_addr = crate::client::resolve_server_addr(server).await;
     let (local_port, candidates) = crate::p2p::gather_candidates(server_addr)
         .await
@@ -589,18 +636,22 @@ async fn establish_p2p(
     let ephemeral = crate::p2p::EphemeralKey::generate()
         .map_err(|e| anyhow::anyhow!("key generation failed: {}", e))?;
     let request_id = conn.ids.next_id();
-    conn.sink
-        .send_control(Frame::P2pRequest {
+    let deadline = Instant::now() + Duration::from_secs(15);
+    send_control_by(
+        &conn.sink.clone(),
+        Frame::P2pRequest {
             request_id,
             client_id,
             public_key: ephemeral.public_key(),
             candidates: crate::p2p::format_candidates(&candidates),
-        })
-        .await
-        .map_err(|_| anyhow::anyhow!("control writer gone"))?;
+        },
+        deadline,
+        "p2p request",
+    )
+    .await?;
     let answer = wait_for(
         conn,
-        Instant::now() + Duration::from_secs(15),
+        deadline,
         "p2p answer",
         |f| matches!(f, Frame::P2pAnswer { request_id: id, .. } if *id == request_id),
     )
@@ -686,16 +737,19 @@ pub async fn run_shell_cmd(
     let client_id = resolve_client(&mut conn, selector).await?;
     maybe_p2p(&mut conn, server, client_id, p2p).await;
     let session_id = conn.ids.next_id();
-    conn.request_sink()
-        .send_control(Frame::ShellRun {
+    send_control_by(
+        &conn.request_sink(),
+        Frame::ShellRun {
             session_id,
             client_id,
             shell: shell.to_string(),
             command,
             timeout_secs,
-        })
-        .await
-        .map_err(|_| anyhow::anyhow!("control writer gone"))?;
+        },
+        Instant::now() + SEND_TIMEOUT,
+        "shell request",
+    )
+    .await?;
     let stdout = std::io::stdout();
     let stderr = std::io::stderr();
     let mut out = stdout.lock();
@@ -739,22 +793,19 @@ pub async fn run_shell_cmd(
 }
 
 /// List the clients currently connected to the server.
-pub async fn run_list_clients(
-    server: &str,
-    token: &str,
-    tls: &ClientTlsOptions,
-) -> Result<()> {
+pub async fn run_list_clients(server: &str, token: &str, tls: &ClientTlsOptions) -> Result<()> {
     let mut conn = connect_operator(server, token, tls).await?;
-    conn.sink
-        .send_control(Frame::ListClients)
-        .await
-        .map_err(|_| anyhow::anyhow!("control writer gone"))?;
-    let frame = wait_for(
-        &mut conn,
-        Instant::now() + Duration::from_secs(10),
-        "client list",
-        |f| matches!(f, Frame::ClientsList { .. }),
+    let deadline = Instant::now() + Duration::from_secs(10);
+    send_control_by(
+        &conn.sink.clone(),
+        Frame::ListClients,
+        deadline,
+        "client list request",
     )
+    .await?;
+    let frame = wait_for(&mut conn, deadline, "client list", |f| {
+        matches!(f, Frame::ClientsList { .. })
+    })
     .await?;
     let clients = match frame {
         Frame::ClientsList { clients } => clients,
@@ -789,17 +840,21 @@ pub async fn run_ls(
     let client_id = resolve_client(&mut conn, selector).await?;
     maybe_p2p(&mut conn, server, client_id, p2p).await;
     let request_id = conn.ids.next_id();
-    conn.request_sink()
-        .send_control(Frame::FileList {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    send_control_by(
+        &conn.request_sink(),
+        Frame::FileList {
             request_id,
             client_id,
             path: path.to_string(),
-        })
-        .await
-        .map_err(|_| anyhow::anyhow!("control writer gone"))?;
+        },
+        deadline,
+        "directory list request",
+    )
+    .await?;
     let frame = wait_for(
         &mut conn,
-        Instant::now() + Duration::from_secs(30),
+        deadline,
         "directory listing",
         |f| matches!(f, Frame::FileListResult { request_id: id, .. } if *id == request_id),
     )
@@ -867,24 +922,54 @@ pub(crate) async fn create_temp_file(local: &Path) -> Result<(PathBuf, fs::File)
         .unwrap_or_else(|| anyhow::anyhow!("cannot create temp file")))
 }
 
-/// Rename `temp` onto `local`, replacing an existing file. On
-/// Windows rename refuses to overwrite, so the (already verified)
-/// replacement removes the old file first — only ever called after
-/// verification, so the original is never lost to a bad transfer.
+/// Rename `temp` onto `local`, replacing an existing file.
+/// Only ever called after the temp file's size + hash verify,
+/// so the original is never lost to a bad transfer.
+///
+/// Windows `rename` refuses to overwrite an existing file, so
+/// there this uses `MoveFileExW` with
+/// `MOVEFILE_REPLACE_EXISTING`: one atomic replace, instead
+/// of delete-then-rename (which loses the original if the
+/// second step fails, and races anything recreating the path
+/// in between). The client upload path shares this helper —
+/// uploading over an existing file used to fail outright on
+/// Windows.
 pub(crate) async fn rename_replace(temp: &Path, local: &Path) -> Result<()> {
-    match fs::rename(temp, local).await {
-        Ok(()) => Ok(()),
-        Err(e) => {
-            #[cfg(windows)]
-            {
-                if local.exists() {
-                    fs::remove_file(local).await?;
-                    fs::rename(temp, local).await?;
-                    return Ok(());
-                }
-            }
-            Err(e).with_context(|| format!("cannot move download into place at {:?}", local))
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        const MOVEFILE_REPLACE_EXISTING: u32 = 0x1;
+        const MOVEFILE_WRITE_THROUGH: u32 = 0x8;
+        #[link(name = "kernel32")]
+        extern "C" {
+            fn MoveFileExW(existing: *const u16, new_name: *const u16, flags: u32) -> i32;
         }
+        let wide = |path: &Path| -> Vec<u16> {
+            path.as_os_str()
+                .encode_wide()
+                .chain(std::iter::once(0))
+                .collect()
+        };
+        let from = wide(temp);
+        let to = wide(local);
+        let ok = unsafe {
+            MoveFileExW(
+                from.as_ptr(),
+                to.as_ptr(),
+                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+            )
+        };
+        if ok != 0 {
+            return Ok(());
+        }
+        Err(std::io::Error::last_os_error())
+            .with_context(|| format!("cannot move file into place at {:?}", local))
+    }
+    #[cfg(not(windows))]
+    {
+        fs::rename(temp, local)
+            .await
+            .with_context(|| format!("cannot move file into place at {:?}", local))
     }
 }
 
@@ -941,14 +1026,17 @@ async fn download_inner(
     mut file: fs::File,
 ) -> Result<()> {
     let deadline = Instant::now() + TRANSFER_DEADLINE;
-    conn.request_sink()
-        .send_control(Frame::FileGet {
+    send_control_by(
+        &conn.request_sink(),
+        Frame::FileGet {
             request_id,
             client_id,
             path: remote.to_string(),
-        })
-        .await
-        .map_err(|_| anyhow::anyhow!("control writer gone"))?;
+        },
+        send_deadline(deadline, SEND_TIMEOUT),
+        "download request",
+    )
+    .await?;
     let frame = wait_for(
         conn,
         deadline,
@@ -981,9 +1069,17 @@ async fn download_inner(
     let mut hasher = Sha256::new();
     let mut received: u64 = 0;
     loop {
+        // A mid-transfer failure on the client (file shrank,
+        // read error, disconnect) is reported as a second
+        // FileGetMeta with ok=false (or a FileResult) for this
+        // request. It must end the download at once with that
+        // reason — skipping it as "unrelated" used to hang the
+        // operator until the 600 s transfer deadline.
         let frame = wait_for(conn, deadline, "file data", |f| {
             matches!(f, Frame::FileData { request_id: id, .. } if *id == request_id)
                 || matches!(f, Frame::FileDataEnd { request_id: id } if *id == request_id)
+                || matches!(f, Frame::FileGetMeta { request_id: id, .. } if *id == request_id)
+                || matches!(f, Frame::FileResult { request_id: id, .. } if *id == request_id)
         })
         .await?;
         match frame {
@@ -994,6 +1090,26 @@ async fn download_inner(
                 file.write_all(&data).await?;
             }
             Frame::FileDataEnd { .. } => break,
+            Frame::FileGetMeta { message, .. } => {
+                anyhow::bail!(
+                    "download failed mid-transfer after {} of {} bytes: {}",
+                    received,
+                    size,
+                    sanitize_for_log(&message)
+                );
+            }
+            Frame::FileResult { ok, message, .. } => {
+                anyhow::bail!(
+                    "download failed mid-transfer after {} of {} bytes: {}",
+                    received,
+                    size,
+                    if ok {
+                        "client ended the transfer early".to_string()
+                    } else {
+                        sanitize_for_log(&message)
+                    }
+                );
+            }
             _ => unreachable!(),
         }
     }
@@ -1067,16 +1183,19 @@ pub async fn run_upload(
     maybe_p2p(&mut conn, server, client_id, p2p).await;
     let request_id = conn.ids.next_id();
     let deadline = Instant::now() + TRANSFER_DEADLINE;
-    conn.request_sink()
-        .send_control(Frame::FilePut {
+    send_control_by(
+        &conn.request_sink(),
+        Frame::FilePut {
             request_id,
             client_id,
             path: remote_path.clone(),
             size,
             sha256,
-        })
-        .await
-        .map_err(|_| anyhow::anyhow!("control writer gone"))?;
+        },
+        send_deadline(deadline, SEND_TIMEOUT),
+        "upload request",
+    )
+    .await?;
     let frame = wait_for(
         &mut conn,
         Instant::now() + Duration::from_secs(30),
@@ -1101,21 +1220,27 @@ pub async fn run_upload(
         if n == 0 {
             anyhow::bail!("local file shrank during upload");
         }
-        conn.request_sink()
-            .send_data(Frame::FileData {
+        send_data_by(
+            &conn.request_sink(),
+            Frame::FileData {
                 request_id,
                 data: buf[..n].to_vec(),
-            })
-            .await
-            .map_err(|_| anyhow::anyhow!("control writer gone"))?;
+            },
+            send_deadline(deadline, DATA_SEND_TIMEOUT),
+            "upload data",
+        )
+        .await?;
         remaining -= n as u64;
     }
     // Via the data channel so the end marker cannot overtake the
     // chunks queued there (the writer drains control first).
-    conn.request_sink()
-        .send_data(Frame::FileDataEnd { request_id })
-        .await
-        .map_err(|_| anyhow::anyhow!("control writer gone"))?;
+    send_data_by(
+        &conn.request_sink(),
+        Frame::FileDataEnd { request_id },
+        send_deadline(deadline, DATA_SEND_TIMEOUT),
+        "upload end marker",
+    )
+    .await?;
     let frame = wait_for(
         &mut conn,
         deadline,
@@ -1207,13 +1332,16 @@ fn seq_is_newer(seq: u32, last: u32) -> bool {
 /// answers, which is reported instead of hanging.
 async fn list_client_monitors(conn: &mut OperatorConn, client_id: u32) -> Result<u32> {
     let request_id = conn.ids.next_id();
-    conn.request_sink()
-        .send_control(Frame::DesktopMonitorsRequest {
+    send_control_by(
+        &conn.request_sink(),
+        Frame::DesktopMonitorsRequest {
             request_id,
             client_id,
-        })
-        .await
-        .map_err(|_| anyhow::anyhow!("control writer gone"))?;
+        },
+        Instant::now() + Duration::from_secs(5),
+        "display list request",
+    )
+    .await?;
     let frame = wait_for(
         conn,
         Instant::now() + Duration::from_secs(5),
@@ -1235,10 +1363,7 @@ async fn list_client_monitors(conn: &mut OperatorConn, client_id: u32) -> Result
             ..
         } => {
             if !ok {
-                anyhow::bail!(
-                    "display list refused: {}",
-                    sanitize_for_log(&message)
-                );
+                anyhow::bail!("display list refused: {}", sanitize_for_log(&message));
             }
             if monitors.is_empty() {
                 println!("client {} reports no displays", client_id);
@@ -1303,16 +1428,19 @@ pub async fn run_desktop(
         return list_client_monitors(&mut conn, client_id).await;
     }
     let session_id = conn.ids.next_id();
-    conn.request_sink()
-        .send_control(Frame::DesktopStart {
+    send_control_by(
+        &conn.request_sink(),
+        Frame::DesktopStart {
             session_id,
             client_id,
             fps,
             quality,
             format: format as u8,
-        })
-        .await
-        .map_err(|_| anyhow::anyhow!("control writer gone"))?;
+        },
+        Instant::now() + SEND_TIMEOUT,
+        "desktop start request",
+    )
+    .await?;
 
     let frame = wait_for(
         &mut conn,
@@ -1351,13 +1479,16 @@ pub async fn run_desktop(
     // (frames arriving meanwhile are skipped by wait_for, and the
     // diff decoder recovers with a keyframe request if needed).
     if monitor != MonitorSelection::All {
-        conn.request_sink()
-            .send_control(Frame::DesktopSelectMonitor {
+        send_control_by(
+            &conn.request_sink(),
+            Frame::DesktopSelectMonitor {
                 session_id,
                 monitor: monitor.to_wire(),
-            })
-            .await
-            .map_err(|_| anyhow::anyhow!("control writer gone"))?;
+            },
+            Instant::now() + Duration::from_secs(5),
+            "display selection request",
+        )
+        .await?;
         match wait_for(
             &mut conn,
             Instant::now() + Duration::from_secs(5),
@@ -1507,15 +1638,24 @@ pub async fn run_desktop(
                         Err(e) => {
                             println!("discarded diff frame seq {}: {}", seq, e);
                             if diff_decoder.should_request_keyframe() {
-                                let _ = conn
-                                    .sink
-                                    .send_control(Frame::DesktopKeyframeRequest {
+                                // Via request_sink: on a P2P
+                                // direct link the session lives
+                                // there, and a keyframe request
+                                // sent over the relay sink would
+                                // never reach it (the diff chain
+                                // would stay broken). Bounded and
+                                // best-effort: the next discarded
+                                // delta retries.
+                                let _ = send_control_by(
+                                    &conn.request_sink(),
+                                    Frame::DesktopKeyframeRequest {
                                         session_id,
-                                        last_good_seq: diff_decoder
-                                            .current_seq()
-                                            .unwrap_or(0),
-                                    })
-                                    .await;
+                                        last_good_seq: diff_decoder.current_seq().unwrap_or(0),
+                                    },
+                                    Instant::now() + Duration::from_secs(2),
+                                    "keyframe request",
+                                )
+                                .await;
                             }
                             continue;
                         }
@@ -1570,10 +1710,13 @@ pub async fn run_desktop(
 
     // Tell the client to stop capturing (a no-op if it already did),
     // then give the writer a moment to flush before exiting.
-    let _ = conn
-        .request_sink()
-        .send_control(Frame::DesktopStop { session_id })
-        .await;
+    let _ = send_control_by(
+        &conn.request_sink(),
+        Frame::DesktopStop { session_id },
+        Instant::now() + Duration::from_secs(2),
+        "desktop stop",
+    )
+    .await;
     conn.sink.close();
     if let Some(direct) = &conn.direct {
         direct.close.close();
@@ -1612,49 +1755,58 @@ async fn send_scripted_inputs(
         match ev {
             ScriptedInput::Move { x, y } => {
                 println!("input: mouse move to {},{}", x, y);
-                conn.request_sink()
-                    .send_control(Frame::DesktopInput {
+                send_control_by(
+                    &conn.request_sink(),
+                    Frame::DesktopInput {
                         session_id,
                         kind: 0,
                         x: *x,
                         y: *y,
                         key: 0,
                         pressed: 0,
-                    })
-                    .await
-                    .map_err(|_| anyhow::anyhow!("control writer gone"))?;
+                    },
+                    Instant::now() + Duration::from_secs(5),
+                    "desktop input",
+                )
+                .await?;
             }
             ScriptedInput::Click { x, y } => {
                 println!("input: click at {},{}", x, y);
                 for (kind, key, pressed) in [(0u8, 0u32, 0u8), (1u8, 1u32, 1u8), (1u8, 1u32, 0u8)] {
-                    conn.request_sink()
-                        .send_control(Frame::DesktopInput {
+                    send_control_by(
+                        &conn.request_sink(),
+                        Frame::DesktopInput {
                             session_id,
                             kind,
                             x: *x,
                             y: *y,
                             key,
                             pressed,
-                        })
-                        .await
-                        .map_err(|_| anyhow::anyhow!("control writer gone"))?;
+                        },
+                        Instant::now() + Duration::from_secs(5),
+                        "desktop input",
+                    )
+                    .await?;
                     tokio::time::sleep(Duration::from_millis(50)).await;
                 }
             }
             ScriptedInput::Key { keysym } => {
                 println!("input: key {:#x}", keysym);
                 for pressed in [1u8, 0u8] {
-                    conn.request_sink()
-                        .send_control(Frame::DesktopInput {
+                    send_control_by(
+                        &conn.request_sink(),
+                        Frame::DesktopInput {
                             session_id,
                             kind: 2,
                             x: 0,
                             y: 0,
                             key: *keysym,
                             pressed,
-                        })
-                        .await
-                        .map_err(|_| anyhow::anyhow!("control writer gone"))?;
+                        },
+                        Instant::now() + Duration::from_secs(5),
+                        "desktop input",
+                    )
+                    .await?;
                     tokio::time::sleep(Duration::from_millis(50)).await;
                 }
             }
@@ -1853,5 +2005,155 @@ mod tests {
         assert!(seq_is_newer(0, u32::MAX));
         assert!(seq_is_newer(5, u32::MAX - 2));
         assert!(!seq_is_newer(u32::MAX, 0));
+    }
+
+    #[tokio::test]
+    async fn rename_replace_overwrites_existing_file() {
+        // The Windows upload/download overwrite path: replacing
+        // an existing destination must succeed and land the new
+        // contents (plain rename refuses this on Windows).
+        let dir = std::env::temp_dir().join(format!("yq-rename-{}", random_suffix()));
+        fs::create_dir_all(&dir).await.unwrap();
+        let local = dir.join("file.bin");
+        let temp = dir.join("file.bin.part");
+        fs::write(&local, b"old contents").await.unwrap();
+        fs::write(&temp, b"new contents").await.unwrap();
+        rename_replace(&temp, &local).await.unwrap();
+        assert_eq!(fs::read(&local).await.unwrap(), b"new contents");
+        assert!(!temp.exists());
+        let _ = fs::remove_dir_all(&dir).await;
+    }
+
+    #[tokio::test]
+    async fn send_control_by_respects_deadline_on_full_sink() {
+        // Wedge the writer (every write pends forever) and
+        // fill the control queue; a further send must fail at
+        // its deadline instead of hanging.
+        struct WedgedWriter;
+        impl tokio::io::AsyncWrite for WedgedWriter {
+            fn poll_write(
+                self: std::pin::Pin<&mut Self>,
+                _cx: &mut std::task::Context<'_>,
+                _buf: &[u8],
+            ) -> std::task::Poll<std::io::Result<usize>> {
+                std::task::Poll::Pending
+            }
+            fn poll_flush(
+                self: std::pin::Pin<&mut Self>,
+                _cx: &mut std::task::Context<'_>,
+            ) -> std::task::Poll<std::io::Result<()>> {
+                std::task::Poll::Ready(Ok(()))
+            }
+            fn poll_shutdown(
+                self: std::pin::Pin<&mut Self>,
+                _cx: &mut std::task::Context<'_>,
+            ) -> std::task::Poll<std::io::Result<()>> {
+                std::task::Poll::Ready(Ok(()))
+            }
+        }
+        let (sink, _writer_task) = spawn_writer(WedgedWriter);
+        let big = || Frame::FileList {
+            request_id: 1,
+            client_id: 1,
+            path: "x".repeat(8192),
+        };
+        // Fill, let the writer take one frame and wedge on it,
+        // then refill: now the queue stays full.
+        for _ in 0..2 {
+            let mut filled = false;
+            for _ in 0..256 {
+                if sink.try_send_control(big()).is_err() {
+                    filled = true;
+                    break;
+                }
+            }
+            assert!(filled, "control queue eventually fills");
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        let started = Instant::now();
+        let err = send_control_by(
+            &sink,
+            Frame::Ping,
+            Instant::now() + Duration::from_millis(150),
+            "probe",
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("timed out sending probe"));
+        assert!(started.elapsed() < Duration::from_secs(3));
+        sink.close();
+    }
+
+    #[tokio::test]
+    async fn download_mid_transfer_failure_errors_immediately() {
+        // Client announces 100 bytes, sends 10, then reports a
+        // mid-transfer failure as FileGetMeta ok=false. The
+        // operator must surface it at once, not hang to the
+        // transfer deadline.
+        let (relay_tx, relay_rx) = mpsc::channel(16);
+        let (sink, _writer_task) = spawn_writer(tokio::io::sink());
+        let mut conn = OperatorConn {
+            relay_rx,
+            sink,
+            ids: IdGen::new(),
+            stats: TrafficCounters::new(),
+            direct: None,
+        };
+        let request_id = 42;
+        relay_tx
+            .send(Ok(Some(Frame::FileGetMeta {
+                request_id,
+                ok: true,
+                message: String::new(),
+                size: 100,
+                sha256: [0u8; 32],
+            })))
+            .await
+            .unwrap();
+        relay_tx
+            .send(Ok(Some(Frame::FileData {
+                request_id,
+                data: vec![7u8; 10],
+            })))
+            .await
+            .unwrap();
+        relay_tx
+            .send(Ok(Some(Frame::FileGetMeta {
+                request_id,
+                ok: false,
+                message: "file shrank during transfer".to_string(),
+                size: 0,
+                sha256: [0u8; 32],
+            })))
+            .await
+            .unwrap();
+        let dir = std::env::temp_dir().join(format!("yq-dl-{}", random_suffix()));
+        fs::create_dir_all(&dir).await.unwrap();
+        let local = dir.join("out.bin");
+        let (temp_path, temp_file) = create_temp_file(&local).await.unwrap();
+        let started = Instant::now();
+        let err = tokio::time::timeout(
+            Duration::from_secs(5),
+            download_inner(
+                &mut conn,
+                request_id,
+                1,
+                "remote.bin",
+                &local,
+                &temp_path,
+                temp_file,
+            ),
+        )
+        .await
+        .expect("download must not hang")
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("mid-transfer") && err.to_string().contains("shrank"),
+            "unexpected error: {}",
+            err
+        );
+        assert!(started.elapsed() < Duration::from_secs(5));
+        assert!(!local.exists(), "failed download leaves no output");
+        let _ = fs::remove_dir_all(&dir).await;
     }
 }

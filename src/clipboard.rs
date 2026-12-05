@@ -1097,20 +1097,30 @@ mod platform {
 mod platform {
     //! Win32 clipboard (`CF_UNICODETEXT`), raw user32/kernel32
     //! calls in the same style as the desktop capture code. The
-    //! clipboard is opened per operation; ownership is held by
-    //! the system once `SetClipboardData` succeeds, so no window
-    //! or message loop is needed.
+    //! clipboard is opened per operation against a process-wide
+    //! message-only owner window: `OpenClipboard(NULL)` makes
+    //! `EmptyClipboard` set the owner to NULL, after which
+    //! `SetClipboardData` fails — writes silently never landed.
+    //! The owner window lives on its own thread with a message
+    //! pump for the life of the process (clipboard ownership
+    //! notifications go there; destroying the owner would
+    //! empty the clipboard we just set).
 
     use super::MAX_READ_BYTES;
     use std::os::raw::{c_int, c_uint, c_void};
+    use std::sync::{Mutex, OnceLock};
 
     type HWND = *mut c_void;
     type HANDLE = *mut c_void;
     type HGLOBAL = *mut c_void;
+    type HINSTANCE = *mut c_void;
     type BOOL = c_int;
 
     const CF_UNICODETEXT: c_uint = 13;
     const GMEM_MOVEABLE: c_uint = 0x0002;
+    /// `HWND_MESSAGE`: parent handle that makes the created
+    /// window message-only (never visible, no z-order).
+    const HWND_MESSAGE: isize = -3;
 
     #[link(name = "user32")]
     extern "C" {
@@ -1120,6 +1130,92 @@ mod platform {
         fn GetClipboardData(format: c_uint) -> HANDLE;
         fn SetClipboardData(format: c_uint, mem: HANDLE) -> HANDLE;
         fn IsClipboardFormatAvailable(format: c_uint) -> BOOL;
+        fn CreateWindowExW(
+            ex_style: u32,
+            class_name: *const u16,
+            window_name: *const u16,
+            style: u32,
+            x: c_int,
+            y: c_int,
+            width: c_int,
+            height: c_int,
+            parent: HWND,
+            menu: HANDLE,
+            instance: HINSTANCE,
+            param: *mut c_void,
+        ) -> HWND;
+        fn GetMessageW(msg: *mut c_void, hwnd: HWND, min: c_uint, max: c_uint) -> BOOL;
+        fn TranslateMessage(msg: *const c_void) -> BOOL;
+        fn DispatchMessageW(msg: *const c_void) -> isize;
+    }
+
+    #[link(name = "kernel32")]
+    extern "C" {
+        fn GetModuleHandleW(module_name: *const u16) -> HINSTANCE;
+    }
+
+    /// The process-wide message-only clipboard owner window,
+    /// created lazily on a dedicated thread that pumps its
+    /// messages forever. Returns its HWND as an integer so it
+    /// can be shared across threads.
+    fn owner_hwnd() -> Result<HWND, String> {
+        static OWNER: OnceLock<Mutex<Option<usize>>> = OnceLock::new();
+        let slot = OWNER.get_or_init(|| Mutex::new(None));
+        let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(hwnd) = *guard {
+            return Ok(hwnd as HWND);
+        }
+        let (tx, rx) = std::sync::mpsc::channel::<usize>();
+        std::thread::Builder::new()
+            .name("clipboard-owner".to_string())
+            .spawn(move || {
+                let class: Vec<u16> = "STATIC\0".encode_utf16().collect();
+                let hwnd = unsafe {
+                    CreateWindowExW(
+                        0,
+                        class.as_ptr(),
+                        std::ptr::null(),
+                        0,
+                        0,
+                        0,
+                        0,
+                        0,
+                        HWND_MESSAGE as HWND,
+                        std::ptr::null_mut(),
+                        GetModuleHandleW(std::ptr::null()),
+                        std::ptr::null_mut(),
+                    )
+                };
+                if tx.send(hwnd as usize).is_err() || hwnd.is_null() {
+                    return;
+                }
+                // Pump ownership notifications (WM_DESTROYCLIPBOARD
+                // and friends) for the life of the process. The
+                // MSG layout is opaque here: an oversized buffer
+                // is enough for GetMessageW to fill.
+                loop {
+                    let mut msg = [0usize; 8];
+                    let got = unsafe {
+                        GetMessageW(msg.as_mut_ptr() as *mut c_void, std::ptr::null_mut(), 0, 0)
+                    };
+                    if got <= 0 {
+                        break;
+                    }
+                    unsafe {
+                        TranslateMessage(msg.as_ptr() as *const c_void);
+                        DispatchMessageW(msg.as_ptr() as *const c_void);
+                    }
+                }
+            })
+            .map_err(|e| format!("could not start clipboard owner thread: {}", e))?;
+        let hwnd = rx
+            .recv()
+            .map_err(|_| "clipboard owner thread died".to_string())?;
+        if hwnd == 0 {
+            return Err("could not create clipboard owner window".to_string());
+        }
+        *guard = Some(hwnd);
+        Ok(hwnd as HWND)
     }
 
     #[link(name = "kernel32")]
@@ -1142,8 +1238,9 @@ mod platform {
     /// Open the clipboard, retrying briefly: another application
     /// may hold it open for a moment while copying.
     fn open_clipboard() -> Result<(), String> {
+        let owner = owner_hwnd()?;
         for _ in 0..10 {
-            if unsafe { OpenClipboard(std::ptr::null_mut()) } != 0 {
+            if unsafe { OpenClipboard(owner) } != 0 {
                 return Ok(());
             }
             std::thread::sleep(std::time::Duration::from_millis(10));
@@ -1244,6 +1341,23 @@ mod platform {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Windows only: writing must actually land. With
+    /// `OpenClipboard(NULL)` the owner became NULL and
+    /// `SetClipboardData` failed, so set-then-get never
+    /// round-tripped; the message-only owner window fixes it.
+    #[cfg(windows)]
+    #[test]
+    fn windows_clipboard_set_get_round_trip() {
+        let clip = SystemClipboard::new();
+        clip.set_text("yuanqi-clipboard-probe").unwrap();
+        assert_eq!(
+            clip.get_text().unwrap().as_deref(),
+            Some("yuanqi-clipboard-probe")
+        );
+        clip.set_text("").unwrap();
+        assert_eq!(clip.get_text().unwrap().as_deref(), Some(""));
+    }
 
     #[test]
     fn validate_size_and_utf8() {
@@ -1411,8 +1525,7 @@ mod tests {
         enable_with_baseline(&b_engine, b_backend.as_ref()).unwrap();
 
         a_backend.set_local(Some("copy on A".to_string()));
-        let LocalOutcome::Send(text) = poll_local(&a_engine, a_backend.as_ref()).unwrap()
-        else {
+        let LocalOutcome::Send(text) = poll_local(&a_engine, a_backend.as_ref()).unwrap() else {
             panic!("A should send");
         };
         assert_eq!(
@@ -1427,8 +1540,7 @@ mod tests {
         );
 
         b_backend.set_local(Some("copy on B".to_string()));
-        let LocalOutcome::Send(text) = poll_local(&b_engine, b_backend.as_ref()).unwrap()
-        else {
+        let LocalOutcome::Send(text) = poll_local(&b_engine, b_backend.as_ref()).unwrap() else {
             panic!("B should send");
         };
         assert_eq!(

@@ -381,6 +381,9 @@ async fn udp_privileged_and_allowlist_rejected() {
         let mut ports = HashMap::new();
         ports.insert("e2e-client".to_string(), vec![allowed]);
         opts.client_ports = ports;
+        opts.client_token = None;
+        opts.client_tokens
+            .insert("e2e-client".to_string(), common::CLIENT_TOKEN.to_string());
     })
     .await;
     let mut spec = ClientSpec::new(server.dir.path());
@@ -524,6 +527,9 @@ async fn domain_conflict_allowlist_and_gateway_off() {
         let mut domains = HashMap::new();
         domains.insert("e2e-client".to_string(), vec!["allowed.test".to_string()]);
         opts.client_domains = domains;
+        opts.client_token = None;
+        opts.client_tokens
+            .insert("e2e-client".to_string(), common::CLIENT_TOKEN.to_string());
     })
     .await;
     let mut spec = ClientSpec::new(server.dir.path());
@@ -760,14 +766,14 @@ async fn hot_reload_client_and_server_rules() {
     // port for e2e-client.
     let server_toml = |ports: &[u16]| {
         format!(
-            "[server]\ntoken = \"{}\"\noperator_token = \"{}\"\nbind = \"127.0.0.1\"\n\n[server.client_ports]\ne2e-client = [{}]\n",
-            common::CLIENT_TOKEN,
+            "[server]\noperator_token = \"{}\"\nbind = \"127.0.0.1\"\n\n[server.client_ports]\ne2e-client = [{}]\n\n[server.client_tokens]\ne2e-client = \"{}\"\n",
             common::OPERATOR_TOKEN,
             ports
                 .iter()
                 .map(|p| p.to_string())
                 .collect::<Vec<_>>()
-                .join(", ")
+                .join(", "),
+            common::CLIENT_TOKEN
         )
     };
     std::fs::write(
@@ -785,6 +791,9 @@ async fn hot_reload_client_and_server_rules() {
             vec![remote_a, remote_b, udp_remote],
         );
         opts.client_ports = ports;
+        opts.client_token = None;
+        opts.client_tokens
+            .insert("e2e-client".to_string(), common::CLIENT_TOKEN.to_string());
     })
     .await;
 

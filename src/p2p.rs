@@ -89,6 +89,12 @@ const RECV_WINDOW: usize = 256;
 const READ_QUEUE_CAP: usize = 512;
 const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(5);
 const DEAD_TIMEOUT: Duration = Duration::from_secs(15);
+/// Hard deadline after a local `close()`: the link task ends
+/// within this bound even if the peer never acks our FIN and
+/// never sends its own. Without it a close could linger until
+/// the 15 s dead timeout (or longer while the peer keeps
+/// pinging), holding the socket and task.
+const CLOSE_DEADLINE: Duration = Duration::from_secs(2);
 const HELLO_INTERVAL: Duration = Duration::from_millis(100);
 
 const PKT_HELLO: u8 = 1;
@@ -204,7 +210,12 @@ impl ring::hkdf::KeyType for HkdfLen {
 }
 
 impl LinkKeys {
-    fn from_shared(shared: &[u8; 32], token: &[u8; 32], session_id: &[u8; 16], role: Role) -> LinkKeys {
+    fn from_shared(
+        shared: &[u8; 32],
+        token: &[u8; 32],
+        session_id: &[u8; 16],
+        role: Role,
+    ) -> LinkKeys {
         let mut salt = Vec::with_capacity(48);
         salt.extend_from_slice(token);
         salt.extend_from_slice(session_id);
@@ -212,10 +223,30 @@ impl LinkKeys {
         let mut cli_key = [0u8; 32];
         let mut op_nonce = [0u8; 4];
         let mut cli_nonce = [0u8; 4];
-        hkdf_expand(&salt, shared, b"yuanqi-p2p/1 operator->client key", &mut op_key);
-        hkdf_expand(&salt, shared, b"yuanqi-p2p/1 client->operator key", &mut cli_key);
-        hkdf_expand(&salt, shared, b"yuanqi-p2p/1 operator->client nonce", &mut op_nonce);
-        hkdf_expand(&salt, shared, b"yuanqi-p2p/1 client->operator nonce", &mut cli_nonce);
+        hkdf_expand(
+            &salt,
+            shared,
+            b"yuanqi-p2p/1 operator->client key",
+            &mut op_key,
+        );
+        hkdf_expand(
+            &salt,
+            shared,
+            b"yuanqi-p2p/1 client->operator key",
+            &mut cli_key,
+        );
+        hkdf_expand(
+            &salt,
+            shared,
+            b"yuanqi-p2p/1 operator->client nonce",
+            &mut op_nonce,
+        );
+        hkdf_expand(
+            &salt,
+            shared,
+            b"yuanqi-p2p/1 client->operator nonce",
+            &mut cli_nonce,
+        );
         let make = |k: &[u8; 32]| {
             LessSafeKey::new(UnboundKey::new(&AES_256_GCM, k).expect("aes-256-gcm key"))
         };
@@ -344,7 +375,11 @@ impl ReplayWindow {
             }
             Some(high) if seq > high => {
                 let shift = seq - high;
-                self.bits = if shift >= 128 { 1 } else { (self.bits << shift) | 1 };
+                self.bits = if shift >= 128 {
+                    1
+                } else {
+                    (self.bits << shift) | 1
+                };
                 self.highest = Some(seq);
                 true
             }
@@ -427,7 +462,9 @@ pub fn bind_reuse_udp_addr(addr: SocketAddr) -> Result<UdpSocket> {
     #[cfg(unix)]
     socket.set_reuse_port(true).context("p2p udp reuse port")?;
     socket.bind(&addr.into()).context("p2p udp bind")?;
-    socket.set_nonblocking(true).context("p2p udp nonblocking")?;
+    socket
+        .set_nonblocking(true)
+        .context("p2p udp nonblocking")?;
     UdpSocket::from_std(socket.into()).context("p2p udp tokio")
 }
 
@@ -437,9 +474,7 @@ pub fn bind_reuse_udp_addr(addr: SocketAddr) -> Result<UdpSocket> {
 /// loopback. The reflexive probe already creates the NAT
 /// mapping it reports, from the same local port the punch will
 /// use, so cone-NAT mappings line up.
-pub async fn gather_candidates(
-    server: Option<SocketAddr>,
-) -> Result<(u16, Vec<SocketAddr>)> {
+pub async fn gather_candidates(server: Option<SocketAddr>) -> Result<(u16, Vec<SocketAddr>)> {
     let probe = bind_reuse_udp(0)?;
     let port = probe.local_addr()?.port();
     drop(probe);
@@ -576,8 +611,9 @@ impl SeenSessions {
     /// True the first time a session id is presented.
     pub fn check_and_record(&mut self, session_id: &[u8; 16]) -> bool {
         let now = Instant::now();
-        self.seen
-            .retain(|_, t| now.duration_since(*t) < Duration::from_secs(SIGNAL_TTL_SECS as u64 * 4));
+        self.seen.retain(|_, t| {
+            now.duration_since(*t) < Duration::from_secs(SIGNAL_TTL_SECS as u64 * 4)
+        });
         if self.seen.contains_key(session_id) {
             return false;
         }
@@ -614,6 +650,8 @@ impl P2pCloseHandle {
 
 impl P2pLink {
     /// Ask the link task to wind down (sends FIN, then closes).
+    /// Hard bound: the task ends within `CLOSE_DEADLINE` of
+    /// noticing the close, even if the peer never acks.
     pub fn close(&self) {
         self.close_flag.store(true, Ordering::SeqCst);
     }
@@ -651,12 +689,39 @@ pub async fn establish(
     if candidates.is_empty() {
         anyhow::bail!("no p2p candidates to punch towards");
     }
+    // One socket per candidate, fault-tolerant per candidate:
+    // a candidate this host cannot even dial (an IPv6 candidate
+    // on an IPv4-only socket, a family the OS rejects, a bind
+    // race) is skipped, never fatal to the remaining
+    // candidates. Only when every candidate fails does the
+    // punch give up to relay.
     let mut sockets: Vec<Arc<UdpSocket>> = Vec::new();
+    let mut dialled: Vec<SocketAddr> = Vec::new();
+    let mut last_err: Option<anyhow::Error> = None;
     for cand in &candidates {
-        let socket = bind_reuse_udp(local_port)?;
-        socket.connect(cand).await.context("p2p udp connect")?;
-        sockets.push(Arc::new(socket));
+        let attempt = async {
+            let socket = bind_reuse_udp(local_port)?;
+            socket.connect(cand).await.context("p2p udp connect")?;
+            Ok::<_, anyhow::Error>(socket)
+        }
+        .await;
+        match attempt {
+            Ok(socket) => {
+                sockets.push(Arc::new(socket));
+                dialled.push(*cand);
+            }
+            Err(e) => {
+                tracing::info!("p2p candidate {} unusable: {}; skipping", cand, e);
+                last_err = Some(e);
+            }
+        }
     }
+    if sockets.is_empty() {
+        return Err(last_err
+            .unwrap_or_else(|| anyhow::anyhow!("no usable p2p candidates"))
+            .context("all p2p candidates unusable"));
+    }
+    let candidates = dialled;
     // Forward inbound packets from every candidate socket into
     // one channel for the punch loop.
     let (in_tx, mut in_rx) = mpsc::channel::<(usize, Vec<u8>)>(64);
@@ -987,10 +1052,7 @@ impl AsyncWrite for P2pStream {
         Poll::Ready(Ok(()))
     }
 
-    fn poll_shutdown(
-        mut self: Pin<&mut Self>,
-        _cx: &mut TaskContext<'_>,
-    ) -> Poll<io::Result<()>> {
+    fn poll_shutdown(mut self: Pin<&mut Self>, _cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
         if !self.write_closed {
             self.write_closed = true;
             self.write_queue.push_shutdown();
@@ -1018,6 +1080,10 @@ struct LinkState {
     replay: ReplayWindow,
     // Send side.
     next_data_seq: u32,
+    /// Highest data_seq actually sent (0 = none yet). Ack
+    /// validation is anchored here: a peer acking beyond it
+    /// is lying or desynchronised and its ack is ignored.
+    last_sent_seq: u32,
     send_base: u32,
     unacked: BTreeMap<u32, Unacked>,
     pending_write: VecDeque<u8>,
@@ -1046,6 +1112,7 @@ impl LinkState {
             next_pkt_seq: 1,
             replay: ReplayWindow::new(),
             next_data_seq: 1,
+            last_sent_seq: 0,
             send_base: 1,
             unacked: BTreeMap::new(),
             pending_write: VecDeque::new(),
@@ -1119,18 +1186,38 @@ impl LinkState {
 
     /// Apply the peer's ack fields: drop acked packets, sample
     /// RTT from the newest newly-acked one.
+    ///
+    /// An ack beyond the highest sequence actually sent is
+    /// invalid (buggy or hostile peer): ignoring it whole
+    /// keeps it from retiring unsent data, acking a FIN that
+    /// was never sent, or dragging `send_base` past
+    /// `next_data_seq`. SACK bits are likewise only honoured
+    /// for sequences at or below the highest sent.
     fn apply_ack(&mut self, ack: u32, ack_bits: u32) {
+        if seq_lt(self.last_sent_seq, ack) {
+            tracing::warn!(
+                "p2p ack {} beyond highest sent {}; ignoring",
+                ack,
+                self.last_sent_seq
+            );
+            return;
+        }
         let now = Instant::now();
         let mut sample: Option<Duration> = None;
+        let last_sent = self.last_sent_seq;
         let acked: Vec<u32> = self
             .unacked
             .keys()
             .copied()
             .filter(|seq| {
-                seq_le(*seq, ack)
-                    || (*seq > ack
-                        && seq.wrapping_sub(ack) <= 32
-                        && ack_bits & (1u32 << (seq.wrapping_sub(ack) - 1)) != 0)
+                if seq_lt(last_sent, *seq) {
+                    return false;
+                }
+                if seq_le(*seq, ack) {
+                    return true;
+                }
+                let ahead = seq.wrapping_sub(ack);
+                (1..=32).contains(&ahead) && ack_bits & (1u32 << (ahead - 1)) != 0
             })
             .collect();
         for seq in acked {
@@ -1143,11 +1230,11 @@ impl LinkState {
                 }
             }
         }
-        while seq_lt(self.send_base, ack.wrapping_add(1)) && !self.unacked.contains_key(&self.send_base) {
-            self.send_base = self.send_base.wrapping_add(1);
-            if self.send_base == self.next_data_seq {
-                break;
-            }
+        while self.send_base != self.next_data_seq
+            && seq_lt(self.send_base, ack.wrapping_add(1))
+            && !self.unacked.contains_key(&self.send_base)
+        {
+            self.send_base = self.send_base.wrapping_add(1).max(1);
         }
         if let Some(rtt) = sample {
             if rtt > Duration::ZERO {
@@ -1186,21 +1273,55 @@ async fn link_task(
     }
     let mut write_open = true;
     let mut eof_sent = false;
+    // Set when a local close() is first observed; the task
+    // ends by this instant regardless of peer behaviour.
+    let mut close_deadline: Option<Instant> = None;
     // Process anything captured during the punch first.
     let mut inbound: VecDeque<(Header, Vec<u8>)> = std::mem::take(&mut state.pending_inbound);
     'outer: loop {
+        if close_flag.load(Ordering::SeqCst) {
+            if close_deadline.is_none() {
+                close_deadline = Some(Instant::now() + CLOSE_DEADLINE);
+                state.fin_queued = true;
+                write_open = false;
+            }
+            if close_deadline.map(|d| Instant::now() >= d).unwrap_or(false) {
+                tracing::info!("p2p direct link to {} close deadline reached; ending", peer);
+                break 'outer;
+            }
+        }
         // Deliver in-order received bytes / EOF to the reader.
+        // The reserve is chunked so a reader that stops
+        // consuming cannot wedge the task past the close
+        // deadline (payload is retained across retries).
         while let Some((ty, payload)) = state.reorder.remove(&state.recv_next) {
             state.recv_next = state.recv_next.wrapping_add(1);
             if ty == PKT_FIN {
                 state.recv_eof = true;
-            } else if !payload.is_empty() && read_tx.send(payload).await.is_err() {
-                break 'outer;
+            } else if !payload.is_empty() {
+                loop {
+                    match tokio::time::timeout(Duration::from_millis(100), read_tx.reserve()).await
+                    {
+                        Ok(Ok(permit)) => {
+                            permit.send(payload);
+                            break;
+                        }
+                        Ok(Err(_)) => break 'outer,
+                        Err(_) => {
+                            if close_flag.load(Ordering::SeqCst) && close_deadline.is_none() {
+                                close_deadline = Some(Instant::now() + CLOSE_DEADLINE);
+                            }
+                            if close_deadline.map(|d| Instant::now() >= d).unwrap_or(false) {
+                                break 'outer;
+                            }
+                        }
+                    }
+                }
             }
         }
         if state.recv_eof && !eof_sent {
             eof_sent = true;
-            let _ = read_tx.send(Vec::new()).await;
+            let _ = tokio::time::timeout(Duration::from_secs(1), read_tx.send(Vec::new())).await;
         }
         if write_open
             && state.pending_write.len() < 256 * 1024
@@ -1221,6 +1342,7 @@ async fn link_task(
                 let payload: Vec<u8> = state.pending_write.drain(..take).collect();
                 let seq = state.next_data_seq;
                 state.next_data_seq = state.next_data_seq.wrapping_add(1).max(1);
+                state.last_sent_seq = seq;
                 let packet = state.build_packet(PKT_DATA, seq, &payload);
                 let _ = socket.send(&packet).await;
                 state.unacked.insert(
@@ -1236,6 +1358,7 @@ async fn link_task(
             } else if state.fin_queued && state.fin_seq.is_none() {
                 let seq = state.next_data_seq;
                 state.next_data_seq = state.next_data_seq.wrapping_add(1).max(1);
+                state.last_sent_seq = seq;
                 state.fin_seq = Some(seq);
                 let packet = state.build_packet(PKT_FIN, seq, &[]);
                 let _ = socket.send(&packet).await;
@@ -1256,7 +1379,8 @@ async fn link_task(
         if state.fin_acked && state.unacked.is_empty() && eof_sent {
             break 'outer;
         }
-        if close_flag.load(Ordering::SeqCst) && !state.fin_queued {
+        if close_flag.load(Ordering::SeqCst) && close_deadline.is_none() {
+            close_deadline = Some(Instant::now() + CLOSE_DEADLINE);
             state.fin_queued = true;
             write_open = false;
         }
@@ -1274,6 +1398,13 @@ async fn link_task(
                 }
             }
             _ = tick.tick() => {
+                if close_deadline.map(|d| Instant::now() >= d).unwrap_or(false) {
+                    tracing::info!(
+                        "p2p direct link to {} close deadline reached; ending",
+                        peer
+                    );
+                    break 'outer;
+                }
                 if state.last_recv.elapsed() > DEAD_TIMEOUT {
                     tracing::warn!("p2p direct link to {} silent for {:?}; closing (relay fallback)", peer, DEAD_TIMEOUT);
                     break 'outer;
@@ -1338,7 +1469,10 @@ async fn link_task(
     }
     write_queue.close();
     if !eof_sent {
-        let _ = read_tx.send(Vec::new()).await;
+        // Bounded: a reader that never consumes must not hold
+        // the task (and the closed signal) hostage; dropping
+        // read_tx right after still delivers EOF to it.
+        let _ = tokio::time::timeout(Duration::from_secs(1), read_tx.send(Vec::new())).await;
     }
     let _ = closed_tx.send(true);
     tracing::info!("p2p direct link to {} closed", peer);
@@ -1462,6 +1596,100 @@ mod tests {
         let mut reply = Vec::new();
         op.stream.read_to_end(&mut reply).await.unwrap();
         assert_eq!(reply, b"reply-after-fin");
+    }
+
+    #[test]
+    fn ack_beyond_sent_is_ignored() {
+        let session = [4u8; 16];
+        let (op_keys, _cli_keys) = test_keys(&[1u8; 32], &session);
+        let mut state = LinkState::new(op_keys, session, Role::Operator);
+        // One FIN sent as seq 1; nothing beyond it exists.
+        state.last_sent_seq = 1;
+        state.next_data_seq = 2;
+        state.fin_seq = Some(1);
+        state.unacked.insert(
+            1,
+            Unacked {
+                data_seq: 1,
+                ty: PKT_FIN,
+                payload: Vec::new(),
+                sent_at: Instant::now(),
+                retries: 0,
+            },
+        );
+        // A cumulative ack far beyond what was sent (with every
+        // SACK bit set) must not retire the FIN or move the base.
+        state.apply_ack(100, u32::MAX);
+        assert!(state.unacked.contains_key(&1), "future ack retired data");
+        assert!(!state.fin_acked);
+        assert_eq!(state.send_base, 1);
+        // An ack for a sequence never sent, before anything is
+        // sent at all, is likewise ignored.
+        state.apply_ack(1, 0);
+        assert!(state.fin_acked, "valid ack still applies");
+        assert!(state.unacked.is_empty());
+        assert_eq!(state.send_base, 2);
+    }
+
+    #[tokio::test]
+    async fn bad_candidate_does_not_block_good_one() {
+        // An IPv6 candidate first (undiallable from the IPv4
+        // punch socket), then the real loopback candidate:
+        // establishing must skip the bad one, not fail whole.
+        let token = [9u8; 32];
+        let session = [7u8; 16];
+        let (op_keys, cli_keys) = test_keys(&token, &session);
+        let (op_port, _) = gather_candidates(None).await.unwrap();
+        let (cli_port, _) = gather_candidates(None).await.unwrap();
+        let op = tokio::spawn(establish(
+            op_port,
+            vec![
+                "[::1]:9".parse::<SocketAddr>().unwrap(),
+                SocketAddr::from(([127, 0, 0, 1], cli_port)),
+            ],
+            op_keys,
+            session,
+            Role::Operator,
+            Duration::from_secs(5),
+        ));
+        let cli = tokio::spawn(establish(
+            cli_port,
+            vec![SocketAddr::from(([127, 0, 0, 1], op_port))],
+            cli_keys,
+            session,
+            Role::Client,
+            Duration::from_secs(5),
+        ));
+        let mut op = op.await.unwrap().expect("punch past bad candidate");
+        let mut cli = cli.await.unwrap().expect("client punch");
+        op.stream.write_all(b"through").await.unwrap();
+        let mut got = [0u8; 7];
+        cli.stream.read_exact(&mut got).await.unwrap();
+        assert_eq!(&got, b"through");
+    }
+
+    #[tokio::test]
+    async fn close_has_hard_deadline_without_peer_fin() {
+        // The peer acks our FIN but never sends its own (its
+        // stream stays open) and keeps the link alive with
+        // keepalives. close() must still end the task within
+        // the hard deadline, not linger to the dead timeout.
+        let (op, _cli) = loopback_pair().await;
+        let mut closed = op.closed.clone();
+        let started = Instant::now();
+        op.close();
+        tokio::time::timeout(Duration::from_secs(6), async {
+            while !*closed.borrow() {
+                closed.changed().await.unwrap();
+            }
+        })
+        .await
+        .expect("link task ended after close");
+        assert!(
+            started.elapsed() < CLOSE_DEADLINE + Duration::from_secs(2),
+            "close took {:?}",
+            started.elapsed()
+        );
     }
 
     #[tokio::test]

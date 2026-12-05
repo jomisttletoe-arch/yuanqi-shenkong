@@ -79,6 +79,11 @@ const val FRAME_DESKTOP_CURSOR = 0x3A
 const val MONITOR_ALL = 0xFF
 /** Most displays one DesktopMonitors frame may carry. */
 const val MAX_MONITORS = 16
+/** Most clients one ClientsList frame may carry. */
+const val MAX_CLIENTS_LIST = 4096
+/** Most entries one FileListResult frame may carry (mirrors the
+ *  Rust client's MAX_LIST_ENTRIES). */
+const val MAX_FILE_LIST_ENTRIES = 4096
 const val FRAME_REGISTER_UDP_FORWARD = 0x40
 const val FRAME_UDP_FORWARD_ACK = 0x41
 const val FRAME_UDP_PACKET = 0x42
@@ -668,8 +673,14 @@ object FrameCodec {
             FRAME_OPERATOR_HELLO -> Frame.OperatorHello
             FRAME_LIST_CLIENTS -> Frame.ListClients
             FRAME_CLIENTS_LIST -> {
+                // u32 read as signed Int: a hostile count with the
+                // top bit set is negative here and must be rejected
+                // as IOException, not crash repeat() / the read loop.
                 val count = r.u32()
-                val clients = ArrayList<ClientInfo>()
+                if (count < 0 || count > MAX_CLIENTS_LIST) {
+                    throw IOException("clients list too large")
+                }
+                val clients = ArrayList<ClientInfo>(count)
                 repeat(count) {
                     clients.add(ClientInfo(r.u32(), r.str(), r.str()))
                 }
@@ -692,7 +703,10 @@ object FrameCodec {
                 val ok = r.u8() != 0
                 val message = r.str()
                 val count = r.u32()
-                val entries = ArrayList<FileEntry>()
+                if (count < 0 || count > MAX_FILE_LIST_ENTRIES) {
+                    throw IOException("file list too large")
+                }
+                val entries = ArrayList<FileEntry>(count)
                 repeat(count) {
                     entries.add(FileEntry(r.str(), r.u8() != 0, r.u64(), r.u64()))
                 }
@@ -953,7 +967,7 @@ object FrameCodec {
             ((lenBuf[1].toInt() and 0xFF) shl 16) or
             ((lenBuf[2].toInt() and 0xFF) shl 8) or
             (lenBuf[3].toInt() and 0xFF)
-        if (len == 0 || len > MAX_FRAME_SIZE) {
+        if (len <= 0 || len > MAX_FRAME_SIZE) {
             throw IOException("invalid frame length $len")
         }
         val payload = ByteArray(len)
@@ -997,7 +1011,9 @@ private class FrameWriter {
 private class FrameReader(private val src: ByteArray) {
     private var pos = 0
     private fun need(n: Int) {
-        if (src.size < pos + n) throw IOException("short frame field")
+        if (n < 0 || pos < 0 || pos > src.size - n) {
+            throw IOException("short frame field")
+        }
     }
     fun u8(): Int { need(1); return src[pos++].toInt() and 0xFF }
     /** Strict boolean byte: only 0 and 1 are valid, as in Rust. */

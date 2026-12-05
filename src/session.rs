@@ -624,10 +624,18 @@ impl CancelFlag {
     /// Resolve only when explicitly cancelled.
     async fn wait(&self) {
         loop {
+            // Register as a waiter *before* checking the flag:
+            // checking first and only then creating the notified
+            // future loses a cancel that lands in between
+            // (notify_waiters wakes only already-registered
+            // waiters and stores no permit).
+            let notified = self.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
             if self.is_cancelled() {
                 return;
             }
-            self.notify.notified().await;
+            notified.await;
         }
     }
 }
@@ -976,7 +984,7 @@ pub async fn connect_with_stats(
     let (incoming_tx, incoming_rx) = mpsc::channel::<Incoming>(INCOMING_CHANNEL_CAP);
     // Desktop frame queue: full frames coalesce latest-only, diff
     // frames keep chain order (see queue_desktop_frame).
-    let desktop_slot: Arc<Mutex<VecDeque<Frame>>> = Arc::new(Mutex::new(VecDeque::new()));
+    let desktop_slot: Arc<Mutex<VecDeque<(Frame, Route)>>> = Arc::new(Mutex::new(VecDeque::new()));
     let desktop_notify = Arc::new(Notify::new());
     {
         let slot = desktop_slot.clone();
@@ -986,7 +994,7 @@ pub async fn connect_with_stats(
             loop {
                 match read_frame(&mut reader).await {
                     Ok(Some(frame @ Frame::DesktopFrame { .. })) => {
-                        queue_desktop_frame(&mut slot.lock().unwrap(), frame);
+                        queue_desktop_frame(&mut slot.lock().unwrap(), frame, None);
                         notify.notify_one();
                     }
                     Ok(Some(frame)) => {
@@ -1050,7 +1058,7 @@ fn try_event(tx: &mpsc::Sender<SessionEvent>, ev: SessionEvent) {
 /// diff queue is dropped (an incoming keyframe is kept): once
 /// one delta is lost the rest are undecodable until a keyframe,
 /// and the decoder's keyframe request restarts the chain.
-fn queue_desktop_frame(queue: &mut VecDeque<Frame>, frame: Frame) {
+fn queue_desktop_frame(queue: &mut VecDeque<(Frame, Route)>, frame: Frame, source: Route) {
     let Frame::DesktopFrame {
         session_id, format, ..
     } = frame
@@ -1058,7 +1066,7 @@ fn queue_desktop_frame(queue: &mut VecDeque<Frame>, frame: Frame) {
         return;
     };
     if format != DESKTOP_FORMAT_DIFF {
-        queue.retain(|f| {
+        queue.retain(|(f, _)| {
             !matches!(f, Frame::DesktopFrame { session_id: id, format: fmt, .. }
                 if *id == session_id && *fmt != DESKTOP_FORMAT_DIFF)
         });
@@ -1066,11 +1074,11 @@ fn queue_desktop_frame(queue: &mut VecDeque<Frame>, frame: Frame) {
     let incoming_keyframe = format == DESKTOP_FORMAT_DIFF
         && matches!(&frame, Frame::DesktopFrame { data, .. }
             if data.len() >= 2 && data[1] & 0x01 != 0);
-    queue.push_back(frame);
+    queue.push_back((frame, source));
     let over_cap = queue.len() > DESKTOP_QUEUE_CAP_FRAMES
         || queue
             .iter()
-            .map(|f| match f {
+            .map(|(f, _)| match f {
                 Frame::DesktopFrame { data, .. } => data.len(),
                 _ => 0,
             })
@@ -1078,7 +1086,7 @@ fn queue_desktop_frame(queue: &mut VecDeque<Frame>, frame: Frame) {
             > DESKTOP_QUEUE_CAP_BYTES;
     if over_cap && format == DESKTOP_FORMAT_DIFF {
         let incoming = queue.pop_back();
-        queue.retain(|f| {
+        queue.retain(|(f, _)| {
             !matches!(f, Frame::DesktopFrame { session_id: id, format: fmt, .. }
                 if *id == session_id && *fmt == DESKTOP_FORMAT_DIFF)
         });
@@ -1136,10 +1144,26 @@ fn queue_desktop_event(queue: &mut VecDeque<SessionEvent>, ev: SessionEvent) {
 /// Send a control frame with a bounded wait. False = sink wedged or
 /// gone; the caller reports an Error event.
 async fn send_frame(sink: &FrameSink, frame: Frame) -> bool {
+    // Pre-validate: an over-long string field (command, path)
+    // fails this request visibly instead of being dropped by the
+    // writer task after queueing.
+    if let Err(e) = frame.validate_encodable() {
+        tracing::warn!("not sending unencodable frame {:?}: {}", frame, e);
+        return false;
+    }
     matches!(
         timeout(Duration::from_secs(5), sink.send_control(frame)).await,
         Ok(Ok(()))
     )
+}
+
+/// A response is only accepted from the route its request was
+/// sent on: relay (`None`) or the direct link to that client
+/// (`Some(client_id)`). Without this, any client with a direct
+/// link could forge answers (shell output, file data, desktop
+/// frames) for requests routed to other clients by guessing ids.
+fn route_matches(expected: Route, source: Route) -> bool {
+    expected == source
 }
 
 /// Sink for a route: the direct link's sink, or relay.
@@ -1184,7 +1208,7 @@ fn maybe_start_p2p(
     server: &str,
     relay: &FrameSink,
     incoming_tx: &mpsc::Sender<Incoming>,
-    desktop_slot: &Arc<Mutex<VecDeque<Frame>>>,
+    desktop_slot: &Arc<Mutex<VecDeque<(Frame, Route)>>>,
     desktop_notify: &Arc<Notify>,
     outcome_tx: &mpsc::Sender<P2pOutcome>,
 ) {
@@ -1227,7 +1251,7 @@ async fn p2p_attempt_task(
     server: String,
     relay: FrameSink,
     incoming_tx: mpsc::Sender<Incoming>,
-    desktop_slot: Arc<Mutex<VecDeque<Frame>>>,
+    desktop_slot: Arc<Mutex<VecDeque<(Frame, Route)>>>,
     desktop_notify: Arc<Notify>,
     outcome_tx: mpsc::Sender<P2pOutcome>,
     answer_rx: oneshot::Receiver<Frame>,
@@ -1354,7 +1378,7 @@ async fn p2p_attempt_task(
     loop {
         match read_frame(&mut read_half).await {
             Ok(Some(frame @ Frame::DesktopFrame { .. })) => {
-                queue_desktop_frame(&mut desktop_slot.lock().unwrap(), frame);
+                queue_desktop_frame(&mut desktop_slot.lock().unwrap(), frame, Some(client_id));
                 desktop_notify.notify_one();
             }
             Ok(Some(frame)) => {
@@ -1383,7 +1407,7 @@ async fn dispatcher(
     mut cmd_rx: mpsc::Receiver<SessionCmd>,
     mut incoming_rx: mpsc::Receiver<Incoming>,
     incoming_tx: mpsc::Sender<Incoming>,
-    desktop_slot: Arc<Mutex<VecDeque<Frame>>>,
+    desktop_slot: Arc<Mutex<VecDeque<(Frame, Route)>>>,
     desktop_notify: Arc<Notify>,
     sink: FrameSink,
     event_tx: mpsc::Sender<SessionEvent>,
@@ -1488,11 +1512,18 @@ async fn dispatcher(
                 }
             }
             _ = desktop_notify.notified() => {
-                let frames: Vec<Frame> =
+                let frames: Vec<(Frame, Route)> =
                     desktop_slot.lock().unwrap().drain(..).collect();
-                for frame in frames {
+                for (frame, source) in frames {
                     if let Frame::DesktopFrame { session_id, seq, width, height, format, data } = frame {
-                        if desktop_sessions.contains_key(&session_id) {
+                        // Source-route check: a frame that arrived
+                        // over a direct link to another client (or
+                        // over relay for a direct session, e.g.
+                        // queued before a link-dead restart) must
+                        // not be shown as this session's screen.
+                        if desktop_sessions.get(&session_id).map(|st| st.route)
+                            == Some(source)
+                        {
                             queue_desktop_event(
                                 &mut pending_desktop,
                                 SessionEvent::DesktopFrame {
@@ -1951,10 +1982,17 @@ async fn dispatcher(
                     }
                     Incoming::Frame(frame, source) => {
                         if let Frame::P2pAnswer { request_id, .. } = &frame {
-                            // Signalling answer: hand it to the
-                            // attempt task (one-shot: the pending
-                            // entry is consumed here).
-                            if let Some(attempt) = p2p_pending.remove(request_id) {
+                            // Signalling answers only ever come
+                            // from the server over relay; one
+                            // arriving over a direct link is a
+                            // forgery attempt and must not consume
+                            // the pending attempt.
+                            if source.is_some() {
+                                tracing::warn!(
+                                    "dropping P2pAnswer from direct link {:?}: signalling is relay-only",
+                                    source
+                                );
+                            } else if let Some(attempt) = p2p_pending.remove(request_id) {
                                 let _ = attempt.answer_tx.send(frame);
                             }
                         } else {
@@ -2455,6 +2493,16 @@ async fn handle_incoming(
             send_frame(&target, Frame::Pong).await;
         }
         Frame::ClientsList { clients } => {
+            // The client list only ever comes from the server over
+            // relay; a direct-link peer must not be able to spoof
+            // which clients exist.
+            if source.is_some() {
+                tracing::warn!(
+                    "dropping ClientsList from direct link {:?}: relay-only frame",
+                    source
+                );
+                return;
+            }
             let clients = clients
                 .into_iter()
                 .map(|c| ClientInfo {
@@ -2470,7 +2518,11 @@ async fn handle_incoming(
             stream,
             data,
         } => {
-            if shell_sessions.contains_key(&session_id) {
+            if shell_sessions
+                .get(&session_id)
+                .map(|st| route_matches(st.route, source))
+                .unwrap_or(false)
+            {
                 send_event(
                     event_tx,
                     SessionEvent::ShellOutput {
@@ -2487,7 +2539,12 @@ async fn handle_incoming(
             code,
             message,
         } => {
-            if shell_sessions.remove(&session_id).is_some() {
+            if shell_sessions
+                .get(&session_id)
+                .map(|st| route_matches(st.route, source))
+                .unwrap_or(false)
+                && shell_sessions.remove(&session_id).is_some()
+            {
                 send_event(
                     event_tx,
                     SessionEvent::ShellExit {
@@ -2505,7 +2562,12 @@ async fn handle_incoming(
             message,
             entries,
         } => {
-            if list_pending.remove(&request_id).is_some() {
+            if list_pending
+                .get(&request_id)
+                .map(|(_, route)| route_matches(*route, source))
+                .unwrap_or(false)
+                && list_pending.remove(&request_id).is_some()
+            {
                 let entries = entries
                     .into_iter()
                     .map(|e| FileEntry {
@@ -2534,6 +2596,13 @@ async fn handle_incoming(
             size,
             sha256,
         } => {
+            if !pending_downloads
+                .get(&request_id)
+                .map(|p| route_matches(p.route, source))
+                .unwrap_or(false)
+            {
+                return;
+            }
             let Some(pending) = pending_downloads.remove(&request_id) else {
                 return;
             };
@@ -2608,7 +2677,10 @@ async fn handle_incoming(
         }
         Frame::FileData { request_id, data } => {
             let mut failure: Option<String> = None;
-            if let Some(dl) = downloads.get_mut(&request_id) {
+            if let Some(dl) = downloads
+                .get_mut(&request_id)
+                .filter(|dl| route_matches(dl.route, source))
+            {
                 dl.received += data.len() as u64;
                 if let Err(e) = check_download_chunk(dl.received, dl.total) {
                     failure = Some(e);
@@ -2646,7 +2718,12 @@ async fn handle_incoming(
                 }
             }
         }
-        Frame::FileDataEnd { request_id } => {
+        Frame::FileDataEnd { request_id }
+            if downloads
+                .get(&request_id)
+                .map(|dl| route_matches(dl.route, source))
+                .unwrap_or(false) =>
+        {
             if let Some(mut dl) = downloads.remove(&request_id) {
                 let path = dl.final_path.clone();
                 let flushed = dl.file.flush().await.is_ok() && dl.file.sync_all().await.is_ok();
@@ -2691,7 +2768,10 @@ async fn handle_incoming(
             ok,
             message,
         } => {
-            if let Some(w) = uploads.get_mut(&request_id) {
+            if let Some(w) = uploads
+                .get_mut(&request_id)
+                .filter(|w| route_matches(w.route, source))
+            {
                 if let Some(tx) = w.ack_tx.take() {
                     let _ = tx.send(if ok {
                         Ok(())
@@ -2705,7 +2785,11 @@ async fn handle_incoming(
             request_id,
             ok,
             message,
-        } => {
+        } if uploads
+            .get(&request_id)
+            .map(|w| route_matches(w.route, source))
+            .unwrap_or(false) =>
+        {
             if let Some(mut w) = uploads.remove(&request_id) {
                 if let Some(tx) = w.result_tx.take() {
                     let _ = tx.send(if ok {
@@ -2723,7 +2807,10 @@ async fn handle_incoming(
             width,
             height,
         } => {
-            if let Some(state) = desktop_sessions.get_mut(&session_id) {
+            if let Some(state) = desktop_sessions
+                .get_mut(&session_id)
+                .filter(|st| route_matches(st.route, source))
+            {
                 if ok {
                     state.acked = true;
                     send_event(
@@ -2753,7 +2840,11 @@ async fn handle_incoming(
             ok,
             message,
             monitors,
-        } => {
+        } if monitor_requests
+            .get(&request_id)
+            .map(|(_, _, route)| route_matches(*route, source))
+            .unwrap_or(false) =>
+        {
             if let Some((client_id, _, _)) = monitor_requests.remove(&request_id) {
                 send_event(
                     event_tx,
@@ -2781,7 +2872,10 @@ async fn handle_incoming(
             width,
             height,
         } => {
-            if let Some(state) = desktop_sessions.get_mut(&session_id) {
+            if let Some(state) = desktop_sessions
+                .get_mut(&session_id)
+                .filter(|st| route_matches(st.route, source))
+            {
                 state.select_deadline = None;
                 send_event(
                     event_tx,
@@ -2797,11 +2891,25 @@ async fn handle_incoming(
                 .await;
             }
         }
-        Frame::DesktopCursor { session_id, x, y, visible } => {
-            if desktop_sessions.contains_key(&session_id) {
+        Frame::DesktopCursor {
+            session_id,
+            x,
+            y,
+            visible,
+        } => {
+            if desktop_sessions
+                .get(&session_id)
+                .map(|st| route_matches(st.route, source))
+                .unwrap_or(false)
+            {
                 send_event(
                     event_tx,
-                    SessionEvent::DesktopCursor { session_id, x, y, visible },
+                    SessionEvent::DesktopCursor {
+                        session_id,
+                        x,
+                        y,
+                        visible,
+                    },
                 )
                 .await;
             }
@@ -2811,7 +2919,11 @@ async fn handle_incoming(
             enabled,
             message,
         } => {
-            if clipboard_sessions.contains_key(&session_id) {
+            if clipboard_sessions
+                .get(&session_id)
+                .map(|st| route_matches(st.route, source))
+                .unwrap_or(false)
+            {
                 if enabled {
                     // Ack (or drop notice): session is live.
                     if let Some(state) = clipboard_sessions.get_mut(&session_id) {
@@ -2832,11 +2944,21 @@ async fn handle_incoming(
             }
         }
         Frame::ClipboardSet { session_id, data } => {
-            if clipboard_sessions.contains_key(&session_id) {
+            if clipboard_sessions
+                .get(&session_id)
+                .map(|st| route_matches(st.route, source))
+                .unwrap_or(false)
+            {
                 send_event(event_tx, SessionEvent::ClipboardText { session_id, data }).await;
             }
         }
-        Frame::DesktopStop { session_id } if desktop_sessions.remove(&session_id).is_some() => {
+        Frame::DesktopStop { session_id }
+            if desktop_sessions
+                .get(&session_id)
+                .map(|st| route_matches(st.route, source))
+                .unwrap_or(false)
+                && desktop_sessions.remove(&session_id).is_some() =>
+        {
             pending_desktop.retain(|e| {
                 !matches!(e, SessionEvent::DesktopFrame { session_id: id, .. }
                         if *id == session_id)
@@ -2901,15 +3023,19 @@ async fn upload_task(
         let mut sha256 = [0u8; 32];
         sha256.copy_from_slice(hasher.finalize().as_slice());
 
-        sink.send_control(Frame::FilePut {
+        let announce = Frame::FilePut {
             request_id,
             client_id,
             path: remote,
             size,
             sha256,
-        })
-        .await
-        .map_err(|_| "control writer gone".to_string())?;
+        };
+        announce
+            .validate_encodable()
+            .map_err(|e| format!("upload path cannot be sent: {}", e))?;
+        sink.send_control(announce)
+            .await
+            .map_err(|_| "control writer gone".to_string())?;
         announced = true;
         tokio::select! {
             _ = cancel.wait() => return Err("upload cancelled".to_string()),
@@ -3023,10 +3149,10 @@ mod tests {
         }
     }
 
-    fn seqs(queue: &VecDeque<Frame>) -> Vec<u32> {
+    fn seqs(queue: &VecDeque<(Frame, Route)>) -> Vec<u32> {
         queue
             .iter()
-            .map(|f| match f {
+            .map(|(f, _)| match f {
                 Frame::DesktopFrame { seq, .. } => *seq,
                 _ => unreachable!(),
             })
@@ -3039,7 +3165,7 @@ mod tests {
         // the whole chain reaches the decoder in order.
         let mut q = VecDeque::new();
         for seq in 0..4 {
-            queue_desktop_frame(&mut q, frame(1, seq, DESKTOP_FORMAT_DIFF));
+            queue_desktop_frame(&mut q, frame(1, seq, DESKTOP_FORMAT_DIFF), None);
         }
         assert_eq!(seqs(&q), vec![0, 1, 2, 3]);
     }
@@ -3047,9 +3173,9 @@ mod tests {
     #[test]
     fn full_frames_coalesce_latest_only() {
         let mut q = VecDeque::new();
-        queue_desktop_frame(&mut q, frame(1, 0, 0));
-        queue_desktop_frame(&mut q, frame(1, 1, 0));
-        queue_desktop_frame(&mut q, frame(2, 0, 0));
+        queue_desktop_frame(&mut q, frame(1, 0, 0), None);
+        queue_desktop_frame(&mut q, frame(1, 1, 0), None);
+        queue_desktop_frame(&mut q, frame(2, 0, 0), None);
         assert_eq!(seqs(&q), vec![1, 0]);
     }
 
@@ -3060,20 +3186,58 @@ mod tests {
         // other sessions and full frames are untouched, and an
         // incoming keyframe is kept to restart the chain.
         let mut q = VecDeque::new();
-        queue_desktop_frame(&mut q, frame(2, 0, DESKTOP_FORMAT_DIFF));
+        queue_desktop_frame(&mut q, frame(2, 0, DESKTOP_FORMAT_DIFF), None);
         for seq in 0..(DESKTOP_QUEUE_CAP_FRAMES as u32 - 1) {
-            queue_desktop_frame(&mut q, frame(1, seq, DESKTOP_FORMAT_DIFF));
+            queue_desktop_frame(&mut q, frame(1, seq, DESKTOP_FORMAT_DIFF), None);
         }
-        queue_desktop_frame(&mut q, frame(1, 99, DESKTOP_FORMAT_DIFF));
+        queue_desktop_frame(&mut q, frame(1, 99, DESKTOP_FORMAT_DIFF), None);
         assert_eq!(seqs(&q), vec![0], "only session 2's frame remains");
         for seq in 0..(DESKTOP_QUEUE_CAP_FRAMES as u32 - 1) {
-            queue_desktop_frame(&mut q, frame(1, seq, DESKTOP_FORMAT_DIFF));
+            queue_desktop_frame(&mut q, frame(1, seq, DESKTOP_FORMAT_DIFF), None);
         }
         let mut keyframe = frame(1, 100, DESKTOP_FORMAT_DIFF);
         if let Frame::DesktopFrame { data, .. } = &mut keyframe {
             *data = vec![1, 0x01]; // version 1, keyframe flag
         }
-        queue_desktop_frame(&mut q, keyframe);
+        queue_desktop_frame(&mut q, keyframe, None);
         assert_eq!(seqs(&q), vec![0, 100]);
+    }
+
+    #[test]
+    fn desktop_slot_keeps_frame_source() {
+        let mut q = VecDeque::new();
+        queue_desktop_frame(&mut q, frame(1, 0, DESKTOP_FORMAT_DIFF), Some(7));
+        queue_desktop_frame(&mut q, frame(1, 1, DESKTOP_FORMAT_DIFF), None);
+        let sources: Vec<Route> = q.iter().map(|(_, src)| *src).collect();
+        assert_eq!(sources, vec![Some(7), None]);
+        // Route matching is exact: relay answers do not satisfy a
+        // direct request and vice versa, and another client's link
+        // never matches.
+        assert!(route_matches(None, None));
+        assert!(route_matches(Some(7), Some(7)));
+        assert!(!route_matches(None, Some(7)));
+        assert!(!route_matches(Some(7), None));
+        assert!(!route_matches(Some(7), Some(8)));
+    }
+
+    #[tokio::test]
+    async fn cancel_flag_wakes_waiter_and_is_sticky() {
+        // Cancel before wait: resolves immediately.
+        let flag = CancelFlag::default();
+        flag.cancel();
+        timeout(Duration::from_secs(1), flag.wait()).await.unwrap();
+        // Cancel while waiting: wakes the waiter (no lost wakeup).
+        let flag = Arc::new(CancelFlag::default());
+        let waiter = {
+            let flag = flag.clone();
+            tokio::spawn(async move { flag.wait().await })
+        };
+        tokio::task::yield_now().await;
+        flag.cancel();
+        timeout(Duration::from_secs(1), waiter)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(flag.is_cancelled());
     }
 }

@@ -5,6 +5,10 @@
 //! channel here is bounded (C1): commands from the UI (256), events
 //! to the UI (512), the client status channel (256), and the
 //! operator session channel (bounded by the session layer).
+//! Every event queued for the UI also calls `request_repaint` on
+//! the egui context, so frames/prompts/state changes are drained
+//! immediately instead of waiting for the UI's polling cadence.
+//!
 //! Desktop frames are coalesced latest-only end to end — a newer
 //! frame replaces any not-yet-decoded one, decoding happens on a
 //! blocking thread (never the UI thread), and a decoded frame that
@@ -29,8 +33,8 @@ use std::time::Duration;
 use tokio::sync::mpsc;
 use yuanqi_shenkong::client::{run_client_with_status, ClientEvent, ClientOptions};
 use yuanqi_shenkong::clipboard::{
-    apply_remote, enable_with_baseline, spawn_watcher, ClipboardWatcher,
-    RemoteOutcome, SyncEngine, SystemClipboard, CLIPBOARD_POLL_INTERVAL,
+    apply_remote, enable_with_baseline, spawn_watcher, ClipboardWatcher, RemoteOutcome, SyncEngine,
+    SystemClipboard, CLIPBOARD_POLL_INTERVAL,
 };
 use yuanqi_shenkong::config::{validate_token, DomainForward, Forward};
 use yuanqi_shenkong::desktop::{DesktopConfig, DesktopFormat, MonitorSelection};
@@ -244,16 +248,15 @@ impl std::fmt::Debug for BackendCmd {
                 .field("client_id", client_id)
                 .field("enabled", enabled)
                 .finish(),
-            BackendCmd::SetP2p { enabled } => f
-                .debug_struct("SetP2p")
-                .field("enabled", enabled)
-                .finish(),
+            BackendCmd::SetP2p { enabled } => {
+                f.debug_struct("SetP2p").field("enabled", enabled).finish()
+            }
             // Clipboard text may hold secrets: length only.
             BackendCmd::ClipboardLocalText { text } => f
                 .debug_struct("ClipboardLocalText")
                 .field("text_len", &text.len())
                 .finish(),
-        BackendCmd::StartClient { server, name, .. } => f
+            BackendCmd::StartClient { server, name, .. } => f
                 .debug_struct("StartClient")
                 .field("server", server)
                 .field("name", name)
@@ -420,7 +423,7 @@ const CLIENT_STATUS_CAP: usize = 256;
 /// handles the UI uses to talk to it. If the runtime cannot start,
 /// the event channel closes after one failure event, which the UI
 /// reports as a dead backend (M20).
-pub fn spawn_backend() -> BackendHandle {
+pub fn spawn_backend(ctx: egui::Context) -> BackendHandle {
     let (cmd_tx, cmd_rx) = mpsc::channel::<BackendCmd>(CMD_CHANNEL_CAP);
     let (event_tx, event_rx) = mpsc::channel::<BackendEvent>(EVENT_CHANNEL_CAP);
     let cmd_tx_backend = cmd_tx.clone();
@@ -435,10 +438,11 @@ pub fn spawn_backend() -> BackendHandle {
                     "cannot start async runtime: {}",
                     e
                 )));
+                ctx.request_repaint();
                 return;
             }
         };
-        rt.block_on(backend_main(cmd_tx_backend, cmd_rx, event_tx));
+        rt.block_on(backend_main(cmd_tx_backend, cmd_rx, event_tx, ctx));
     });
     BackendHandle { cmd_tx, event_rx }
 }
@@ -465,6 +469,8 @@ type DecodeResult = (u32, DecodeOutcome);
 struct Backend {
     cmd_tx: mpsc::Sender<BackendCmd>,
     event_tx: mpsc::Sender<BackendEvent>,
+    /// Wakes the UI the moment an event is queued.
+    ctx: egui::Context,
     session: Option<OperatorSession>,
     session_ev_rx: Option<mpsc::Receiver<SessionEvent>>,
     connect_task: Option<tokio::task::JoinHandle<ConnectResult>>,
@@ -514,6 +520,7 @@ impl Backend {
         } else {
             let _ = tokio::time::timeout(Duration::from_secs(2), self.event_tx.send(ev)).await;
         }
+        self.ctx.request_repaint();
     }
 
     async fn emit_error(&self, message: String) {
@@ -581,11 +588,13 @@ async fn backend_main(
     cmd_tx: mpsc::Sender<BackendCmd>,
     mut cmd_rx: mpsc::Receiver<BackendCmd>,
     event_tx: mpsc::Sender<BackendEvent>,
+    ctx: egui::Context,
 ) {
-    let trust_prompts = TrustPromptRegistry::new(event_tx.clone());
+    let trust_prompts = TrustPromptRegistry::new(event_tx.clone(), ctx.clone());
     let mut be = Backend {
         cmd_tx,
         event_tx,
+        ctx,
         session: None,
         session_ev_rx: None,
         connect_task: None,
@@ -618,7 +627,7 @@ async fn backend_main(
         // this one (latest-only).
         if let Some(ev) = be.pending_decoded.take() {
             match be.event_tx.try_send(ev) {
-                Ok(()) => {}
+                Ok(()) => be.ctx.request_repaint(),
                 Err(mpsc::error::TrySendError::Full(ev)) => be.pending_decoded = Some(ev),
                 Err(mpsc::error::TrySendError::Closed(_)) => break,
             }
@@ -754,7 +763,7 @@ async fn backend_main(
                             // decoded frame instead of queueing
                             // behind it.
                             match be.event_tx.try_send(ev) {
-                                Ok(()) => {}
+                                Ok(()) => be.ctx.request_repaint(),
                                 Err(mpsc::error::TrySendError::Full(ev)) => {
                                     be.pending_decoded = Some(ev);
                                 }
@@ -770,10 +779,16 @@ async fn backend_main(
                 // a full event channel drops this sample instead
                 // of delaying commands (rates use real elapsed
                 // time, so a dropped sample stays accurate).
-                let _ = be.event_tx.try_send(BackendEvent::Traffic {
-                    operator: be.operator_stats.snapshot(),
-                    client: be.client_stats.snapshot(),
-                });
+                if be
+                    .event_tx
+                    .try_send(BackendEvent::Traffic {
+                        operator: be.operator_stats.snapshot(),
+                        client: be.client_stats.snapshot(),
+                    })
+                    .is_ok()
+                {
+                    be.ctx.request_repaint();
+                }
             }
             _ = tick.tick() => {}
         }
@@ -841,8 +856,7 @@ async fn set_clipboard_sync(be: &mut Backend, client_id: u32, enabled: bool) {
             let _ = sess.stop_clipboard_sync(session_id);
         }
         stop_clipboard_local(be);
-        emit_clipboard_status(be, false, "剪贴板同步已关闭 clipboard sync off".to_string())
-            .await;
+        emit_clipboard_status(be, false, "剪贴板同步已关闭 clipboard sync off".to_string()).await;
         return;
     }
     if be.clipboard_session.is_some() && be.clipboard_client == Some(client_id) {
@@ -870,10 +884,8 @@ async fn set_clipboard_sync(be: &mut Backend, client_id: u32, enabled: bool) {
     // switch on. Failure (no display/clipboard) keeps sync off.
     let engine = be.clipboard_engine.clone();
     let backend2 = backend.clone();
-    let baseline = tokio::task::spawn_blocking(move || {
-        enable_with_baseline(&engine, backend2.as_ref())
-    })
-    .await;
+    let baseline =
+        tokio::task::spawn_blocking(move || enable_with_baseline(&engine, backend2.as_ref())).await;
     match baseline {
         Ok(Ok(())) => {}
         Ok(Err(e)) => {
@@ -900,6 +912,7 @@ async fn set_clipboard_sync(be: &mut Backend, client_id: u32, enabled: bool) {
     // to the UI as status.
     let cmd_tx = be.cmd_tx.clone();
     let event_tx = be.event_tx.clone();
+    let ctx = be.ctx.clone();
     be.clipboard_watcher = Some(spawn_watcher(
         backend,
         be.clipboard_engine.clone(),
@@ -908,10 +921,8 @@ async fn set_clipboard_sync(be: &mut Backend, client_id: u32, enabled: bool) {
             let _ = cmd_tx.blocking_send(BackendCmd::ClipboardLocalText { text });
         },
         move |message| {
-            let _ = event_tx.blocking_send(BackendEvent::ClipboardStatus {
-                on: true,
-                message,
-            });
+            let _ = event_tx.blocking_send(BackendEvent::ClipboardStatus { on: true, message });
+            ctx.request_repaint();
         },
     ));
     emit_clipboard_status(
@@ -1025,8 +1036,7 @@ async fn handle_session_event(be: &mut Backend, ev: SessionEvent) {
                             emit_clipboard_status(
                                 be,
                                 true,
-                                yuanqi_shenkong::clipboard::ClipboardError::InvalidUtf8
-                                    .to_string(),
+                                yuanqi_shenkong::clipboard::ClipboardError::InvalidUtf8.to_string(),
                             )
                             .await;
                         }
@@ -1118,12 +1128,8 @@ async fn handle_cmd(be: &mut Backend, cmd: BackendCmd) -> bool {
                     "disconnected by user".to_string(),
                 )))
                 .await;
-                emit_clipboard_status(
-                    be,
-                    false,
-                    "剪贴板同步已关闭 clipboard sync off".to_string(),
-                )
-                .await;
+                emit_clipboard_status(be, false, "剪贴板同步已关闭 clipboard sync off".to_string())
+                    .await;
             }
         }
         BackendCmd::TrustDecision { id, trust } => {
@@ -1429,19 +1435,11 @@ fn decode_frame(
     }
     // Full-frame mode (including fallback from a client that does
     // not do diff): any diff state is meaningless now.
-    decoder
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .reset();
+    decoder.lock().unwrap_or_else(|e| e.into_inner()).reset();
     let image_format = match format {
         0 => image::ImageFormat::Png,
         1 => image::ImageFormat::Jpeg,
-        other => {
-            return DecodeOutcome::Error(format!(
-                "unknown desktop frame format {}",
-                other
-            ))
-        }
+        other => return DecodeOutcome::Error(format!("unknown desktop frame format {}", other)),
     };
     if data.is_empty() {
         return DecodeOutcome::Error("empty desktop frame".to_string());
@@ -1506,8 +1504,7 @@ mod tests {
         // Delta before keyframe: skipped, keyframe requested.
         match decode_frame(1, w, h, 2, &delta.payload, &decoder) {
             DecodeOutcome::Skipped {
-                request_keyframe,
-                ..
+                request_keyframe, ..
             } => assert!(request_keyframe),
             _ => panic!("delta before keyframe must be skipped"),
         }

@@ -9,6 +9,7 @@
     android:orientation="vertical">
 
     <LinearLayout
+        android:id="@+id/chrome_header"
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
         android:gravity="center_vertical"
@@ -146,6 +147,7 @@
         android:layout_weight="1" />
 
     <LinearLayout
+        android:id="@+id/chrome_tabs"
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
         android:background="@color/ys_surface"

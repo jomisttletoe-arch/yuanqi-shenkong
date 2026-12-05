@@ -31,6 +31,9 @@ import android.widget.TextView
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
 import androidx.fragment.app.Fragment
 import dev.yuanqi.app.databinding.ActivityMainBinding
 import dev.yuanqi.core.ConnState
@@ -54,6 +57,7 @@ import java.util.Locale
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.Executors
 import java.util.concurrent.locks.ReentrantLock
 
 class MainActivity : AppCompatActivity() {
@@ -63,6 +67,26 @@ class MainActivity : AppCompatActivity() {
 
     private lateinit var binding: ActivityMainBinding
     private var currentTag: String = TAB_CONNECT
+
+    // -- connection lifecycle serialization -------------------------------
+    // transitionLock guards the synchronous part of profile switches,
+    // disconnects and connection snapshots/assignments, so a switch
+    // can never interleave with a connect reading the old profile's
+    // settings or reusing its operator. Long work (connect, actual
+    // socket teardown) happens outside it; generation counters in
+    // SessionState invalidate anything that started before a switch.
+    // operatorConnectLock serializes operator() connects themselves.
+    private val transitionLock = Any()
+    private val operatorConnectLock = Any()
+
+    /** Serialized teardown of captured old connections. */
+    private val disconnectExecutor = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "ys-disconnect").apply { isDaemon = true }
+    }
+
+    /** Desktop true-fullscreen: chrome + system bars hidden. */
+    @Volatile
+    private var chromeFullscreen = false
 
     // Animated header logo; plays only while the activity is resumed.
     private var headerLogo: AnimatedLogo? = null
@@ -141,10 +165,17 @@ class MainActivity : AppCompatActivity() {
         rejectPendingTlsPrompt()
         tlsDialog?.dismiss()
         tlsDialog = null
-        state.tunnel?.stop()
-        state.tunnel = null
-        state.operator?.disconnect()
-        state.operator = null
+        val (oldTunnel, oldOperator) = synchronized(transitionLock) {
+            state.invalidateAllForProfileSwitch()
+            val t = state.tunnel
+            state.tunnel = null
+            val o = state.operator
+            state.operator = null
+            t to o
+        }
+        oldTunnel?.stop()
+        oldOperator?.disconnect()
+        disconnectExecutor.shutdown()
         headerLogo?.release()
         headerLogo = null
         super.onDestroy()
@@ -178,7 +209,12 @@ class MainActivity : AppCompatActivity() {
      * from SessionState (per normalized endpoint), first-use
      * confirmation is this activity's dialog.
      */
-    private fun tlsOptions(role: String, host: String, port: Int): TlsOptions {
+    private fun tlsOptions(
+        role: String,
+        host: String,
+        port: Int,
+        isCurrent: () -> Boolean = { true }
+    ): TlsOptions {
         val endpoint = normalizeEndpoint(host, port)
         val expected = state.expectedFingerprintFor(endpoint).trim()
         if (expected.isNotEmpty()) {
@@ -197,9 +233,12 @@ class MainActivity : AppCompatActivity() {
             expectedFingerprint = expected.ifEmpty { null },
             prompt = object : TlsTrustPrompt {
                 override fun confirmFirstUse(request: TlsPromptRequest): Boolean =
-                    confirmTlsFirstUse(request)
+                    // A connect superseded by a profile switch must
+                    // not prompt (or pin) for the old profile.
+                    isCurrent() && confirmTlsFirstUse(request)
             },
             onTlsInfo = { info ->
+                if (isCurrent()) {
                 state.tlsInfo = info
                 state.tlsRole = role
                 state.appendLog(
@@ -208,6 +247,7 @@ class MainActivity : AppCompatActivity() {
                         (if (info.clientCertConfirmed) ", mTLS 已通过" else "") + ")"
                 )
                 runOnUiThread { refreshChrome() }
+                }
             }
         )
     }
@@ -405,41 +445,123 @@ class MainActivity : AppCompatActivity() {
         runOnUiThread { refreshChrome() }
     }
 
+    // -- profile transitions ------------------------------------------------
+
+    /**
+     * Run a profile mutation (switch/add/delete) serialized with
+     * connection snapshots: the mutation, generation invalidation,
+     * clearing of selection/clients/P2P/TLS state, and capture of
+     * the old connections happen atomically under [transitionLock];
+     * the captured connections are then torn down in order on the
+     * disconnect executor, tagged with the new generations so their
+     * completion can never clear a newer connection. If [action]
+     * throws (bad name, last profile, ...) nothing is disconnected.
+     * Call from the UI thread.
+     */
+    fun transitionProfile(action: () -> Unit) {
+        val (generations, oldTunnel, oldOperator) = synchronized(transitionLock) {
+            action()
+            val gens = state.invalidateAllForProfileSwitch()
+            val t = state.tunnel
+            state.tunnel = null
+            val o = state.operator
+            state.operator = null
+            Triple(gens, t, o)
+        }
+        enqueueDisconnect(generations, oldTunnel, oldOperator)
+        refreshChrome()
+    }
+
+    /**
+     * Tear down captured connections on the serial disconnect
+     * executor. [generations] are the generations current when the
+     * capture happened: shared state is only touched if they are
+     * still current and still point at the captured instances, so a
+     * slow disconnect can never kill or clear a newer profile's
+     * connection.
+     */
+    private fun enqueueDisconnect(
+        generations: Pair<Long, Long>,
+        tunnel: TunnelClient?,
+        operator: OperatorClient?
+    ) {
+        if (tunnel == null && operator == null) return
+        disconnectExecutor.execute {
+            tunnel?.stop()
+            operator?.disconnect()
+            synchronized(transitionLock) {
+                if (state.tunnelGeneration == generations.second &&
+                    state.tunnel === tunnel
+                ) {
+                    state.tunnel = null
+                }
+                if (state.operatorGeneration == generations.first &&
+                    state.operator === operator
+                ) {
+                    state.operator = null
+                }
+            }
+        }
+    }
+
     // -- tunnel client ------------------------------------------------------
 
     /**
      * Start the tunnel client with the current settings (client token,
      * forwards, opt-in serving switches). Throws with a user-facing
      * message on bad settings; connection progress arrives through the
-     * status log and [SessionState.connState].
+     * status log and [SessionState.connState]. Settings are
+     * snapshotted under [transitionLock] so a concurrent profile
+     * switch cannot mix old and new credentials; listener callbacks
+     * from a superseded tunnel are ignored by identity+generation.
      */
     fun startTunnel() {
-        val (host, port) = state.parseServer()
-        checkToken(state.clientToken, "客户端令牌")
-        if (state.operatorToken.isNotEmpty() && state.operatorToken == state.clientToken) {
-            throw IllegalArgumentException("客户端令牌和操作端令牌不能相同，请分别设置")
+        val snapshot = synchronized(transitionLock) {
+            val (host, port) = state.parseServer()
+            checkToken(state.clientToken, "客户端令牌")
+            if (state.operatorToken.isNotEmpty() &&
+                state.operatorToken == state.clientToken
+            ) {
+                throw IllegalArgumentException("客户端令牌和操作端令牌不能相同，请分别设置")
+            }
+            val generation = state.tunnelGeneration
+            TunnelSnapshot(
+                generation = generation,
+                host = host,
+                port = port,
+                clientToken = state.clientToken,
+                clientName = state.clientName,
+                forwards = state.parseForwards(),
+                udpForwards = state.parseUdpForwards(),
+                domains = state.parseDomains(),
+                serve = ServeOptions(
+                    enableShell = state.enableShell,
+                    enableFiles = state.enableFiles,
+                    fileRoot = File(filesDir, "shared").apply { mkdirs() },
+                    p2p = state.p2pClient
+                ),
+                tls = tlsOptions("tunnel", host, port) {
+                    state.tunnelGeneration == generation
+                }
+            )
         }
-        val forwards = state.parseForwards()
-        val udpForwards = state.parseUdpForwards()
-        val domains = state.parseDomains()
-        val tls = tlsOptions("tunnel", host, port)
-        val fileRoot = File(filesDir, "shared").apply { mkdirs() }
-        val client = TunnelClient(
-            host, port, state.clientToken, state.clientName, forwards,
-            udpForwards, domains,
-            ServeOptions(
-                enableShell = state.enableShell,
-                enableFiles = state.enableFiles,
-                fileRoot = fileRoot,
-                p2p = state.p2pClient
-            ),
-            tls,
+        lateinit var client: TunnelClient
+        fun isLive(): Boolean =
+            state.tunnel === client &&
+                state.tunnelGeneration == snapshot.generation
+        client = TunnelClient(
+            snapshot.host, snapshot.port, snapshot.clientToken,
+            snapshot.clientName, snapshot.forwards,
+            snapshot.udpForwards, snapshot.domains,
+            snapshot.serve,
+            snapshot.tls,
             object : TunnelClient.Listener {
                 override fun onStatus(text: String) {
-                    state.appendLog(text)
+                    if (isLive()) state.appendLog(text)
                 }
 
                 override fun onForwardAck(remotePort: Int, ok: Boolean, message: String) {
+                    if (!isLive()) return
                     state.appendLog("forward :$remotePort ${if (ok) "listening" else "refused: $message"}")
                     if (!ok) state.lastError = "转发端口 $remotePort 被服务器拒绝：$message"
                 }
@@ -450,11 +572,13 @@ class MainActivity : AppCompatActivity() {
                     ok: Boolean,
                     message: String
                 ) {
+                    if (!isLive()) return
                     state.appendLog("domain $domain ${if (ok) "claimed" else "refused: $message"}")
                     if (!ok) state.lastError = "域名 $domain 被服务器拒绝：$message"
                 }
 
                 override fun onState(next: ConnState) {
+                    if (!isLive()) return
                     state.connState = next
                     state.appendLog("tunnel state: $next")
                     if (next == ConnState.CONNECTED) state.lastError = null
@@ -466,10 +590,11 @@ class MainActivity : AppCompatActivity() {
                 }
 
                 override fun onTlsFailure(error: TlsException) {
-                    this@MainActivity.onTlsFailure(error)
+                    if (isLive()) this@MainActivity.onTlsFailure(error)
                 }
 
                 override fun onP2pState(direct: Boolean, peer: String, message: String) {
+                    if (!isLive()) return
                     state.p2pClientStatus = if (direct) {
                         "直连 direct: operator via $peer"
                     } else {
@@ -480,16 +605,43 @@ class MainActivity : AppCompatActivity() {
                 }
             }
         )
-        state.tunnel = client
-        state.lastError = null
+        val replaced = synchronized(transitionLock) {
+            if (state.tunnelGeneration != snapshot.generation) {
+                // Profile switched while building: never start a
+                // tunnel with the old profile's credentials.
+                return
+            }
+            val old = state.tunnel
+            state.tunnel = client
+            state.lastError = null
+            old
+        }
+        replaced?.stop()
         client.start()
     }
 
+    private class TunnelSnapshot(
+        val generation: Long,
+        val host: String,
+        val port: Int,
+        val clientToken: String,
+        val clientName: String,
+        val forwards: List<dev.yuanqi.core.ForwardSpec>,
+        val udpForwards: List<dev.yuanqi.core.ForwardSpec>,
+        val domains: List<dev.yuanqi.core.DomainSpec>,
+        val serve: ServeOptions,
+        val tls: TlsOptions
+    )
+
     /** Stop the tunnel client, if running. */
     fun stopTunnel() {
-        state.tunnel?.stop()
-        state.tunnel = null
-        state.connState = ConnState.STOPPED
+        val old = synchronized(transitionLock) {
+            state.invalidateTunnel()
+            val t = state.tunnel
+            state.tunnel = null
+            t
+        }
+        old?.stop()
         state.appendLog("tunnel stopped")
         refreshChrome()
     }
@@ -499,64 +651,149 @@ class MainActivity : AppCompatActivity() {
     /**
      * The operator connection, connecting first if needed. Must be called
      * from a background thread (it does network I/O). Throws on failure.
+     * Connects are serialized; settings are snapshotted under
+     * [transitionLock], and a profile switch during the connect makes
+     * it abort (disconnecting itself) instead of installing the old
+     * profile's operator.
      */
     @Throws(IOException::class)
-    @Synchronized
     fun operator(): OperatorClient {
-        val existing = state.operator
-        if (existing != null && existing.isConnected()) return existing
-        val (host, port) = state.parseServer()
-        checkToken(state.operatorToken, "操作端令牌")
-        if (state.clientToken.isNotEmpty() && state.clientToken == state.operatorToken) {
-            throw IllegalArgumentException("操作端令牌和客户端令牌不能相同，请分别设置")
-        }
-        val op = OperatorClient(host, port, state.operatorToken, tlsOptions("operator", host, port))
-        op.p2pListener = object : OperatorClient.P2pListener {
-            override fun onState(clientId: Int, direct: Boolean, peer: String, message: String) {
-                state.p2pDirectClients = if (direct) {
-                    state.p2pDirectClients + clientId
-                } else {
-                    state.p2pDirectClients - clientId
+        synchronized(operatorConnectLock) {
+            var staleOperator: OperatorClient? = null
+            val snapshot = synchronized(transitionLock) {
+                val existing = state.operator
+                if (existing != null && existing.isConnected()) {
+                    return existing
                 }
-                state.p2pOperatorStatus = if (direct) {
-                    "直连 direct: client $clientId via $peer"
-                } else {
-                    "中继 relay: client $clientId — $message"
+                if (existing != null) {
+                    // Dead operator: detach it now so its listener
+                    // callbacks cannot touch the new connection.
+                    state.operator = null
+                    staleOperator = existing
                 }
-                state.appendLog("p2p: ${state.p2pOperatorStatus}")
-                runOnUiThread { refreshChrome() }
+                val (host, port) = state.parseServer()
+                checkToken(state.operatorToken, "操作端令牌")
+                if (state.clientToken.isNotEmpty() &&
+                    state.clientToken == state.operatorToken
+                ) {
+                    throw IllegalArgumentException("操作端令牌和客户端令牌不能相同，请分别设置")
+                }
+                val generation = state.operatorGeneration
+                OperatorSnapshot(
+                    generation = generation,
+                    host = host,
+                    port = port,
+                    operatorToken = state.operatorToken,
+                    serverText = state.server,
+                    p2pOperator = state.p2pOperator,
+                    tls = tlsOptions("operator", host, port) {
+                        state.operatorGeneration == generation
+                    }
+                )
             }
+            staleOperator?.disconnect()
+            val op = OperatorClient(
+                snapshot.host, snapshot.port, snapshot.operatorToken, snapshot.tls
+            )
+            op.p2pListener = object : OperatorClient.P2pListener {
+                override fun onState(clientId: Int, direct: Boolean, peer: String, message: String) {
+                    if (state.operator !== op ||
+                        state.operatorGeneration != snapshot.generation
+                    ) {
+                        return // superseded connection; ignore
+                    }
+                    state.p2pDirectClients = if (direct) {
+                        state.p2pDirectClients + clientId
+                    } else {
+                        state.p2pDirectClients - clientId
+                    }
+                    state.p2pOperatorStatus = if (direct) {
+                        "直连 direct: client $clientId via $peer"
+                    } else {
+                        "中继 relay: client $clientId — $message"
+                    }
+                    state.appendLog("p2p: ${state.p2pOperatorStatus}")
+                    runOnUiThread { refreshChrome() }
+                }
+            }
+            op.setP2pEnabled(snapshot.p2pOperator)
+            try {
+                op.connect()
+            } catch (e: TlsException) {
+                // Clear operator-side TLS error: banner/log plus the
+                // close-only mismatch dialog; the caller still sees the
+                // exception and shows its own failure text. Only when
+                // this attempt is still the current generation.
+                if (state.operatorGeneration == snapshot.generation) {
+                    onTlsFailure(e)
+                }
+                throw e
+            } catch (e: IOException) {
+                if (state.operatorGeneration == snapshot.generation) {
+                    state.appendLog("operator connect/auth failed: ${e.message}")
+                }
+                throw e
+            }
+            val installed = synchronized(transitionLock) {
+                if (state.operatorGeneration == snapshot.generation) {
+                    state.operator = op
+                    true
+                } else {
+                    false
+                }
+            }
+            if (!installed) {
+                op.disconnect()
+                throw IOException(
+                    "profile switched while connecting; operator not installed"
+                )
+            }
+            state.appendLog(
+                "operator connected to ${snapshot.serverText} (authenticated" +
+                    (op.tlsInfo?.let { ", TLS ${it.protocol}, ${it.shortFingerprint()}" }
+                        ?: "") + ")"
+            )
+            runOnUiThread { refreshChrome() }
+            return op
         }
-        op.setP2pEnabled(state.p2pOperator)
-        try {
-            op.connect()
-        } catch (e: TlsException) {
-            // Clear operator-side TLS error: banner/log plus the
-            // close-only mismatch dialog; the caller still sees the
-            // exception and shows its own failure text.
-            onTlsFailure(e)
-            throw e
-        } catch (e: IOException) {
-            state.appendLog("operator connect/auth failed: ${e.message}")
-            throw e
-        }
-        state.operator = op
-        state.appendLog(
-            "operator connected to ${state.server} (authenticated" +
-                (op.tlsInfo?.let { ", TLS ${it.protocol}, ${it.shortFingerprint()}" }
-                    ?: "") + ")"
-        )
-        runOnUiThread { refreshChrome() }
-        return op
     }
 
-    /** Drop the operator connection (it will reconnect on next use). */
-    @Synchronized
-    fun dropOperator() {
-        if (state.operator != null) state.appendLog("operator disconnected")
-        state.operator?.disconnect()
-        state.operator = null
-        state.p2pDirectClients = emptySet()
+    private class OperatorSnapshot(
+        val generation: Long,
+        val host: String,
+        val port: Int,
+        val operatorToken: String,
+        val serverText: String,
+        val p2pOperator: Boolean,
+        val tls: TlsOptions
+    )
+
+    /**
+     * Drop the operator connection (it will reconnect on next use).
+     * With [expectedGeneration], only drops when that generation is
+     * still current — an error path from before a profile switch
+     * must not disconnect the new profile's operator. The captured
+     * connection is disconnected on the serial executor; selection
+     * and client list are kept (same profile, retry can reuse them),
+     * P2P operator state is cleared.
+     */
+    fun dropOperator(expectedGeneration: Long? = null) {
+        val captured = synchronized(transitionLock) {
+            if (expectedGeneration != null &&
+                expectedGeneration != state.operatorGeneration
+            ) {
+                return
+            }
+            val generation = state.invalidateOperator(clearSelection = false)
+            val o = state.operator
+            state.operator = null
+            generation to o
+        }
+        if (captured.second != null) state.appendLog("operator disconnected")
+        enqueueDisconnect(
+            captured.first to state.tunnelGeneration, null, captured.second
+        )
+        runOnUiThread { refreshChrome() }
     }
 
     /** User-facing token check (the core validates again on connect). */
@@ -599,7 +836,31 @@ class MainActivity : AppCompatActivity() {
         }
         binding.textStatusPill.text = label
         binding.textStatusPill.setTextColor(ContextCompat.getColor(this, colorRes))
-        binding.trafficCard.visibility = if (anyConnected()) View.VISIBLE else View.GONE
+        binding.trafficCard.visibility =
+            if (anyConnected() && !chromeFullscreen) View.VISIBLE else View.GONE
+    }
+
+    /**
+     * Desktop true fullscreen: hide/show the app chrome (header,
+     * traffic card, bottom tab bar) and the system bars. The
+     * desktop toolbar stays reachable (and collapsible) inside the
+     * fragment; swiping from an edge transiently reveals the
+     * system bars without leaving fullscreen.
+     */
+    fun setChromeFullscreen(fullscreen: Boolean) {
+        chromeFullscreen = fullscreen
+        val chromeVisibility = if (fullscreen) View.GONE else View.VISIBLE
+        binding.chromeHeader.visibility = chromeVisibility
+        binding.chromeTabs.visibility = chromeVisibility
+        val controller = WindowCompat.getInsetsController(window, binding.root)
+        controller.systemBarsBehavior =
+            WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+        if (fullscreen) {
+            controller.hide(WindowInsetsCompat.Type.systemBars())
+        } else {
+            controller.show(WindowInsetsCompat.Type.systemBars())
+        }
+        refreshChrome()
     }
 
     /**

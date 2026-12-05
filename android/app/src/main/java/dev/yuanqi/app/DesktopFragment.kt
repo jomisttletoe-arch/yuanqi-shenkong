@@ -13,11 +13,14 @@
 // mouse (drag moves, tap clicks). Long-press / two-finger tap is
 // right click, two-finger slide is the wheel, pinch zooms and
 // two-finger drag pans while zoomed; fullscreen rotates to
-// landscape and hides the panel. Coordinates go through
+// landscape and hides the panel, app chrome and system bars
+// (the toolbar collapses to a floating button). Taps starting
+// in the letterbox bars are ignored. Coordinates go through
 // DesktopTransform (letterbox + zoom + pan), input events through
 // one ordered DesktopInputQueue sender (moves coalesce), and the
 // type box sends live (typing and backspace alike, Shift and
-// punctuation included — see Keymap.charToKeyEvents). The remote
+// punctuation included — see Keymap.charToKeyEvents; keysyms only,
+// the Windows client maps them to VK codes itself). The remote
 // cursor is drawn locally from DesktopCursor frames.
 //
 // Frames are decoded off the UI thread and only the newest frame is
@@ -54,6 +57,7 @@ import android.view.View
 import android.view.ViewGroup
 import android.widget.AdapterView
 import android.widget.ArrayAdapter
+import androidx.activity.OnBackPressedCallback
 import androidx.fragment.app.Fragment
 import dev.yuanqi.app.databinding.FragmentDesktopBinding
 import dev.yuanqi.core.DESKTOP_FORMAT_DIFF
@@ -102,6 +106,8 @@ class DesktopFragment : Fragment() {
     private var pointerMode = false
     private var fullscreen = false
     private var panelVisible = true
+    private var toolbarVisible = true
+    private var backCallback: OnBackPressedCallback? = null
     private var cursorFrameX = 0
     private var cursorFrameY = 0
     private val inputQueue = DesktopInputQueue()
@@ -128,7 +134,6 @@ class DesktopFragment : Fragment() {
 
     override fun onViewCreated(view: View, savedInstanceState: Bundle?) {
         binding.spinnerFormat.adapter = spinnerAdapter(listOf("Diff (lossless)", "JPEG", "PNG"))
-        binding.spinnerKeymap.adapter = spinnerAdapter(listOf("X11 (Linux)", "Windows"))
         binding.spinnerMonitor.adapter = spinnerAdapter(listOf("全部拼接"))
         binding.spinnerMonitor.onItemSelectedListener =
             object : AdapterView.OnItemSelectedListener {
@@ -171,6 +176,7 @@ class DesktopFragment : Fragment() {
             binding.buttonMode.text = if (pointerMode) "指针模式" else "触屏模式"
         }
         binding.buttonKeyboard.setOnClickListener {
+            if (fullscreen) toggleFullscreen()
             setPanelVisible(true)
             binding.editType.requestFocus()
             val imm = requireContext()
@@ -180,6 +186,17 @@ class DesktopFragment : Fragment() {
         binding.buttonRight.setOnClickListener { clickButton(3) }
         binding.buttonFullscreen.setOnClickListener { toggleFullscreen() }
         binding.buttonPanel.setOnClickListener { setPanelVisible(!panelVisible) }
+        binding.buttonToolbarHide.setOnClickListener { setToolbarVisible(false) }
+        binding.buttonToolbarShow.setOnClickListener { setToolbarVisible(true) }
+        // Back leaves fullscreen instead of leaving the tab.
+        requireActivity().onBackPressedDispatcher.addCallback(
+            viewLifecycleOwner,
+            object : OnBackPressedCallback(false) {
+                override fun handleOnBackPressed() {
+                    if (fullscreen) toggleFullscreen()
+                }
+            }.also { backCallback = it }
+        )
         binding.buttonKeyEsc.setOnClickListener { sendSpecialKey(Keymap.KEYCODE_ESCAPE) }
         binding.buttonKeyTab.setOnClickListener { sendSpecialKey(Keymap.KEYCODE_TAB) }
         binding.buttonKeyBack.setOnClickListener { sendSpecialKey(Keymap.KEYCODE_DEL) }
@@ -330,6 +347,7 @@ class DesktopFragment : Fragment() {
         }
         showError(null)
         binding.textStatus.text = "正在启动桌面会话…"
+        val generation = activity().state.operatorGeneration
         Thread({
             try {
                 val id = activity().operator().startDesktop(
@@ -432,6 +450,12 @@ class DesktopFragment : Fragment() {
                         }
                     }
                 )
+                if (activity().state.operatorGeneration != generation) {
+                    // Profile switched while starting: that
+                    // operator is being disconnected; do not adopt
+                    // its session into the new profile.
+                    return@Thread
+                }
                 sessionId = id
                 if (selectedMonitor != MONITOR_ALL) {
                     try {
@@ -441,7 +465,7 @@ class DesktopFragment : Fragment() {
                 }
                 activity().runOnUiThread { if (_binding != null) refreshButtons() }
             } catch (e: Exception) {
-                activity().dropOperator()
+                activity().dropOperator(generation)
                 activity().runOnUiThread {
                     if (_binding == null) return@runOnUiThread
                     binding.textStatus.text = ""
@@ -694,14 +718,10 @@ class DesktopFragment : Fragment() {
         sendInput(DESKTOP_INPUT_MOUSE_BUTTON, cursorFrameX, cursorFrameY, button, 0)
     }
 
-    private fun useWindowsKeys(): Boolean =
-        binding.spinnerKeymap.selectedItem?.toString()?.startsWith("Windows") == true
-
     private fun sendKeyEvents(events: List<IntArray>) {
-        val windows = useWindowsKeys()
         val mods = mutableListOf<Int>()
-        if (stickyCtrl) mods.add(Keymap.controlKey(windows))
-        if (stickyAlt) mods.add(Keymap.altKey(windows))
+        if (stickyCtrl) mods.add(Keymap.controlKey())
+        if (stickyAlt) mods.add(Keymap.altKey())
         for (m in mods) sendInput(DESKTOP_INPUT_KEY, 0, 0, m, 1)
         for (e in events) sendInput(DESKTOP_INPUT_KEY, 0, 0, e[0], e[1])
         for (m in mods.asReversed()) sendInput(DESKTOP_INPUT_KEY, 0, 0, m, 0)
@@ -720,11 +740,7 @@ class DesktopFragment : Fragment() {
             showError("先点“开始观看”，再发送按键。")
             return
         }
-        val key = if (useWindowsKeys()) {
-            Keymap.toVirtualKey(androidKey)
-        } else {
-            Keymap.toKeysym(androidKey)
-        } ?: return
+        val key = Keymap.toKeysym(androidKey) ?: return
         sendKeyEvents(listOf(intArrayOf(key, 1), intArrayOf(key, 0)))
     }
 
@@ -738,19 +754,14 @@ class DesktopFragment : Fragment() {
             prefix++
         }
         val deleted = before.length - prefix
-        val windows = useWindowsKeys()
-        val back = if (windows) {
-            Keymap.toVirtualKey(Keymap.KEYCODE_DEL)
-        } else {
-            Keymap.toKeysym(Keymap.KEYCODE_DEL)
-        }
+        val back = Keymap.toKeysym(Keymap.KEYCODE_DEL)
         if (back != null) {
             repeat(deleted) {
                 sendKeyEvents(listOf(intArrayOf(back, 1), intArrayOf(back, 0)))
             }
         }
         for (ch in now.substring(prefix)) {
-            sendKeyEvents(Keymap.charToKeyEvents(ch, windows))
+            sendKeyEvents(Keymap.charToKeyEvents(ch))
         }
     }
 
@@ -762,15 +773,28 @@ class DesktopFragment : Fragment() {
         binding.buttonPanel.text = if (visible) "收起面板" else "展开面板"
     }
 
+    private fun setToolbarVisible(visible: Boolean) {
+        toolbarVisible = visible
+        binding.toolbar.visibility = if (visible) View.VISIBLE else View.GONE
+        binding.buttonToolbarShow.visibility =
+            if (visible) View.GONE else View.VISIBLE
+    }
+
     private fun toggleFullscreen() {
         fullscreen = !fullscreen
         val act = activity()
+        backCallback?.isEnabled = fullscreen
         if (fullscreen) {
             act.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE
             setPanelVisible(false)
+            // True fullscreen: app chrome (header, traffic card,
+            // tab bar) and the system bars go away too; the
+            // toolbar stays reachable and collapsible.
+            act.setChromeFullscreen(true)
             binding.buttonFullscreen.text = "退出全屏"
         } else {
             act.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+            act.setChromeFullscreen(false)
             setPanelVisible(true)
             binding.buttonFullscreen.text = "全屏横屏"
         }
@@ -779,10 +803,14 @@ class DesktopFragment : Fragment() {
     override fun onDestroyView() {
         inputSenderRunning = false
         inputQueue.clear()
+        mainHandler.removeCallbacks(longPressRunnable)
+        resetTouchState()
         if (fullscreen) {
             activity().requestedOrientation =
                 ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+            activity().setChromeFullscreen(false)
             fullscreen = false
+            backCallback?.isEnabled = false
         }
         if (clipboardOn) stopClipboardSync(null)
         sessionId?.let { stopDesktop(null) }
@@ -807,17 +835,65 @@ class DesktopFragment : Fragment() {
     private var lastFocusX = 0f
     private var lastFocusY = 0f
     private var wheelAccum = 0f
+    /** Gesture started in the letterbox bars (or before any frame):
+     *  single-finger clicks/drags/long-press are ignored outright
+     *  instead of landing on the stale cursor position. Two-finger
+     *  pinch/pan/wheel still work from the bars. */
+    private var downInLetterbox = false
+    /** One finger remains after a multi-finger gesture: it must not
+     *  turn into a single-finger drag/tap with stale down/last
+     *  coordinates. Suppressed until every finger lifts. */
+    private var suppressSingle = false
+    /** Three or more fingers down: no pinch/wheel/tap interpretation. */
+    private var multiFinger = false
     private val longPressRunnable = Runnable {
-        if (!dragging && !twoFinger && sessionId != null) {
+        if (!dragging && !twoFinger && !downInLetterbox && !suppressSingle &&
+            sessionId != null
+        ) {
             longPressFired = true
             clickButton(3)
         }
     }
 
-    private fun dist(event: MotionEvent): Float {
-        val dx = event.getX(0) - event.getX(1)
-        val dy = event.getY(0) - event.getY(1)
+    /** Clear every touch flag (gesture end, cancel, view teardown). */
+    private fun resetTouchState() {
+        dragging = false
+        longPressFired = false
+        twoFinger = false
+        multiFinger = false
+        suppressSingle = false
+        downInLetterbox = false
+        wheelAccum = 0f
+        pinchStartDist = 0f
+        lastPinchDist = 0f
+    }
+
+    private fun dist(event: MotionEvent): Float = dist(event, 0, 1)
+
+    private fun dist(event: MotionEvent, i: Int, j: Int): Float {
+        val dx = event.getX(i) - event.getX(j)
+        val dy = event.getY(i) - event.getY(j)
         return kotlin.math.hypot(dx, dy)
+    }
+
+    /**
+     * Rebase the two-finger tracking onto the pointers that remain
+     * after one lifted (3+ -> 2), so pinch/pan/wheel do not jump.
+     * Also disarms the two-finger-tap right click for this gesture.
+     */
+    private fun rebaseTwoFinger(event: MotionEvent) {
+        val remaining = (0 until event.pointerCount)
+            .filter { it != event.actionIndex }
+        if (remaining.size < 2) return
+        val (i, j) = remaining[0] to remaining[1]
+        pinchStartDist = dist(event, i, j)
+        lastPinchDist = pinchStartDist
+        pinchStartZoom = binding.imageScreen.transform.zoom
+        lastFocusX = (event.getX(i) + event.getX(j)) / 2f
+        lastFocusY = (event.getY(i) + event.getY(j)) / 2f
+        wheelAccum = 0f
+        twoDownTime = event.eventTime - 1000
+        multiFinger = remaining.size > 2
     }
 
     /**
@@ -832,24 +908,37 @@ class DesktopFragment : Fragment() {
         val t = view.transform
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
+                resetTouchState()
                 downX = event.x; downY = event.y
                 lastX = event.x; lastY = event.y
                 downTime = event.eventTime
-                dragging = false
-                longPressFired = false
-                twoFinger = false
-                if (!pointerMode) {
-                    val p = t.viewToFrame(event.x, event.y)
-                    if (p != null) {
-                        cursorFrameX = p[0]; cursorFrameY = p[1]
-                        sendInput(DESKTOP_INPUT_MOUSE_MOVE, p[0], p[1], 0, 0)
+                downInLetterbox = t.viewToFrame(event.x, event.y) == null
+                if (!downInLetterbox) {
+                    if (!pointerMode) {
+                        val p = t.viewToFrame(event.x, event.y)
+                        if (p != null) {
+                            cursorFrameX = p[0]; cursorFrameY = p[1]
+                            sendInput(DESKTOP_INPUT_MOUSE_MOVE, p[0], p[1], 0, 0)
+                        }
                     }
+                    mainHandler.postDelayed(longPressRunnable, 550)
                 }
-                mainHandler.postDelayed(longPressRunnable, 550)
             }
             MotionEvent.ACTION_POINTER_DOWN -> {
+                mainHandler.removeCallbacks(longPressRunnable)
+                if (dragging) {
+                    // Second finger while dragging: release.
+                    sendInput(
+                        DESKTOP_INPUT_MOUSE_BUTTON,
+                        cursorFrameX, cursorFrameY, 1, 0
+                    )
+                    dragging = false
+                }
                 if (event.pointerCount == 2) {
                     twoFinger = true
+                    multiFinger = false
+                    suppressSingle = false
+                    downInLetterbox = false
                     twoDownTime = event.eventTime
                     pinchStartDist = dist(event)
                     lastPinchDist = pinchStartDist
@@ -857,19 +946,20 @@ class DesktopFragment : Fragment() {
                     lastFocusX = (event.getX(0) + event.getX(1)) / 2f
                     lastFocusY = (event.getY(0) + event.getY(1)) / 2f
                     wheelAccum = 0f
-                    mainHandler.removeCallbacks(longPressRunnable)
-                    if (dragging) {
-                        // Second finger while dragging: release.
-                        sendInput(
-                            DESKTOP_INPUT_MOUSE_BUTTON,
-                            cursorFrameX, cursorFrameY, 1, 0
-                        )
-                        dragging = false
-                    }
+                } else if (event.pointerCount > 2) {
+                    twoFinger = true
+                    multiFinger = true
+                    wheelAccum = 0f
                 }
             }
             MotionEvent.ACTION_MOVE -> {
                 if (twoFinger && event.pointerCount >= 2) {
+                    if (multiFinger || event.pointerCount > 2) {
+                        // 3+ fingers: track nothing, interpret
+                        // nothing; POINTER_UP rebases onto the
+                        // two that remain.
+                        return true
+                    }
                     val d = dist(event)
                     val focusX = (event.getX(0) + event.getX(1)) / 2f
                     val focusY = (event.getY(0) + event.getY(1)) / 2f
@@ -906,6 +996,13 @@ class DesktopFragment : Fragment() {
                     lastFocusX = focusX
                     lastFocusY = focusY
                 } else if (event.pointerCount == 1) {
+                    if (suppressSingle || downInLetterbox) {
+                        // Leftover finger after a multi-finger
+                        // gesture, or a gesture that started in
+                        // the letterbox: track position only.
+                        lastX = event.x; lastY = event.y
+                        return true
+                    }
                     val moved = kotlin.math.hypot(event.x - downX, event.y - downY)
                     if (moved > 24f) mainHandler.removeCallbacks(longPressRunnable)
                     if (pointerMode) {
@@ -934,6 +1031,10 @@ class DesktopFragment : Fragment() {
                                 DESKTOP_INPUT_MOUSE_BUTTON, nx, ny, 1, 1
                             )
                         }
+                    } else if (!dragging && t.viewToFrame(event.x, event.y) == null) {
+                        // Slid into the letterbox before the drag
+                        // threshold: do not move or press at the
+                        // clamped edge.
                     } else {
                         val p = t.viewToFrameClamped(event.x, event.y)
                         cursorFrameX = p[0]; cursorFrameY = p[1]
@@ -951,38 +1052,63 @@ class DesktopFragment : Fragment() {
                 }
             }
             MotionEvent.ACTION_POINTER_UP -> {
-                if (twoFinger && event.pointerCount == 2 &&
-                    event.eventTime - twoDownTime < 300 &&
-                    kotlin.math.abs(lastPinchDist - pinchStartDist) < 40f
-                ) {
-                    clickButton(3) // two-finger tap = right click
+                mainHandler.removeCallbacks(longPressRunnable)
+                if (event.pointerCount == 2) {
+                    // One finger remains: maybe a two-finger tap,
+                    // then reset single-finger state onto the
+                    // remaining finger and suppress it until it
+                    // lifts too (no stale-coordinate drag/tap).
+                    if (twoFinger && !multiFinger &&
+                        event.eventTime - twoDownTime < 300 &&
+                        kotlin.math.abs(lastPinchDist - pinchStartDist) < 40f
+                    ) {
+                        clickButton(3) // two-finger tap = right click
+                    }
+                    val remaining = if (event.actionIndex == 0) 1 else 0
+                    downX = event.getX(remaining)
+                    downY = event.getY(remaining)
+                    lastX = downX; lastY = downY
+                    downTime = event.eventTime
+                    twoFinger = false
+                    multiFinger = false
+                    dragging = false
+                    longPressFired = false
+                    downInLetterbox = false
+                    suppressSingle = true
+                    wheelAccum = 0f
+                } else if (event.pointerCount > 2) {
+                    rebaseTwoFinger(event)
                 }
             }
             MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
                 mainHandler.removeCallbacks(longPressRunnable)
                 val wasTwo = twoFinger
-                twoFinger = false
                 if (dragging) {
                     sendInput(
                         DESKTOP_INPUT_MOUSE_BUTTON,
                         cursorFrameX, cursorFrameY, 1, 0
                     )
-                    dragging = false
-                } else if (!wasTwo && !longPressFired &&
+                } else if (!wasTwo && !suppressSingle && !downInLetterbox &&
+                    !longPressFired &&
                     event.actionMasked == MotionEvent.ACTION_UP &&
                     event.eventTime - downTime < 400 &&
                     kotlin.math.hypot(event.x - downX, event.y - downY) <= 24f
                 ) {
-                    // Tap = left click at the pointer.
-                    if (!pointerMode) {
+                    // Tap = left click at the pointer. A tap that
+                    // started (or ended) in the letterbox never
+                    // reaches here.
+                    if (pointerMode) {
+                        clickButton(1)
+                    } else {
                         val p = t.viewToFrame(event.x, event.y)
                         if (p != null) {
                             cursorFrameX = p[0]; cursorFrameY = p[1]
                             sendInput(DESKTOP_INPUT_MOUSE_MOVE, p[0], p[1], 0, 0)
+                            clickButton(1)
                         }
                     }
-                    clickButton(1)
                 }
+                resetTouchState()
             }
         }
         return true

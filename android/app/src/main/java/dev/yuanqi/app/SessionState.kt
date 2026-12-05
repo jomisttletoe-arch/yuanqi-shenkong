@@ -393,6 +393,65 @@ class SessionState(context: Context) : TlsPinStore {
     @Volatile
     var operator: OperatorClient? = null
 
+    // -- connection generations -------------------------------------------
+    //
+    // Bumped whenever a role's connection is torn down (disconnect,
+    // stop, profile switch). Work that started under an older
+    // generation — an in-flight connect, a listener callback, an
+    // error-path dropOperator — must not touch state belonging to
+    // the newer connection/profile. Operator and tunnel have
+    // separate counters so dropping one never invalidates the other.
+
+    @Volatile
+    var operatorGeneration: Long = 0
+        private set
+
+    @Volatile
+    var tunnelGeneration: Long = 0
+        private set
+
+    /**
+     * Invalidate the operator connection: bump its generation and
+     * clear P2P operator state. With [clearSelection] (profile
+     * switch) the selected client and client list go too — they
+     * belong to the old profile's server. Returns the new generation.
+     */
+    @Synchronized
+    fun invalidateOperator(clearSelection: Boolean): Long {
+        operatorGeneration++
+        p2pDirectClients = emptySet()
+        p2pOperatorStatus = ""
+        if (clearSelection) {
+            selectedClient = null
+            clients = emptyList()
+        }
+        return operatorGeneration
+    }
+
+    /** Invalidate the tunnel connection (stop / profile switch). */
+    @Synchronized
+    fun invalidateTunnel(): Long {
+        tunnelGeneration++
+        p2pClientStatus = ""
+        connState = ConnState.STOPPED
+        return tunnelGeneration
+    }
+
+    /**
+     * Profile switch: invalidate both roles and every piece of
+     * state tied to the old profile's server (selection, clients,
+     * P2P, TLS facts, error). Returns (operatorGen, tunnelGen).
+     */
+    @Synchronized
+    fun invalidateAllForProfileSwitch(): Pair<Long, Long> {
+        val op = invalidateOperator(clearSelection = true)
+        val tun = invalidateTunnel()
+        tlsInfo = null
+        tlsRole = null
+        lastError = null
+        return op to tun
+    }
+
     /** The client the Shell / Files / Desktop tabs target, if any. */
     @Volatile
     var selectedClient: ClientInfo? = null

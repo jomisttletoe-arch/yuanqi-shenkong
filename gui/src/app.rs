@@ -144,6 +144,30 @@ enum TlsFileKind {
     ClientKey,
 }
 
+/// One queued discrete desktop-input event (see `pending_input`).
+#[derive(Clone, Copy)]
+struct PendingInput {
+    session_id: u32,
+    kind: u8,
+    x: u16,
+    y: u16,
+    key: u32,
+    pressed: u8,
+}
+
+impl PendingInput {
+    fn to_cmd(self) -> BackendCmd {
+        BackendCmd::DesktopInput {
+            session_id: self.session_id,
+            kind: self.kind,
+            x: self.x,
+            y: self.y,
+            key: self.key,
+            pressed: self.pressed,
+        }
+    }
+}
+
 pub struct GuiApp {
     backend: BackendHandle,
     backend_dead: bool,
@@ -263,6 +287,13 @@ pub struct GuiApp {
     desktop_last_move_sent: Option<Instant>,
     pressed_keys: HashSet<u32>,
     pressed_buttons: HashSet<u32>,
+    /// Discrete desktop input (key/button press+release) that did
+    /// not fit the backend command channel yet. Releases must
+    /// never be dropped — a lost release sticks the key/button on
+    /// the remote — so they (and presses behind them, to keep
+    /// order) queue here and flush on later frames. Mouse moves
+    /// are still droppable.
+    pending_input: VecDeque<PendingInput>,
     /// Tab/Escape/arrow events extracted before egui focus
     /// traversal can consume them; replayed into the desktop.
     stashed_keys: Vec<egui::Event>,
@@ -292,7 +323,7 @@ impl GuiApp {
             profiles,
             profile_name_edit,
             profile_status: String::new(),
-            backend: crate::backend::spawn_backend(),
+            backend: crate::backend::spawn_backend(cc.egui_ctx.clone()),
             backend_dead: false,
             cfg_saved: cfg.clone(),
             cfg_prev: cfg.clone(),
@@ -374,6 +405,7 @@ impl GuiApp {
             desktop_last_move_sent: None,
             pressed_keys: HashSet::new(),
             pressed_buttons: HashSet::new(),
+            pending_input: VecDeque::new(),
             stashed_keys: Vec::new(),
             log: VecDeque::new(),
             log_bytes: 0,
@@ -420,6 +452,9 @@ impl GuiApp {
         if self.backend_dead {
             return false;
         }
+        // Queued key/button releases enter the channel before any
+        // later command (StopDesktop, Disconnect, ...), never after.
+        self.flush_pending_input();
         match self.backend.cmd_tx.try_send(cmd) {
             Ok(()) => true,
             Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
@@ -433,17 +468,100 @@ impl GuiApp {
         }
     }
 
-    /// Desktop input is high-rate: a full queue drops the event
-    /// (moves are superseded by the next one) instead of logging.
+    /// Desktop input is high-rate: mouse moves drop when the
+    /// backend queue is full (the next move supersedes them), but
+    /// discrete key/button events — above all releases, whose loss
+    /// sticks the key/button on the remote — queue in
+    /// `pending_input` and flush in order on later frames.
     fn send_input(&mut self, cmd: BackendCmd) {
         if self.backend_dead {
             return;
         }
-        match self.backend.cmd_tx.try_send(cmd) {
+        let BackendCmd::DesktopInput {
+            session_id,
+            kind,
+            x,
+            y,
+            key,
+            pressed,
+        } = cmd
+        else {
+            let _ = self.send(cmd);
+            return;
+        };
+        let ev = PendingInput {
+            session_id,
+            kind,
+            x,
+            y,
+            key,
+            pressed,
+        };
+        self.flush_pending_input();
+        if self.backend_dead {
+            return;
+        }
+        if !self.pending_input.is_empty() {
+            // Preserve order behind the backlog; moves drop.
+            if kind != 0 {
+                self.queue_pending_input(ev);
+            }
+            return;
+        }
+        match self.backend.cmd_tx.try_send(ev.to_cmd()) {
             Ok(()) => {}
-            Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {}
+            Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
+                if kind != 0 {
+                    self.queue_pending_input(ev);
+                }
+            }
             Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
                 self.on_backend_dead();
+            }
+        }
+    }
+
+    fn queue_pending_input(&mut self, ev: PendingInput) {
+        // Duplicate releases collapse (bounded by distinct keys /
+        // buttons); presses keep their order and count.
+        if ev.pressed == 0
+            && self.pending_input.iter().any(|p| {
+                p.session_id == ev.session_id
+                    && p.kind == ev.kind
+                    && p.key == ev.key
+                    && p.pressed == 0
+            })
+        {
+            return;
+        }
+        const PENDING_INPUT_CAP: usize = 1024;
+        if self.pending_input.len() >= PENDING_INPUT_CAP {
+            // Shed the oldest press first; a release is only ever
+            // shed when the queue is nothing but (deduped)
+            // releases, which cannot reach the cap in practice.
+            if let Some(pos) = self.pending_input.iter().position(|p| p.pressed != 0) {
+                self.pending_input.remove(pos);
+            } else if ev.pressed != 0 {
+                return;
+            }
+        }
+        self.pending_input.push_back(ev);
+    }
+
+    /// Flush queued discrete input into the backend channel, in
+    /// order, as far as it currently fits.
+    fn flush_pending_input(&mut self) {
+        while let Some(ev) = self.pending_input.front().copied() {
+            match self.backend.cmd_tx.try_send(ev.to_cmd()) {
+                Ok(()) => {
+                    self.pending_input.pop_front();
+                }
+                Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => break,
+                Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
+                    self.pending_input.clear();
+                    self.on_backend_dead();
+                    break;
+                }
             }
         }
     }
@@ -453,6 +571,7 @@ impl GuiApp {
             return;
         }
         self.backend_dead = true;
+        self.pending_input.clear();
         self.operator_state = OperatorState::Disconnected;
         self.operator_status = "backend died".to_string();
         self.client_state = ClientState::Stopped;
@@ -564,8 +683,7 @@ impl GuiApp {
         match self.profiles.rename(index, &self.profile_name_edit) {
             Ok(()) => {
                 self.profile_name_edit = self.profiles.active_name().to_string();
-                self.profile_status =
-                    format!("档案已改名为「{}」", self.profiles.active_name());
+                self.profile_status = format!("档案已改名为「{}」", self.profiles.active_name());
                 if !self.config_save_blocked {
                     self.do_save();
                 }
@@ -2009,14 +2127,8 @@ impl GuiApp {
                         self.desktop_monitors = monitors;
                         // A remembered single-display choice that
                         // no longer exists falls back to all.
-                        if let MonitorSelection::Single(index) =
-                            self.desktop_monitor_selection
-                        {
-                            if !self
-                                .desktop_monitors
-                                .iter()
-                                .any(|m| m.index == index)
-                            {
+                        if let MonitorSelection::Single(index) = self.desktop_monitor_selection {
+                            if !self.desktop_monitors.iter().any(|m| m.index == index) {
                                 self.desktop_monitor_selection = MonitorSelection::All;
                             }
                         }
@@ -2094,8 +2206,7 @@ impl GuiApp {
                 message,
             } => {
                 if direct {
-                    self.p2p_direct
-                        .insert(client_id, sanitize(&peer, 64));
+                    self.p2p_direct.insert(client_id, sanitize(&peer, 64));
                     self.p2p_status = format!(
                         "直连 direct: client {} via {}",
                         client_id,
@@ -2200,24 +2311,33 @@ impl GuiApp {
 
     fn on_client_event(&mut self, ev: ClientEvent) {
         // A live task only: events arriving after Stop/Failed are
-        // stale and must not resurrect the client state.
+        // stale and must not resurrect the client state. While
+        // Stopping, status text may still update, but no event may
+        // move the state back to Starting/Running.
+        if matches!(
+            self.client_state,
+            ClientState::Stopped | ClientState::Failed
+        ) {
+            return;
+        }
         let live = matches!(
             self.client_state,
-            ClientState::Starting | ClientState::Running | ClientState::Stopping { .. }
+            ClientState::Starting | ClientState::Running
         );
         match ev {
             ClientEvent::Connecting { addr } => {
                 if live {
                     self.client_state = ClientState::Starting;
                     self.client_tls = None;
+                    self.client_status = format!("connecting to {} …", sanitize(&addr, 256));
                 }
-                self.client_status = format!("connecting to {} …", sanitize(&addr, 256));
             }
             ClientEvent::Connected { peer, tls } => {
-                // TCP+TLS up is not "running" until authenticated.
-                if live {
-                    self.client_state = ClientState::Starting;
+                if !live {
+                    return;
                 }
+                // TCP+TLS up is not "running" until authenticated.
+                self.client_state = ClientState::Starting;
                 self.client_status = format!(
                     "connected to {}, TLS 已加密 {}{}，authenticating …",
                     sanitize(&peer, 256),
@@ -2232,6 +2352,12 @@ impl GuiApp {
                 self.push_log(self.client_status.clone());
             }
             ClientEvent::Authenticated => {
+                // Stale Authenticated (queued before Stop, or from
+                // a task that already failed) must not resurrect
+                // Running: only Starting/Running may authenticate.
+                if !live {
+                    return;
+                }
                 self.client_state = ClientState::Running;
                 self.client_status = "client connected and authenticated".to_string();
                 self.saved_pin_key = None;
@@ -2430,6 +2556,7 @@ fn event_bytes(ev: &BackendEvent) -> usize {
 
 impl eframe::App for GuiApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.flush_pending_input();
         self.drain_events(ctx);
         self.poll_dialog();
         self.check_deadlines();
@@ -2531,7 +2658,13 @@ impl eframe::App for GuiApp {
             || self.pending_list.is_some()
             || self.dialog.is_some()
             || self.cfg_last_edit.is_some();
-        let mut repaint_after = if live {
+        // Backend events wake the UI immediately via
+        // request_repaint (backend.rs); this cadence is only the
+        // fallback for deadlines/death detection. A pending-input
+        // backlog retries at frame rate until it drains.
+        let mut repaint_after = if !self.pending_input.is_empty() {
+            Duration::from_millis(16)
+        } else if live {
             Duration::from_millis(200)
         } else {
             Duration::from_secs(1)
@@ -3091,11 +3224,7 @@ impl GuiApp {
                 "P2P直连 Direct link（--p2p，操作端也要开启；失败自动回退中继）",
             );
             if !self.client_p2p_status.is_empty() {
-                ui.label(
-                    egui::RichText::new(&self.client_p2p_status)
-                        .weak()
-                        .small(),
-                );
+                ui.label(egui::RichText::new(&self.client_p2p_status).weak().small());
             }
             if self.cfg.shell_enabled
                 || self.cfg.files_enabled
@@ -4037,10 +4166,7 @@ impl GuiApp {
             let mut on = self.clipboard_on;
             let resp = ui.add_enabled(
                 self.operator_connected() && self.selected_client.is_some(),
-                egui::Checkbox::new(
-                    &mut on,
-                    "剪贴板同步 Clipboard sync（文本，上限64KiB）",
-                ),
+                egui::Checkbox::new(&mut on, "剪贴板同步 Clipboard sync（文本，上限64KiB）"),
             );
             if resp.changed() {
                 if let Some(client_id) = self.selected_client {
@@ -4060,11 +4186,7 @@ impl GuiApp {
                 }
             }
             if !self.clipboard_status.is_empty() {
-                ui.label(
-                    egui::RichText::new(&self.clipboard_status)
-                        .weak()
-                        .small(),
-                );
+                ui.label(egui::RichText::new(&self.clipboard_status).weak().small());
             }
         });
         if !format_ok {
@@ -4757,7 +4879,6 @@ fn log_timestamp() -> String {
     format!("{:02}:{:02}:{:02}", day / 3600, (day % 3600) / 60, day % 60)
 }
 
-
 /// One display's selector label: index, platform name, size,
 /// primary marker. The name is remote-controlled text, so it is
 /// sanitised like every other remote string.
@@ -4768,7 +4889,11 @@ fn monitor_label(m: &MonitorInfo) -> String {
         sanitize(&m.name, 64),
         m.width,
         m.height,
-        if m.primary { "（主屏 primary）" } else { "" }
+        if m.primary {
+            "（主屏 primary）"
+        } else {
+            ""
+        }
     )
 }
 
@@ -4945,6 +5070,12 @@ fn absolute_display(path: &std::path::Path) -> String {
 fn load_logo_texture(ctx: &egui::Context) -> Option<egui::TextureHandle> {
     let bytes = include_bytes!(concat!(env!("OUT_DIR"), "/logo.png"));
     let img = image::load_from_memory(bytes).ok()?.to_rgba8();
+    // Displayed at 46 px; keep at most 92x92 (hidpi 2x) resident.
+    let img = if img.width() > 92 || img.height() > 92 {
+        image::imageops::thumbnail(&img, 92, 92)
+    } else {
+        img
+    };
     let (w, h) = img.dimensions();
     let color = egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], img.as_raw());
     Some(ctx.load_texture("yuanqi-logo", color, egui::TextureOptions::LINEAR))
@@ -4995,15 +5126,24 @@ fn frame_at(durations: &[Duration], total: Duration, elapsed: Duration) -> (usiz
 /// downscaled frames with their delays. `None` on any failure —
 /// the caller falls back to the static logo texture.
 fn decode_logo_animation() -> Option<Vec<(image::RgbaImage, Duration)>> {
-    use image::AnimationDecoder;
+    use image::{AnimationDecoder, ImageDecoder};
     let bytes = include_bytes!(concat!(env!("OUT_DIR"), "/logo-anim.gif"));
     let decoder = image::codecs::gif::GifDecoder::new(std::io::Cursor::new(bytes)).ok()?;
-    let frames = decoder.into_frames().collect_frames().ok()?;
-    if frames.is_empty() || frames.len() > 512 {
+    // Reject hostile geometry before decoding anything.
+    let (dw, dh) = decoder.dimensions();
+    if dw == 0 || dh == 0 || dw > 2048 || dh > 2048 {
         return None;
     }
-    let mut out = Vec::with_capacity(frames.len());
-    for frame in frames {
+    // Stream frame by frame, downscaling and dropping each
+    // full-size frame before decoding the next: collect_frames()
+    // would hold every 1000x1000 RGBA frame at once (~288 MiB for
+    // the current 72-frame asset) before any downscale ran.
+    let mut out: Vec<(image::RgbaImage, Duration)> = Vec::new();
+    for frame in decoder.into_frames() {
+        if out.len() >= 512 {
+            return None;
+        }
+        let frame = frame.ok()?;
         let (num, den) = frame.delay().numer_denom_ms();
         let ms = num.checked_div(den).unwrap_or(100);
         // A 0 ms delay would spin; clamp like browsers do. Real
@@ -5021,6 +5161,9 @@ fn decode_logo_animation() -> Option<Vec<(image::RgbaImage, Duration)>> {
             buffer
         };
         out.push((small, delay));
+    }
+    if out.is_empty() {
+        return None;
     }
     Some(out)
 }

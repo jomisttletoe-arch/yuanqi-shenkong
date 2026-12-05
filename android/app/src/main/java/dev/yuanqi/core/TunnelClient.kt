@@ -165,6 +165,9 @@ class TunnelClient(
      *  with relay wire ids in the shared upload map). */
     private val nextLocalId = java.util.concurrent.atomic.AtomicInteger(1_000_000)
 
+    /** Live served shell processes (killed on stop/session end). */
+    private val shellProcesses = ConcurrentHashMap.newKeySet<Process>()
+
     private val shellPermits = Semaphore(MAX_SHELL_RUNS)
     private val transferPermits = Semaphore(MAX_TRANSFERS)
 
@@ -187,14 +190,36 @@ class TunnelClient(
     /** Stop the client: close the control connection and every stream. */
     fun stop() {
         running.set(false)
-        for (link in p2pLinks) link.close()
         closeQuietly(controlSocket)
+        controlSocket = null
+        cleanupSessionResources()
+        setState(ConnState.STOPPED)
+    }
+
+    /**
+     * Unified per-session teardown (stop, and every control-session
+     * end before reconnect): force-close P2P links (waking their
+     * readers), close forwarded streams and UDP sessions, wake
+     * upload consumers with a terminal frame instead of leaving
+     * them parked until the idle timeout, and kill served shell
+     * processes whose output can no longer be delivered.
+     */
+    private fun cleanupSessionResources() {
+        for (link in p2pLinks) link.closeNow()
+        p2pLinks.clear()
         for (s in streams.values) closeQuietly(s)
         streams.clear()
+        localEof.clear()
+        for ((requestId, queue) in uploads) {
+            queue.clear()
+            queue.offer(Frame.FileDataEnd(requestId))
+        }
+        uploads.clear()
         for (s in udpSessions.values) s.close()
         udpSessions.clear()
         udpLastSeen.clear()
-        setState(ConnState.STOPPED)
+        for (process in shellProcesses) process.destroyForcibly()
+        shellProcesses.clear()
     }
 
     private fun setState(next: ConnState) {
@@ -471,16 +496,9 @@ class TunnelClient(
                 pingThread.interrupt()
             }
         } finally {
-            for (link in p2pLinks) link.close()
             closeQuietly(socket)
             if (controlSocket === socket) controlSocket = null
-            for (s in streams.values) closeQuietly(s)
-            streams.clear()
-            localEof.clear()
-            uploads.clear()
-            for (s in udpSessions.values) s.close()
-            udpSessions.clear()
-            udpLastSeen.clear()
+            cleanupSessionResources()
         }
     }
 
@@ -704,6 +722,7 @@ class TunnelClient(
             sendQuietly(send, Frame.ShellExit(frame.sessionId, -1, "cannot start shell: ${e.message}"))
             return
         }
+        shellProcesses.add(process)
         // Stdin closed: a command reading stdin gets EOF, never hangs us.
         try {
             process.outputStream.close()
@@ -744,6 +763,7 @@ class TunnelClient(
         }
         outThread.join(2_000)
         errThread.join(2_000)
+        shellProcesses.remove(process)
         val (code, message) = when {
             capped.get() -> -1 to "output cap exceeded (${SHELL_OUTPUT_CAP / (1024 * 1024)} MiB)"
             !finished -> -1 to "timed out after ${timeoutSecs}s"
@@ -823,6 +843,10 @@ class TunnelClient(
             val link = p2pEstablish(
                 localPort, peerCandidates, keys, frame.sessionId, P2pRole.CLIENT
             )
+            if (!running.get()) {
+                link.closeNow()
+                return
+            }
             p2pLinks.add(link)
             val peerText = P2pCandidates.format(listOf(link.peer)).first()
             listener.onStatus("p2p direct link established via $peerText")

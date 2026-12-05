@@ -142,7 +142,8 @@ and confirm the new fingerprint.
   phone serves shell (opt-in on), runs are bounded: max 2 concurrent,
   timeout clamped, 1 MiB output cap, stdin closed.
 - **Files** — list a directory on the selected client, download files
-  (size + SHA-256 verified, partial file deleted on mismatch), upload
+  (size-capped, size + SHA-256 verified in a temp file, renamed
+  into place only on success; remote names cannot traverse), upload
   files picked with the system file picker. When this phone serves
   files (opt-in on), access is confined to an app-private `shared/`
   root; uploads are verified (size + SHA-256) before being renamed
@@ -160,8 +161,9 @@ and confirm the new fingerprint.
   landscape, toolbar/panel collapse. The remote cursor is
   drawn locally from `DesktopCursor` frames (0x3A). The type
   box sends live (Shift/punctuation included) plus a
-  special-key row with sticky Ctrl/Alt. Key-map toggle: X11
-  keysyms (Linux) or Windows virtual-key codes (`Keymap.kt`).
+  special-key row with sticky Ctrl/Alt. Keys are always X11
+  keysyms (`Keymap.kt`); the Windows client maps them to
+  virtual-key codes itself, so there is no key-map toggle.
   触屏/指针双模式、长按右键、双指滚轮与缩放、全屏横屏、
   工具栏可收起、光标同步、打字即发送。 The Desktop tab
   also has a **clipboard text sync** switch (frame range
@@ -213,7 +215,7 @@ android/
       Tls.kt                  #   TLS control channel: pinning/TOFU/CA trust, mTLS
       TrafficMeter.kt         #   frame-byte counters for the traffic graph
       Tokens.kt               #   split-credential rules (min 32 chars)
-      Keymap.kt               #   Android key code -> X11 keysym / Windows VK
+      Keymap.kt               #   Android key code -> X11 keysym (all platforms)
     src/main/java/dev/yuanqi/app/     # Android UI only (Activities/Fragments)
       MainActivity.kt  SessionState.kt  TrafficGraphView.kt
       ClientCertStore.kt      # mTLS client identity in Android KeyStore

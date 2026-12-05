@@ -191,7 +191,14 @@ impl FromStr for Fingerprint {
         // Optional prefix, either case, ':' or '=' separator. Note a
         // bare colon-separated fingerprint also contains ':' early,
         // so only strip when the word SHA256 really leads.
-        if text.len() > 7 && text[..6].eq_ignore_ascii_case("sha256") {
+        // get(..6), not [..6]: a multi-byte character straddling
+        // byte 6 must be a clean parse error, never a panic.
+        if text.len() > 7
+            && text
+                .get(..6)
+                .map(|head| head.eq_ignore_ascii_case("sha256"))
+                .unwrap_or(false)
+        {
             let rest = &text[6..];
             if let Some(stripped) = rest.strip_prefix(':').or_else(|| rest.strip_prefix('=')) {
                 text = stripped.trim();
@@ -1079,6 +1086,13 @@ fn der_tlv(input: &[u8]) -> Option<(u8, &[u8], &[u8])> {
 
 fn parse_asn1_time(tag: u8, content: &[u8]) -> Option<i64> {
     let text = std::str::from_utf8(content).ok()?;
+    // ASN.1 times are ASCII digits plus 'Z'/'+'/'-'/'.'. Reject
+    // anything else up front: the fixed-offset slicing below must
+    // never land inside a multi-byte character (a hostile or
+    // corrupt certificate must not panic the verifier).
+    if !text.is_ascii() {
+        return None;
+    }
     let digits = |s: &str| -> Option<i64> {
         if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
             return None;
@@ -1417,9 +1431,8 @@ fn load_ca_roots(path: &Path) -> Result<RootCertStore, TlsError> {
 }
 
 fn load_ca_roots_labeled(path: &Path, what: &str) -> Result<RootCertStore, TlsError> {
-    let invalid = |msg: String| {
-        TlsError::InvalidConfig(format!("{} {}: {}", what, path.display(), msg))
-    };
+    let invalid =
+        |msg: String| TlsError::InvalidConfig(format!("{} {}: {}", what, path.display(), msg));
     let metadata =
         std::fs::metadata(path).map_err(|e| invalid(format!("cannot read file: {}", e)))?;
     if metadata.len() > MAX_PEM_FILE_BYTES {
@@ -1430,6 +1443,16 @@ fn load_ca_roots_labeled(path: &Path, what: &str) -> Result<RootCertStore, TlsEr
         )));
     }
     let pem = std::fs::read(path).map_err(|e| invalid(format!("cannot read file: {}", e)))?;
+    // A CA bundle must hold certificates only. A private key in
+    // it means a combined cert+key file was passed where only the
+    // public CA belongs (and, for a client CA, that the issuing
+    // key is sitting on a machine that only needs to verify).
+    if pem_contains_private_key(&String::from_utf8_lossy(&pem)) {
+        return Err(invalid(
+            "contains a private key; pass a certificate-only CA bundle              and keep the CA key in its own file, off this machine if possible"
+                .to_string(),
+        ));
+    }
     let certs: Vec<CertificateDer<'static>> = CertificateDer::pem_slice_iter(&pem)
         .collect::<Result<_, _>>()
         .map_err(|e| invalid(format!("cannot parse PEM: {}", e)))?;
@@ -1483,9 +1506,8 @@ fn load_client_cert(options: &ClientTlsOptions) -> Result<Option<LoadedClientCer
     };
     let invalid = |msg: String| TlsError::InvalidConfig(msg);
     let read = |path: &Path, what: &str| -> Result<Vec<u8>, TlsError> {
-        let metadata = std::fs::metadata(path).map_err(|e| {
-            invalid(format!("cannot read {} {}: {}", what, path.display(), e))
-        })?;
+        let metadata = std::fs::metadata(path)
+            .map_err(|e| invalid(format!("cannot read {} {}: {}", what, path.display(), e)))?;
         if metadata.len() > MAX_PEM_FILE_BYTES {
             return Err(invalid(format!(
                 "{} {} is {} bytes (max {})",
@@ -1688,13 +1710,12 @@ async fn attempt_connect(
     // so a rejected client certificate surfaces here as an alert /
     // close, before any auth token is sent. Older peers (ALPN /1
     // or none) send no such frame and proceed exactly as before.
-    let (mtls_required, client_cert_confirmed) =
-        if alpn.as_deref() == Some("yuanqi-shenkong/2") {
-            let ready = wait_server_ready(server, &mut stream, client_cert).await?;
-            (Some(ready.0), ready.1)
-        } else {
-            (None, false)
-        };
+    let (mtls_required, client_cert_confirmed) = if alpn.as_deref() == Some("yuanqi-shenkong/2") {
+        let ready = wait_server_ready(server, &mut stream, client_cert).await?;
+        (Some(ready.0), ready.1)
+    } else {
+        (None, false)
+    };
     Ok(Attempt {
         stream,
         peer,
@@ -1768,9 +1789,7 @@ async fn wait_server_ready(
     };
     let reported_fingerprint = reported.map(Fingerprint::from_bytes);
     match (client_cert, reported_fingerprint) {
-        (Some(local), Some(seen)) if seen == local.fingerprint => {
-            Ok((mtls_required, true))
-        }
+        (Some(local), Some(seen)) if seen == local.fingerprint => Ok((mtls_required, true)),
         (Some(local), Some(seen)) => Err(TlsError::ClientCertificateRejected {
             server: server.to_string(),
             reason: format!(
@@ -1884,9 +1903,7 @@ fn map_handshake_error(
     // configured, that alert at handshake time is the mTLS
     // rejection signal; without one it stays a generic handshake
     // failure (plaintext server, reset, ...).
-    if is_client_cert_alert(&reason)
-        || (cert_configured && reason.contains("DecryptError"))
-    {
+    if is_client_cert_alert(&reason) || (cert_configured && reason.contains("DecryptError")) {
         return client_cert_rejected(
             server,
             cert_configured,
@@ -1974,15 +1991,7 @@ pub async fn connect_tls(
     // every attempt (provisional first-use included: an mTLS
     // server rejects the provisional handshake too without it).
     let client_cert = load_client_cert(options)?;
-    let attempt = attempt_connect(
-        server,
-        &server_name,
-        mode,
-        roots,
-        &stats,
-        &client_cert,
-    )
-    .await?;
+    let attempt = attempt_connect(server, &server_name, mode, roots, &stats, &client_cert).await?;
     let Some(ca_error) = attempt.provisional_ca_error.clone() else {
         let info = TlsConnectionInfo {
             fingerprint: attempt.fingerprint,
@@ -2341,15 +2350,14 @@ fn build_acceptor(
     let key_pem = read_pem_file(key_path, "key file")?;
     // Accepts PKCS#8, EC (SEC1) and RSA (PKCS#1) PEM keys. The key
     // bytes are never logged or included in errors.
-    let key: PrivateKeyDer<'static> =
-        PrivateKeyDer::from_pem_slice(&key_pem).map_err(|e| {
-            identity_err(format!(
-                "key file {} holds no supported private key (expected \
+    let key: PrivateKeyDer<'static> = PrivateKeyDer::from_pem_slice(&key_pem).map_err(|e| {
+        identity_err(format!(
+            "key file {} holds no supported private key (expected \
                  an unencrypted PKCS#8, EC or RSA PEM key): {}",
-                key_path.display(),
-                e
-            ))
-        })?;
+            key_path.display(),
+            e
+        ))
+    })?;
 
     // mTLS: with a client CA configured, require a client
     // certificate chaining to it (chain, expiry and clientAuth
@@ -2360,17 +2368,16 @@ fn build_acceptor(
     let builder = match client_ca {
         Some(ca_path) => {
             let roots = load_ca_roots_labeled(ca_path, "client CA certificate file")?;
-            let verifier =
-                rustls::server::WebPkiClientVerifier::builder(Arc::new(roots))
-                    .build()
-                    .map_err(|e| {
-                        TlsError::InvalidConfig(format!(
-                            "client CA certificate file {}: cannot build \
+            let verifier = rustls::server::WebPkiClientVerifier::builder(Arc::new(roots))
+                .build()
+                .map_err(|e| {
+                    TlsError::InvalidConfig(format!(
+                        "client CA certificate file {}: cannot build \
                              client certificate verifier: {}",
-                            ca_path.display(),
-                            e
-                        ))
-                    })?;
+                        ca_path.display(),
+                        e
+                    ))
+                })?;
             builder.with_client_cert_verifier(verifier)
         }
         None => builder.with_no_client_auth(),
@@ -2436,12 +2443,7 @@ fn write_new_pem(path: &Path, contents: &str, mode: u32, what: &str) -> Result<(
                 path.display()
             ))
         } else {
-            identity_err(format!(
-                "cannot create {} {}: {}",
-                what,
-                path.display(),
-                e
-            ))
+            identity_err(format!("cannot create {} {}: {}", what, path.display(), e))
         }
     })?;
     #[cfg(unix)]
@@ -2515,7 +2517,12 @@ fn generate_identity(
     // Key first, create_new, 0600: never overwrite an existing
     // identity, and never leave a cert whose key we failed to write
     // (the reverse order could strand a mismatched pair).
-    write_new_pem(key_path, &key_pair.serialize_pem(), 0o600, "server identity")?;
+    write_new_pem(
+        key_path,
+        &key_pair.serialize_pem(),
+        0o600,
+        "server identity",
+    )?;
     if let Err(e) = write_new_pem(cert_path, &cert.pem(), 0o644, "server identity") {
         // Do not strand a lone key we just created.
         let _ = std::fs::remove_file(key_path);
@@ -2610,7 +2617,6 @@ pub fn load_server_identity(
     }
 }
 
-
 // ---------------------------------------------------------------------------
 // Client CA / client certificate generation (the `cert` subcommand)
 // ---------------------------------------------------------------------------
@@ -2642,10 +2648,7 @@ pub struct IssuedClientCertificate {
 
 fn validate_cert_name(name: &str, what: &str) -> Result<String, TlsError> {
     let name = name.trim();
-    if name.is_empty()
-        || name.chars().count() > 64
-        || name.chars().any(|c| c.is_control())
-    {
+    if name.is_empty() || name.chars().count() > 64 || name.chars().any(|c| c.is_control()) {
         return Err(TlsError::InvalidConfig(format!(
             "bad {} name {:?}: expected 1-64 characters without control characters",
             what,
@@ -2740,6 +2743,52 @@ pub fn generate_client_ca(
     })
 }
 
+/// True when PEM text carries any private-key block (PKCS#8, EC,
+/// RSA, DSA, OpenSSH or encrypted forms).
+fn pem_contains_private_key(text: &str) -> bool {
+    text.lines().any(|line| {
+        let line = line.trim().to_ascii_uppercase();
+        line.starts_with("-----BEGIN ") && line.contains("PRIVATE KEY-----")
+    })
+}
+
+/// Serialize one parsed certificate DER as a PEM block. Used for
+/// the issued chain so that only parsed certificates are ever
+/// copied into `client-cert.pem` — never raw input file text,
+/// which could smuggle a private key (or anything else) into a
+/// file that is meant to be distributed.
+fn certificate_pem(der: &[u8]) -> String {
+    const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut body = String::with_capacity(der.len().div_ceil(3) * 4);
+    for chunk in der.chunks(3) {
+        let b = [
+            chunk[0],
+            *chunk.get(1).unwrap_or(&0),
+            *chunk.get(2).unwrap_or(&0),
+        ];
+        let n = ((b[0] as u32) << 16) | ((b[1] as u32) << 8) | b[2] as u32;
+        body.push(B64[(n >> 18) as usize & 63] as char);
+        body.push(B64[(n >> 12) as usize & 63] as char);
+        body.push(if chunk.len() > 1 {
+            B64[(n >> 6) as usize & 63] as char
+        } else {
+            '='
+        });
+        body.push(if chunk.len() > 2 {
+            B64[n as usize & 63] as char
+        } else {
+            '='
+        });
+    }
+    let mut out = String::from("-----BEGIN CERTIFICATE-----\n");
+    for line in body.as_bytes().chunks(64) {
+        out.push_str(std::str::from_utf8(line).expect("base64 is ASCII"));
+        out.push('\n');
+    }
+    out.push_str("-----END CERTIFICATE-----\n");
+    out
+}
+
 /// Issue one client certificate from an existing client CA:
 /// `client-cert.pem` (0644, leaf + CA chain) and
 /// `client-key.pem` (0600) in `out_dir`, ECDSA P-256, clientAuth
@@ -2769,6 +2818,21 @@ pub fn issue_client_certificate(
             ca_cert_path.display()
         ))
     })?;
+    // The CA certificate file must hold certificates only. A
+    // combined cert+key file (a common operator mistake) is
+    // refused outright: the CA chain is copied into the issued
+    // client-cert.pem, a distributable 0644 file, and the CA
+    // private key must never travel with it.
+    if pem_contains_private_key(&ca_cert_text) {
+        return Err(TlsError::InvalidConfig(format!(
+            "client CA certificate file {} contains a private key; \
+             pass the certificate-only file (ca.pem) as the CA \
+             certificate and the key file (ca-key.pem) separately. \
+             Refusing to issue: the CA chain is copied into \
+             client-cert.pem, which must never contain key material",
+            ca_cert_path.display()
+        )));
+    }
     // The CA file must hold exactly the CA certificate we sign
     // with; it is also appended to the issued chain.
     let ca_chain: Vec<CertificateDer<'static>> =
@@ -2787,12 +2851,7 @@ pub fn issue_client_certificate(
             ca_cert_path.display()
         )));
     }
-    warn_certificate_problems(
-        "client CA",
-        ca_cert_path,
-        ca_key_path,
-        ca_chain[0].as_ref(),
-    );
+    warn_certificate_problems("client CA", ca_cert_path, ca_key_path, ca_chain[0].as_ref());
     let ca_key_pem = read_pem_file(ca_key_path, "client CA key file")?;
     let ca_key_text = String::from_utf8(ca_key_pem).map_err(|_| {
         TlsError::InvalidConfig(format!(
@@ -2809,7 +2868,10 @@ pub fn issue_client_certificate(
             e
         ))
     })?;
-    let issuer = rcgen::Issuer::from_ca_cert_pem(&ca_cert_text, &ca_key).map_err(|e| {
+    // Sign with the re-serialized parsed CA certificate, never
+    // the raw file text.
+    let issuer_pem = certificate_pem(ca_chain[0].as_ref());
+    let issuer = rcgen::Issuer::from_ca_cert_pem(&issuer_pem, &ca_key).map_err(|e| {
         TlsError::InvalidConfig(format!(
             "cannot use client CA certificate {} as an issuer: {}",
             ca_cert_path.display(),
@@ -2844,10 +2906,14 @@ pub fn issue_client_certificate(
             e
         ))
     })?;
-    // Leaf first, then the CA, so the chain is complete wherever
-    // the certificate is presented.
-    let chain_pem = format!("{}{}", cert.pem(), ca_cert_text.trim_end());
-    let chain_pem = format!("{}\n", chain_pem.trim_end());
+    // Leaf first, then the CA chain re-serialized from the parsed
+    // certificates only, so the chain is complete wherever the
+    // certificate is presented and nothing else from the input
+    // file (comments, stray blocks, key material) can ride along.
+    let mut chain_pem = cert.pem();
+    for ca_cert in &ca_chain {
+        chain_pem.push_str(&certificate_pem(ca_cert.as_ref()));
+    }
     write_new_pem(&key_path, &key_pair.serialize_pem(), 0o600, "client key")?;
     if let Err(e) = write_new_pem(&cert_path, &chain_pem, 0o644, "client certificate") {
         let _ = std::fs::remove_file(&key_path);
@@ -3598,8 +3664,7 @@ mod tests {
                     let acceptor = acceptor.clone();
                     let first_closed = first_closed.clone();
                     tokio::spawn(async move {
-                        if let Ok(accepted) =
-                            accept_tls(&acceptor, stream, peer, None, false).await
+                        if let Ok(accepted) = accept_tls(&acceptor, stream, peer, None, false).await
                         {
                             let mut tls = accepted.stream;
                             let mut buf = [0u8; 64];
@@ -3655,13 +3720,10 @@ mod tests {
         assert_eq!(&buf, b"ok");
     }
 
-
     /// mTLS fixture: generated client CA + one issued client
     /// certificate + a server identity requiring that CA.
     /// Returns (identity, ca, issued).
-    fn mtls_fixture(
-        dir: &Path,
-    ) -> (ServerIdentity, GeneratedClientCa, IssuedClientCertificate) {
+    fn mtls_fixture(dir: &Path) -> (ServerIdentity, GeneratedClientCa, IssuedClientCertificate) {
         let ca = generate_client_ca(&dir.join("ca"), "test client CA", 365).unwrap();
         let issued = issue_client_certificate(
             &ca.cert_path,
@@ -3739,16 +3801,14 @@ mod tests {
             io::ErrorKind::InvalidData,
             "received fatal alert: DecryptError",
         );
-        let with_cert =
-            map_handshake_error("example:7000", &Capture::default(), &error, true);
+        let with_cert = map_handshake_error("example:7000", &Capture::default(), &error, true);
         assert!(
             matches!(with_cert, TlsError::ClientCertificateRejected { .. }),
             "{}",
             with_cert
         );
         assert!(with_cert.is_fatal());
-        let without_cert =
-            map_handshake_error("example:7000", &Capture::default(), &error, false);
+        let without_cert = map_handshake_error("example:7000", &Capture::default(), &error, false);
         assert!(
             matches!(without_cert, TlsError::Handshake { .. }),
             "{}",
@@ -3763,8 +3823,7 @@ mod tests {
         let fingerprint = identity.fingerprint;
         let addr = spawn_echo_server_mtls(identity.acceptor, true).await;
         // A perfectly valid client certificate — from another CA.
-        let other_ca =
-            generate_client_ca(&dir.path().join("other-ca"), "other CA", 365).unwrap();
+        let other_ca = generate_client_ca(&dir.path().join("other-ca"), "other CA", 365).unwrap();
         let other = issue_client_certificate(
             &other_ca.cert_path,
             &other_ca.key_path,
@@ -3805,16 +3864,14 @@ mod tests {
         ];
         let ca_cert = ca_params.self_signed(&ca_key).unwrap();
         let leaf_key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
-        let mut leaf_params =
-            rcgen::CertificateParams::new(vec!["office-pc".to_string()]).unwrap();
+        let mut leaf_params = rcgen::CertificateParams::new(vec!["office-pc".to_string()]).unwrap();
         leaf_params
             .distinguished_name
             .push(rcgen::DnType::CommonName, "office-pc");
         leaf_params.is_ca = rcgen::IsCa::ExplicitNoCa;
         leaf_params.key_usages = vec![rcgen::KeyUsagePurpose::DigitalSignature];
         leaf_params.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ClientAuth];
-        leaf_params.not_before =
-            rcgen::date_time_ymd(not_before.0, not_before.1, not_before.2);
+        leaf_params.not_before = rcgen::date_time_ymd(not_before.0, not_before.1, not_before.2);
         leaf_params.not_after = rcgen::date_time_ymd(not_after.0, not_after.1, not_after.2);
         let issuer = rcgen::Issuer::from_params(&ca_params, &ca_key);
         let leaf_cert = leaf_params.signed_by(&leaf_key, &issuer).unwrap();
@@ -3978,13 +4035,9 @@ mod tests {
 
         // With a valid certificate the legacy peer works and no
         // ready frame is consumed (echo answers immediately).
-        let loaded = load_client_cert(&mtls_client_options(dir.path(), &issued))
-            .unwrap();
+        let loaded = load_client_cert(&mtls_client_options(dir.path(), &issued)).unwrap();
         let mut stream = raw_connect(loaded).await.unwrap();
-        assert_eq!(
-            stream.get_ref().1.alpn_protocol(),
-            Some(ALPN_PROTOCOL)
-        );
+        assert_eq!(stream.get_ref().1.alpn_protocol(), Some(ALPN_PROTOCOL));
         stream.write_all(b"ping").await.unwrap();
         let mut buf = [0u8; 4];
         stream.read_exact(&mut buf).await.unwrap();
@@ -4009,6 +4062,69 @@ mod tests {
     }
 
     #[test]
+    fn ca_file_with_private_key_is_refused_and_never_copied() {
+        let dir = TempDir::new("ca-key-in-cert");
+        let ca = generate_client_ca(&dir.path().join("ca"), "my CA", 365).unwrap();
+        // Operator mistake: combined cert+key file passed as the
+        // CA certificate. Issuing must refuse, and no client
+        // certificate may be produced.
+        let combined = dir.path().join("combined.pem");
+        let combined_text = format!(
+            "{}{}",
+            std::fs::read_to_string(&ca.cert_path).unwrap(),
+            std::fs::read_to_string(&ca.key_path).unwrap()
+        );
+        std::fs::write(&combined, &combined_text).unwrap();
+        let out = dir.path().join("client");
+        let err =
+            issue_client_certificate(&combined, &ca.key_path, &out, "office-pc", 365).unwrap_err();
+        assert!(
+            err.to_string().contains("contains a private key"),
+            "{}",
+            err
+        );
+        assert!(!out.join(CLIENT_CERT_FILE).exists());
+        // The same combined file is refused as a CA bundle too.
+        assert!(load_ca_roots(&combined).is_err());
+        // Stray non-certificate text in the CA file does not ride
+        // along into the issued chain: only parsed certificates
+        // are re-serialized.
+        let noisy = dir.path().join("noisy-ca.pem");
+        std::fs::write(
+            &noisy,
+            format!(
+                "# operator note\n{}\n# trailing note\n",
+                std::fs::read_to_string(&ca.cert_path).unwrap()
+            ),
+        )
+        .unwrap();
+        let issued =
+            issue_client_certificate(&noisy, &ca.key_path, &out, "office-pc", 365).unwrap();
+        let chain_text = std::fs::read_to_string(&issued.cert_path).unwrap();
+        assert!(!chain_text.contains("operator note"));
+        assert!(!chain_text.contains("PRIVATE KEY"));
+        assert_eq!(chain_text.matches("BEGIN CERTIFICATE").count(), 2);
+    }
+
+    #[test]
+    fn multibyte_input_never_panics_parsers() {
+        // Fingerprint: multi-byte chars straddling byte 6.
+        for bad in [
+            "éééééééé".to_string(),
+            "sha25é:AA".to_string(),
+            "é".repeat(40),
+        ] {
+            assert!(bad.parse::<Fingerprint>().is_err(), "accepted {:?}", bad);
+        }
+        // ASN.1 time with multi-byte content at slicing offsets.
+        assert_eq!(parse_asn1_time(0x17, "éééééééééé".as_bytes()), None);
+        assert_eq!(parse_asn1_time(0x18, "2026é101000000Z".as_bytes()), None);
+        assert_eq!(parse_asn1_time(0x17, "260101000000+éééé".as_bytes()), None);
+        // Sane times still parse.
+        assert!(parse_asn1_time(0x17, b"260101000000Z").is_some());
+    }
+
+    #[test]
     fn cert_generation_files_permissions_and_no_overwrite() {
         let dir = TempDir::new("cert-gen");
         let ca = generate_client_ca(&dir.path().join("ca"), "my CA", 365).unwrap();
@@ -4030,10 +4146,7 @@ mod tests {
             .collect::<Result<_, _>>()
             .unwrap();
         assert_eq!(chain.len(), 2);
-        assert_eq!(
-            Fingerprint::of_der(chain[0].as_ref()),
-            issued.fingerprint
-        );
+        assert_eq!(Fingerprint::of_der(chain[0].as_ref()), issued.fingerprint);
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;

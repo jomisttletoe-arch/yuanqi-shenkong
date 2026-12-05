@@ -121,6 +121,7 @@ class FilesFragment : Fragment() {
         }
         showError(null)
         binding.textStatus.text = "正在读取目录…"
+        val generation = activity().state.operatorGeneration
         Thread({
             try {
                 val result = activity().operator().listFiles(client.id, currentPath)
@@ -138,7 +139,7 @@ class FilesFragment : Fragment() {
                     binding.textStatus.text = "$currentPath — 共 ${result.size} 项"
                 }
             } catch (e: Exception) {
-                activity().dropOperator()
+                activity().dropOperator(generation)
                 activity().runOnUiThread {
                     if (_binding == null) return@runOnUiThread
                     binding.textStatus.text = ""
@@ -150,11 +151,25 @@ class FilesFragment : Fragment() {
 
     private fun download(entry: FileEntry) {
         val client = activity().state.selectedClient ?: return
+        // The entry name comes from the remote client: it must be a
+        // plain file name. Anything with separators / dot segments
+        // could escape the downloads directory (path traversal).
+        val safeName = safeLocalName(entry.name)
+        if (safeName == null) {
+            showError("对方返回的文件名不安全，已拒绝下载：${entry.name}")
+            return
+        }
         val remotePath = joinPath(currentPath, entry.name)
         val dir = activity().getExternalFilesDir("downloads") ?: activity().filesDir
-        val localFile = File(dir, entry.name)
+        dir.mkdirs()
+        val localFile = File(dir, safeName)
+        if (localFile.canonicalFile.parentFile != dir.canonicalFile) {
+            showError("下载路径不安全，已拒绝：${entry.name}")
+            return
+        }
         showError(null)
         binding.textStatus.text = "正在下载 ${entry.name}…"
+        val generation = activity().state.operatorGeneration
         Thread({
             try {
                 activity().operator().downloadFile(client.id, remotePath, localFile) { received, total ->
@@ -170,7 +185,7 @@ class FilesFragment : Fragment() {
                         "已下载 ${entry.name}（${MainActivity.formatBytes(entry.size)}，SHA-256 校验通过）到 ${localFile.path}"
                 }
             } catch (e: Exception) {
-                activity().dropOperator()
+                activity().dropOperator(generation)
                 activity().runOnUiThread {
                     if (_binding == null) return@runOnUiThread
                     binding.textStatus.text = ""
@@ -184,25 +199,33 @@ class FilesFragment : Fragment() {
         val client = activity().state.selectedClient ?: return
         showError(null)
         binding.textStatus.text = "正在上传…"
+        val generation = activity().state.operatorGeneration
         Thread({
+            var tmp: File? = null
             try {
                 // Copy the picked content into a temp file first so the
                 // upload can hash it, then stream it in chunks.
-                val name = uri.lastPathSegment?.substringAfterLast('/') ?: "upload.bin"
-                val tmp = File(activity().cacheDir, "upload-$name")
+                val name = safeLocalName(
+                    uri.lastPathSegment?.substringAfterLast('/') ?: ""
+                ) ?: "upload.bin"
+                // Random temp file in the cache dir: the picked
+                // name never becomes a path we write to directly.
+                tmp = File.createTempFile("upload-", ".tmp", activity().cacheDir)
                 activity().contentResolver.openInputStream(uri)?.use { input ->
-                    FileOutputStream(tmp).use { out -> input.copyTo(out) }
+                    FileOutputStream(tmp!!).use { out -> input.copyTo(out) }
                 } ?: throw IllegalStateException("读不到选中的文件")
                 val remotePath = joinPath(currentPath, name)
-                activity().operator().uploadFile(client.id, tmp, remotePath)
-                tmp.delete()
+                activity().operator().uploadFile(client.id, tmp!!, remotePath)
+                tmp?.delete()
+                tmp = null
                 activity().runOnUiThread {
                     if (_binding == null) return@runOnUiThread
                     binding.textStatus.text = "已上传 $name 到 $remotePath"
                     listCurrent()
                 }
             } catch (e: Exception) {
-                activity().dropOperator()
+                tmp?.delete()
+                activity().dropOperator(generation)
                 activity().runOnUiThread {
                     if (_binding == null) return@runOnUiThread
                     binding.textStatus.text = ""
@@ -214,6 +237,21 @@ class FilesFragment : Fragment() {
 
     private fun joinPath(base: String, name: String): String {
         return if (base == "." || base.isEmpty()) name else "$base/$name"
+    }
+
+    /**
+     * A plain local file name, or null when [raw] could traverse:
+     * empty, "." / "..", any path separator, NUL or control
+     * characters. Remote entry names and picker names both go
+     * through here before touching the local filesystem.
+     */
+    private fun safeLocalName(raw: String): String? {
+        val name = raw.trim()
+        if (name.isEmpty() || name == "." || name == "..") return null
+        if (name.any { it == '/' || it == '\\' || it.isISOControl() }) {
+            return null
+        }
+        return name.take(255)
     }
 
     companion object {
