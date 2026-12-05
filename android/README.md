@@ -153,9 +153,17 @@ and confirm the new fingerprint.
   pixel-exactly by `DiffDecoder.kt`; a dropped/corrupt delta keeps
   the last good frame and requests a keyframe via `0x35`), or full
   PNG/JPEG frames when either end chose them, at the requested
-  fps/quality. Tap = left click, drag = move pointer, type box
-  sends key presses. Key-map toggle: X11 keysyms (Linux) or
-  Windows virtual-key codes (see `Keymap.kt`). The Desktop tab
+  fps/quality (default 30). Touch mode taps where you point,
+  pointer mode slides a virtual mouse; long-press / two-finger
+  tap = right click, two-finger slide = wheel, pinch zooms,
+  two-finger drag pans while zoomed, fullscreen rotates to
+  landscape, toolbar/panel collapse. The remote cursor is
+  drawn locally from `DesktopCursor` frames (0x3A). The type
+  box sends live (Shift/punctuation included) plus a
+  special-key row with sticky Ctrl/Alt. Key-map toggle: X11
+  keysyms (Linux) or Windows virtual-key codes (`Keymap.kt`).
+  触屏/指针双模式、长按右键、双指滚轮与缩放、全屏横屏、
+  工具栏可收起、光标同步、打字即发送。 The Desktop tab
   also has a **clipboard text sync** switch (frame range
   `0x50–0x5F`, off by default, independent of screen viewing):
   the target client must have been started with `--clipboard`;
@@ -211,7 +219,7 @@ android/
       ClientCertStore.kt      # mTLS client identity in Android KeyStore
       AnimatedLogo.kt         # in-app animated logo playback + fallback
       ConnectFragment.kt  ClientsFragment.kt  ShellFragment.kt
-      FilesFragment.kt  DesktopFragment.kt
+      FilesFragment.kt  DesktopFragment.kt  DesktopScreenView.kt
     src/main/res/layout/ res/values/ res/drawable*/
     src/main/res/mipmap-*/    # launcher icon XML; PNGs generated at build time
     src/main/res/raw/         # logo_anim.gif generated at build time (not committed)

@@ -83,6 +83,8 @@ class OperatorClient(
         fun onMonitorSelected(
             ok: Boolean, message: String, monitor: Int, width: Int, height: Int
         ) {}
+        /** Remote cursor moved (frame coordinates; draw locally). */
+        fun onCursor(x: Int, y: Int, visible: Boolean) {}
     }
 
     /** Clipboard text sync sink. Callbacks come from the read thread. */
@@ -966,6 +968,9 @@ class OperatorClient(
                 desktopListeners[frame.sessionId]?.onMonitorSelected(
                     frame.ok, frame.message, frame.monitor, frame.width, frame.height
                 )
+            }
+            is Frame.DesktopCursor -> {
+                desktopListeners[frame.sessionId]?.onCursor(frame.x, frame.y, frame.visible)
             }
             is Frame.ClipboardSyncState -> {
                 val listener = clipboardListeners[frame.sessionId]

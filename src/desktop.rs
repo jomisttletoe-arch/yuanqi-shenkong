@@ -341,6 +341,31 @@ pub fn downscale_half(rgb: &[u8], width: u16, height: u16) -> (Vec<u8>, u16, u16
     (out, ow as u16, oh as u16)
 }
 
+/// Build a DesktopCursor frame from a virtual-desktop pointer
+/// position: frame coordinates relative to the canvas origin,
+/// divided by the adaptive scale; `visible` false when the
+/// pointer is outside the canvas being shown (another display).
+pub fn cursor_frame(
+    session_id: u32,
+    geometry: &ViewGeometry,
+    scale: u8,
+    pos: (i32, i32),
+) -> Frame {
+    let scale = scale.max(1) as i32;
+    let x = (pos.0 - geometry.origin_x) / scale;
+    let y = (pos.1 - geometry.origin_y) / scale;
+    let visible = x >= 0
+        && y >= 0
+        && x < geometry.width as i32 / scale
+        && y < geometry.height as i32 / scale;
+    Frame::DesktopCursor {
+        session_id,
+        x: x.clamp(0, u16::MAX as i32) as u16,
+        y: y.clamp(0, u16::MAX as i32) as u16,
+        visible,
+    }
+}
+
 /// Apply the adaptive level's parameters to a capture loop:
 /// pacer interval, encoder quality, and the shared view scale
 /// (input mapping). Returns the scale now in effect. The
@@ -1292,6 +1317,17 @@ mod platform {
         fn XSync(display: *mut Display, discard: c_int) -> c_int;
         fn XKeysymToKeycode(display: *mut Display, keysym: KeySym) -> c_uchar;
         fn XGetAtomName(display: *mut Display, atom: c_ulong) -> *mut c_char;
+        fn XQueryPointer(
+            display: *mut Display,
+            window: Window,
+            root_return: *mut Window,
+            child_return: *mut Window,
+            root_x: *mut c_int,
+            root_y: *mut c_int,
+            win_x: *mut c_int,
+            win_y: *mut c_int,
+            mask: *mut c_uint,
+        ) -> c_int;
         fn XFree(data: *mut c_void) -> c_int;
     }
 
@@ -1850,6 +1886,7 @@ mod platform {
         let mut adapt_scale: u8 = 1;
         let mut adapt_keyframe = false;
         let mut cur_geometry = start_geometry;
+        let mut last_cursor: Option<(u16, u16, bool)> = None;
         let mut grab_failures: u32 = 0;
         let mut last_enum = std::time::Instant::now();
         loop {
@@ -2102,6 +2139,30 @@ mod platform {
                 }
                 Err(std::sync::mpsc::TrySendError::Disconnected(_)) => break,
             }
+            // Cursor sync: capture excludes the pointer sprite,
+            // so report its position separately when it moves.
+            let cursor_pos = {
+                let _guard = x_lock();
+                let (mut rr, mut cr): (Window, Window) = (0, 0);
+                let (mut rx, mut ry, mut wx, mut wy, mut mask) = (0, 0, 0, 0, 0 as c_uint);
+                let ok = unsafe {
+                    XQueryPointer(
+                        display, root, &mut rr, &mut cr, &mut rx, &mut ry, &mut wx, &mut wy,
+                        &mut mask,
+                    )
+                };
+                if ok != 0 { Some((rx, ry)) } else { None }
+            };
+            if let Some(pos) = cursor_pos {
+                let frame = super::cursor_frame(session_id, &geometry, adapt_scale, pos);
+                if let Frame::DesktopCursor { x, y, visible, .. } = frame {
+                    if last_cursor != Some((x, y, visible))
+                        && tx.try_send(frame).is_ok()
+                    {
+                        last_cursor = Some((x, y, visible));
+                    }
+                }
+            }
         }
         {
             let _guard = x_lock();
@@ -2312,6 +2373,13 @@ mod platform {
         bottom: i32,
     }
 
+    #[repr(C)]
+    #[derive(Default)]
+    struct Point {
+        x: i32,
+        y: i32,
+    }
+
     /// MONITORINFOEXW (winuser.h): MONITORINFO plus the device
     /// name (e.g. "\\.\DISPLAY1").
     #[repr(C)]
@@ -2425,6 +2493,7 @@ mod platform {
             data: isize,
         ) -> BOOL;
         fn GetMonitorInfoW(monitor: HMONITOR, info: *mut MonitorInfoExW) -> BOOL;
+        fn GetCursorPos(point: *mut Point) -> BOOL;
     }
 
     type MonitorEnumProc = unsafe extern "system" fn(HMONITOR, HDC, *mut Rect, isize) -> BOOL;
@@ -2718,6 +2787,7 @@ mod platform {
         let mut adapt_scale: u8 = 1;
         let mut adapt_keyframe = false;
         let mut cur_geometry = start_geometry;
+        let mut last_cursor: Option<(u16, u16, bool)> = None;
         let mut last_enum = std::time::Instant::now();
         loop {
             if !pacer.wait(&stop) {
@@ -2862,6 +2932,17 @@ mod platform {
                     }
                 }
                 Err(std::sync::mpsc::TrySendError::Disconnected(_)) => break,
+            }
+            // Cursor sync (see Linux loop).
+            let mut point = Point::default();
+            if unsafe { GetCursorPos(&mut point) } != 0 {
+                let frame =
+                    super::cursor_frame(session_id, &geometry, adapt_scale, (point.x, point.y));
+                if let Frame::DesktopCursor { x, y, visible, .. } = frame {
+                    if last_cursor != Some((x, y, visible)) && tx.try_send(frame).is_ok() {
+                        last_cursor = Some((x, y, visible));
+                    }
+                }
             }
         }
         {
@@ -4031,6 +4112,15 @@ async fn helper_reader(
                     tokio::time::timeout(Duration::from_secs(5), session_sink.send_control(frame))
                         .await;
             }
+            Frame::DesktopCursor { session_id, .. } => {
+                let session_sink = {
+                    let inner = inner.lock().unwrap();
+                    inner.sessions.get(&session_id).map(|e| e.sink.clone())
+                };
+                if let Some(session_sink) = session_sink {
+                    let _ = session_sink.try_send_control(frame);
+                }
+            }
             Frame::DesktopMonitors { request_id, .. } => {
                 let pending = {
                     let mut inner = inner.lock().unwrap();
@@ -4684,6 +4774,11 @@ async fn helper_main() -> anyhow::Result<()> {
                             s.keyframe.store(true, Ordering::SeqCst);
                         }
                     }
+                    continue;
+                }
+                if matches!(frame, Frame::DesktopCursor { .. }) {
+                    // Droppable: the next move supersedes it.
+                    let _ = wr_tx.try_send(frame);
                     continue;
                 }
                 if let Frame::DesktopStop { session_id } = frame {

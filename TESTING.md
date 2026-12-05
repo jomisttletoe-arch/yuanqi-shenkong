@@ -1383,3 +1383,51 @@ WAN queueing, so relay numbers barely move; the shallow
 queues bound worst-case queueing to ~4 frames (~130 ms at
 30 fps) where 16 frames allowed ~530 ms. Real WAN loss/
 jitter still unmeasured.
+
+### Android desktop operation fix + cursor sync
+
+Root causes of "the old Android build cannot operate the
+desktop at all" (code audit, each fixed):
+
+1. The picture sat inside a ScrollView, which intercepted
+   every drag to scroll the page: MOVE/CANCEL never reached
+   the touch listener, drags did nothing and a pressed button
+   could stick. The picture is now outside any scroll
+   container and disallows parent interception.
+2. Touch mapping used the raw view size while the picture was
+   letterboxed (fitCenter): taps landed systematically offset,
+   black-bar taps clamped to the edge. Mapping now goes
+   through `DesktopTransform` (fit + pinch zoom + pan), unit
+   tested on the JVM (letterbox, pinch focus fixed, pan
+   clamp, landscape, half-resolution frames).
+3. One thread per touch event: events raced (button-up before
+   button-down, shuffled moves). Input now goes through one
+   ordered `DesktopInputQueue` sender; moves coalesce,
+   button/key events never reorder (JVM-tested).
+4. Default 5 fps (slideshow) and every decoded bitmap queued
+   onto the UI thread (replay lag). Default is 30 fps and
+   only the newest decoded frame is ever posted.
+5. The remote cursor was invisible: capture excludes the
+   sprite and nothing synced it. New `DesktopCursor` frame
+   (0x3A, frame coordinates, on change, droppable, control
+   lane) from the capture loops (XQueryPointer /
+   GetCursorPos); desktop GUI and Android draw the arrow
+   locally. Older peers decode it as Unknown.
+6. No right click / wheel / special keys; uppercase typed as
+   lowercase, punctuation dropped. Now: touch mode and
+   pointer (trackpad) mode, long-press and two-finger tap =
+   right click, two-finger slide = wheel, pinch zoom +
+   two-finger pan, collapsible toolbar/panel, fullscreen
+   landscape (manifest configChanges so rotation does not
+   kill the session), live typing with Shift/punctuation
+   (`Keymap.charToKeyEvents`, JVM-tested), special-key row
+   with sticky Ctrl/Alt.
+
+Verification: Kotlin core JVM harness (transform math, queue
+order/coalesce, keymap, cursor/input wire bytes) all pass;
+core compiles on the JVM; end-to-end loopback on Xvfb
+1280x800 via the operator CLI scripted input: click:1000,600
+/ move:200,150 / click:5,795 all landed the X pointer exactly
+on target with 92 frames saved per 3 s run (~30 fps, relay).
+No APK built, no real device/emulator run — Android UI and
+gestures are source-level + harness verified only.

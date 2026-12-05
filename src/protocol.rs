@@ -161,6 +161,12 @@ pub const FRAME_DESKTOP_SELECT_MONITOR: u8 = 0x38;
 /// Client -> server -> operator: the selection was applied (or
 /// refused, e.g. that display is gone) plus the new canvas size.
 pub const FRAME_DESKTOP_SELECT_MONITOR_ACK: u8 = 0x39;
+/// Client -> server -> operator: remote cursor position in
+/// frame coordinates, sent when it moves (capture does not
+/// include the cursor sprite, so without this the operator
+/// cannot see the pointer). Older peers decode it as Unknown
+/// and simply show no cursor.
+pub const FRAME_DESKTOP_CURSOR: u8 = 0x3A;
 
 /// Monitor selection byte meaning "all displays, stitched into one
 /// canvas". Any other value is a [`MonitorInfo::index`].
@@ -514,6 +520,9 @@ pub enum Frame {
     //                      (MONITOR_ALL = every display stitched
     //                      into one canvas, the default view;
     //                      otherwise a MonitorInfo index)
+    //   DesktopCursor    : session_id u32, x u16, y u16,
+    //                      visible u8 (frame coordinates; the
+    //                      operator draws the pointer locally)
     //   DesktopSelectMonitorAck : session_id u32, ok u8, message
     //                      (u16-prefixed UTF-8), monitor u8 (the
     //                      selection now in effect), width u32,
@@ -642,6 +651,16 @@ pub enum Frame {
         monitor: u8,
         width: u32,
         height: u32,
+    },
+    /// Client -> server -> operator. Remote cursor position in
+    /// the current frame's coordinate space (after any adaptive
+    /// downscale), sent on change at capture rate. Droppable:
+    /// the next change supersedes it.
+    DesktopCursor {
+        session_id: u32,
+        x: u16,
+        y: u16,
+        visible: bool,
     },
     // --- tunnel breadth (frame range 0x40-0x4F) ---
     //
@@ -1081,6 +1100,11 @@ impl std::fmt::Debug for Frame {
                 width,
                 height
             ),
+            Frame::DesktopCursor { session_id, x, y, visible } => write!(
+                f,
+                "DesktopCursor {{ session_id: {}, x: {}, y: {}, visible: {} }}",
+                session_id, x, y, visible
+            ),
             Frame::RegisterUdpForward { remote_port, local_host, local_port } => write!(
                 f,
                 "RegisterUdpForward {{ remote_port: {}, local_host_len: {}, local_port: {} }}",
@@ -1455,6 +1479,7 @@ impl Frame {
             Frame::DesktopMonitors { .. } => FRAME_DESKTOP_MONITORS,
             Frame::DesktopSelectMonitor { .. } => FRAME_DESKTOP_SELECT_MONITOR,
             Frame::DesktopSelectMonitorAck { .. } => FRAME_DESKTOP_SELECT_MONITOR_ACK,
+            Frame::DesktopCursor { .. } => FRAME_DESKTOP_CURSOR,
             Frame::RegisterUdpForward { .. } => FRAME_REGISTER_UDP_FORWARD,
             Frame::UdpForwardAck { .. } => FRAME_UDP_FORWARD_ACK,
             Frame::UdpPacket { .. } => FRAME_UDP_PACKET,
@@ -1829,6 +1854,13 @@ impl Frame {
                 buf.push(*monitor);
                 put_u32(&mut buf, *width);
                 put_u32(&mut buf, *height);
+            }
+            Frame::DesktopCursor { session_id, x, y, visible } => {
+                buf.push(FRAME_DESKTOP_CURSOR);
+                put_u32(&mut buf, *session_id);
+                put_u16(&mut buf, *x);
+                put_u16(&mut buf, *y);
+                buf.push(if *visible { 1 } else { 0 });
             }
             Frame::RegisterUdpForward {
                 remote_port,
@@ -2423,6 +2455,14 @@ impl Frame {
                     height,
                 }
             }
+            FRAME_DESKTOP_CURSOR => {
+                let session_id = get_u32(payload, &mut pos)?;
+                let x = get_u16(payload, &mut pos)?;
+                let y = get_u16(payload, &mut pos)?;
+                let visible = get_bool(payload, &mut pos)?;
+                ensure_end(payload, pos)?;
+                Frame::DesktopCursor { session_id, x, y, visible }
+            }
             FRAME_REGISTER_UDP_FORWARD => {
                 let remote_port = get_u16(payload, &mut pos)?;
                 let local_port = get_u16(payload, &mut pos)?;
@@ -2883,15 +2923,28 @@ mod tests {
 
     #[test]
     fn unknown_desktop_type_is_ignored_not_an_error() {
-        // A future 0x3A frame must decode as Unknown, never fail.
+        // A future 0x3B frame must decode as Unknown, never fail.
         // (This is also the old-peer story for the multi-monitor
         // frames: a build without them sees 0x36-0x39 as Unknown,
         // ignores them, and keeps the session on the default view.)
-        let payload = vec![0x3Au8, 1, 2, 3];
+        let payload = vec![0x3Bu8, 1, 2, 3];
         match Frame::decode_payload(&payload).expect("decode") {
             Frame::Unknown { ty, payload } => {
-                assert_eq!(ty, 0x3A);
+                assert_eq!(ty, 0x3B);
                 assert_eq!(payload, vec![1, 2, 3]);
+            }
+            other => panic!("wrong frame: {:?}", other),
+        }
+    }
+
+    #[test]
+    fn desktop_cursor_round_trip() {
+        let f = Frame::DesktopCursor { session_id: 7, x: 640, y: 400, visible: true };
+        assert_eq!(f.frame_type(), FRAME_DESKTOP_CURSOR);
+        assert!(f.is_control());
+        match round_trip(&f) {
+            Frame::DesktopCursor { session_id, x, y, visible } => {
+                assert_eq!((session_id, x, y, visible), (7, 640, 400, true));
             }
             other => panic!("wrong frame: {:?}", other),
         }

@@ -72,6 +72,8 @@ const val FRAME_DESKTOP_MONITORS = 0x37
 const val FRAME_DESKTOP_SELECT_MONITOR = 0x38
 /** Client -> operator: selection applied/refused + new canvas size. */
 const val FRAME_DESKTOP_SELECT_MONITOR_ACK = 0x39
+/** Client -> operator: remote cursor position in frame coordinates. */
+const val FRAME_DESKTOP_CURSOR = 0x3A
 
 /** Monitor selection byte: all displays stitched (the default). */
 const val MONITOR_ALL = 0xFF
@@ -209,6 +211,10 @@ sealed class Frame {
     data class DesktopSelectMonitorAck(
         val sessionId: Int, val ok: Boolean, val message: String,
         val monitor: Int, val width: Int, val height: Int
+    ) : Frame()
+    /** Remote cursor position (frame coords); capture excludes the sprite. */
+    data class DesktopCursor(
+        val sessionId: Int, val x: Int, val y: Int, val visible: Boolean
     ) : Frame()
     data class RegisterUdpForward(val remotePort: Int, val localHost: String, val localPort: Int) : Frame()
     data class UdpForwardAck(val remotePort: Int, val ok: Boolean, val message: String) : Frame()
@@ -496,6 +502,13 @@ object FrameCodec {
                 out.u8(frame.monitor)
                 out.u32(frame.width)
                 out.u32(frame.height)
+            }
+            is Frame.DesktopCursor -> {
+                out.u8(FRAME_DESKTOP_CURSOR)
+                out.u32(frame.sessionId)
+                out.u16(frame.x)
+                out.u16(frame.y)
+                out.u8(if (frame.visible) 1 else 0)
             }
             is Frame.RegisterUdpForward -> {
                 out.u8(FRAME_REGISTER_UDP_FORWARD)
@@ -788,6 +801,16 @@ object FrameCodec {
                     throw IOException("trailing bytes in DesktopSelectMonitorAck frame")
                 }
                 Frame.DesktopSelectMonitorAck(sessionId, ok, message, monitor, width, height)
+            }
+            FRAME_DESKTOP_CURSOR -> {
+                val sessionId = r.u32()
+                val x = r.u16()
+                val y = r.u16()
+                val visible = r.bool()
+                if (r.restBytes().isNotEmpty()) {
+                    throw IOException("trailing bytes in DesktopCursor frame")
+                }
+                Frame.DesktopCursor(sessionId, x, y, visible)
             }
             FRAME_REGISTER_UDP_FORWARD -> {
                 val remotePort = r.u16()

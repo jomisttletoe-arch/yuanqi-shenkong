@@ -379,6 +379,7 @@ fn session_event_name(ev: &SessionEvent) -> &'static str {
         SessionEvent::DesktopFailed { .. } => "DesktopFailed",
         SessionEvent::DesktopFrame { .. } => "DesktopFrame",
         SessionEvent::DesktopStopped { .. } => "DesktopStopped",
+        SessionEvent::DesktopCursor { .. } => "DesktopCursor",
         SessionEvent::DesktopMonitors { .. } => "DesktopMonitors",
         SessionEvent::DesktopMonitorSelected { .. } => "DesktopMonitorSelected",
         SessionEvent::ClipboardSyncState { .. } => "ClipboardSyncState",

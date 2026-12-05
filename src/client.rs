@@ -2689,6 +2689,9 @@ fn reply_frame_id(frame: &Frame) -> Option<(u8, u32, bool)> {
         Frame::DesktopSelectMonitorAck { session_id, .. } => {
             Some((ID_KIND_DESKTOP, *session_id, false))
         }
+        Frame::DesktopCursor { session_id, .. } => {
+            Some((ID_KIND_DESKTOP, *session_id, false))
+        }
         Frame::DesktopMonitors { request_id, .. } => {
             Some((ID_KIND_MONITORS, *request_id, true))
         }
@@ -2712,6 +2715,7 @@ fn set_reply_frame_id(frame: &mut Frame, id: u32) {
         | Frame::DesktopFrame { session_id, .. }
         | Frame::DesktopStop { session_id }
         | Frame::DesktopSelectMonitorAck { session_id, .. }
+        | Frame::DesktopCursor { session_id, .. }
         | Frame::ClipboardSyncState { session_id, .. }
         | Frame::ClipboardSet { session_id, .. } => *session_id = id,
         Frame::FileListResult { request_id, .. }

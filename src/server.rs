@@ -1902,6 +1902,7 @@ fn rewrite_id(frame: &mut Frame, original_id: u32) {
         | Frame::DesktopFrame { session_id, .. }
         | Frame::DesktopStop { session_id }
         | Frame::DesktopSelectMonitorAck { session_id, .. }
+        | Frame::DesktopCursor { session_id, .. }
         | Frame::ClipboardSyncState { session_id, .. }
         | Frame::ClipboardSet { session_id, .. } => *session_id = original_id,
         Frame::FileListResult { request_id, .. }
@@ -1990,6 +1991,11 @@ async fn relay_to_operator(
                     last_good_seq: 0,
                 });
             }
+        }
+        Frame::DesktopCursor { .. } => {
+            // Pointer position: priority lane, droppable (the
+            // next move supersedes it).
+            let _ = entry.operator_tx.try_send_control(frame.clone());
         }
         Frame::ShellOutput { .. }
         | Frame::FileData { .. }
@@ -2544,6 +2550,16 @@ async fn run_tunnel_loop(
                     session_id,
                     Frame::DesktopStop { session_id },
                     true,
+                )
+                .await;
+            }
+            Frame::DesktopCursor { session_id, x, y, visible } => {
+                relay_to_operator(
+                    &session,
+                    &[PendingKind::Desktop],
+                    session_id,
+                    Frame::DesktopCursor { session_id, x, y, visible },
+                    false,
                 )
                 .await;
             }

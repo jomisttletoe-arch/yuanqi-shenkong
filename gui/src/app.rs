@@ -232,6 +232,9 @@ pub struct GuiApp {
     desktop_claimed_size: Option<(u32, u32)>,
     desktop_size: Option<(u32, u32)>,
     desktop_texture: Option<egui::TextureHandle>,
+    /// Remote cursor in frame coordinates (DesktopCursor sync;
+    /// capture excludes the sprite, we draw it locally).
+    desktop_cursor: Option<(u16, u16, bool)>,
     desktop_frames: u64,
     desktop_error: String,
     desktop_focused: bool,
@@ -352,6 +355,7 @@ impl GuiApp {
             desktop_claimed_size: None,
             desktop_size: None,
             desktop_texture: None,
+            desktop_cursor: None,
             desktop_frames: 0,
             desktop_error: String::new(),
             desktop_focused: false,
@@ -2061,6 +2065,16 @@ impl GuiApp {
             SessionEvent::DesktopFrame { .. } => {
                 // Frames are intercepted and decoded in the backend;
                 // one arriving here is unexpected and dropped.
+            }
+            SessionEvent::DesktopCursor {
+                session_id,
+                x,
+                y,
+                visible,
+            } => {
+                if self.desktop_session == Some(session_id) {
+                    self.desktop_cursor = Some((x, y, visible));
+                }
             }
             SessionEvent::DesktopStopped { session_id } => {
                 if self.desktop_session == Some(session_id) {
@@ -4096,6 +4110,27 @@ impl GuiApp {
             egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
             egui::Color32::WHITE,
         );
+        if let Some((cx, cy, true)) = self.desktop_cursor {
+            // Remote pointer, drawn locally (capture excludes the
+            // cursor sprite). Classic arrow: white fill, dark edge.
+            let px = rect.min.x + cx as f32 / fw as f32 * rect.width();
+            let py = rect.min.y + cy as f32 / fh as f32 * rect.height();
+            let tip = egui::pos2(px, py);
+            let pts = vec![
+                tip,
+                tip + egui::vec2(0.0, 16.0),
+                tip + egui::vec2(4.5, 12.0),
+                tip + egui::vec2(7.0, 18.0),
+                tip + egui::vec2(9.5, 17.0),
+                tip + egui::vec2(7.0, 11.0),
+                tip + egui::vec2(12.0, 11.0),
+            ];
+            ui.painter().add(egui::Shape::convex_polygon(
+                pts,
+                egui::Color32::WHITE,
+                egui::Stroke::new(1.2_f32, egui::Color32::BLACK),
+            ));
+        }
         let focused = resp.has_focus();
         if focused {
             // Visible focus ring + lock Tab/arrows/Escape to us.

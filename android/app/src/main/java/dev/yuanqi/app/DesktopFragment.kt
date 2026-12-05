@@ -8,10 +8,17 @@
 // going back as DesktopInput. Diff reconstruction lives in
 // DiffDecoder; a discarded delta keeps the last good frame up.
 //
-// Touch on the picture is the mouse: tap is a left click, dragging
-// moves the pointer. The type box sends key presses; the key-map toggle
-// picks which platform's key codes the remote side expects (X11 keysyms
-// on Linux, virtual-key codes on Windows — see Keymap).
+// Touch modes (toolbar switch, like mainstream remote tools):
+// touch mode taps where you point; pointer mode slides a virtual
+// mouse (drag moves, tap clicks). Long-press / two-finger tap is
+// right click, two-finger slide is the wheel, pinch zooms and
+// two-finger drag pans while zoomed; fullscreen rotates to
+// landscape and hides the panel. Coordinates go through
+// DesktopTransform (letterbox + zoom + pan), input events through
+// one ordered DesktopInputQueue sender (moves coalesce), and the
+// type box sends live (typing and backspace alike, Shift and
+// punctuation included — see Keymap.charToKeyEvents). The remote
+// cursor is drawn locally from DesktopCursor frames.
 //
 // Frames are decoded off the UI thread and only the newest frame is
 // shown; a frame with an older sequence number than the one on screen
@@ -36,7 +43,13 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.os.Bundle
 import android.view.LayoutInflater
+import android.content.pm.ActivityInfo
+import android.os.Handler
+import android.os.Looper
+import android.text.Editable
+import android.text.TextWatcher
 import android.view.MotionEvent
+import android.view.inputmethod.InputMethodManager
 import android.view.View
 import android.view.ViewGroup
 import android.widget.AdapterView
@@ -49,6 +62,7 @@ import dev.yuanqi.core.DESKTOP_FORMAT_PNG
 import dev.yuanqi.core.DESKTOP_INPUT_KEY
 import dev.yuanqi.core.DESKTOP_INPUT_MOUSE_BUTTON
 import dev.yuanqi.core.DESKTOP_INPUT_MOUSE_MOVE
+import dev.yuanqi.core.DesktopInputQueue
 import dev.yuanqi.core.Keymap
 import dev.yuanqi.core.MAX_CLIPBOARD_TEXT
 import dev.yuanqi.core.MONITOR_ALL
@@ -84,6 +98,23 @@ class DesktopFragment : Fragment() {
     private var frameHeight = 0
     private var framesShown = 0
 
+    // Touch/input state (UI thread).
+    private var pointerMode = false
+    private var fullscreen = false
+    private var panelVisible = true
+    private var cursorFrameX = 0
+    private var cursorFrameY = 0
+    private val inputQueue = DesktopInputQueue()
+    @Volatile private var inputSenderRunning = false
+    private var stickyCtrl = false
+    private var stickyAlt = false
+    private var suppressTypeWatcher = false
+    // Latest decoded frame waiting for the UI thread; a newer
+    // frame replaces it instead of queueing (no replay lag).
+    private val pendingBitmap = java.util.concurrent.atomic.AtomicReference<Bitmap?>(null)
+    private val bitmapPosted = java.util.concurrent.atomic.AtomicBoolean(false)
+    private val mainHandler = Handler(Looper.getMainLooper())
+
     private fun activity(): MainActivity = requireActivity() as MainActivity
 
     override fun onCreateView(
@@ -118,7 +149,53 @@ class DesktopFragment : Fragment() {
         binding.buttonRefreshMonitors.setOnClickListener { refreshMonitors() }
         binding.buttonStart.setOnClickListener { startDesktop() }
         binding.buttonStop.setOnClickListener { stopDesktop("已停止观看") }
-        binding.buttonType.setOnClickListener { typeText() }
+        binding.buttonType.setOnClickListener {
+            suppressTypeWatcher = true
+            binding.editType.setText("")
+            suppressTypeWatcher = false
+        }
+        binding.editType.addTextChangedListener(object : TextWatcher {
+            private var before = ""
+            override fun beforeTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {
+                before = s?.toString() ?: ""
+            }
+            override fun onTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
+            override fun afterTextChanged(s: Editable?) {
+                if (suppressTypeWatcher) return
+                val now = s?.toString() ?: ""
+                onLiveType(before, now)
+            }
+        })
+        binding.buttonMode.setOnClickListener {
+            pointerMode = !pointerMode
+            binding.buttonMode.text = if (pointerMode) "指针模式" else "触屏模式"
+        }
+        binding.buttonKeyboard.setOnClickListener {
+            setPanelVisible(true)
+            binding.editType.requestFocus()
+            val imm = requireContext()
+                .getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager
+            imm.showSoftInput(binding.editType, InputMethodManager.SHOW_IMPLICIT)
+        }
+        binding.buttonRight.setOnClickListener { clickButton(3) }
+        binding.buttonFullscreen.setOnClickListener { toggleFullscreen() }
+        binding.buttonPanel.setOnClickListener { setPanelVisible(!panelVisible) }
+        binding.buttonKeyEsc.setOnClickListener { sendSpecialKey(Keymap.KEYCODE_ESCAPE) }
+        binding.buttonKeyTab.setOnClickListener { sendSpecialKey(Keymap.KEYCODE_TAB) }
+        binding.buttonKeyBack.setOnClickListener { sendSpecialKey(Keymap.KEYCODE_DEL) }
+        binding.buttonKeyEnter.setOnClickListener { sendSpecialKey(Keymap.KEYCODE_ENTER) }
+        binding.buttonKeyLeft.setOnClickListener { sendSpecialKey(Keymap.KEYCODE_DPAD_LEFT) }
+        binding.buttonKeyUp.setOnClickListener { sendSpecialKey(Keymap.KEYCODE_DPAD_UP) }
+        binding.buttonKeyDown.setOnClickListener { sendSpecialKey(Keymap.KEYCODE_DPAD_DOWN) }
+        binding.buttonKeyRight.setOnClickListener { sendSpecialKey(Keymap.KEYCODE_DPAD_RIGHT) }
+        binding.buttonKeyCtrl.setOnClickListener {
+            stickyCtrl = !stickyCtrl
+            binding.buttonKeyCtrl.text = if (stickyCtrl) "Ctrl✓" else "Ctrl"
+        }
+        binding.buttonKeyAlt.setOnClickListener {
+            stickyAlt = !stickyAlt
+            binding.buttonKeyAlt.text = if (stickyAlt) "Alt✓" else "Alt"
+        }
         binding.switchClipboard.setOnCheckedChangeListener { _, checked ->
             if (checked) startClipboardSync() else stopClipboardSync("剪贴板同步已关闭")
         }
@@ -214,13 +291,6 @@ class DesktopFragment : Fragment() {
         }, "ys-desktop-select-monitor").start()
     }
 
-    override fun onDestroyView() {
-        if (clipboardOn) stopClipboardSync(null)
-        sessionId?.let { stopDesktop(null) }
-        _binding = null
-        super.onDestroyView()
-    }
-
     private fun spinnerAdapter(items: List<String>): ArrayAdapter<String> {
         val adapter = ArrayAdapter(requireContext(), R.layout.item_spinner, items)
         adapter.setDropDownViewResource(R.layout.item_spinner_dropdown)
@@ -251,7 +321,7 @@ class DesktopFragment : Fragment() {
             showError("桌面会话已经在运行了。")
             return
         }
-        val fps = binding.editFps.text.toString().toIntOrNull()?.coerceIn(1, 60) ?: 5
+        val fps = binding.editFps.text.toString().toIntOrNull()?.coerceIn(1, 60) ?: 30
         val quality = binding.editQuality.text.toString().toIntOrNull()?.coerceIn(1, 100) ?: 70
         val format = when (binding.spinnerFormat.selectedItem.toString()) {
             "PNG" -> DESKTOP_FORMAT_PNG
@@ -331,15 +401,33 @@ class DesktopFragment : Fragment() {
                             showBitmap(bitmap, width, height)
                         }
 
+                        override fun onCursor(x: Int, y: Int, visible: Boolean) {
+                            mainHandler.post {
+                                if (_binding == null) return@post
+                                cursorFrameX = x
+                                cursorFrameY = y
+                                binding.imageScreen.showCursor(x, y, visible)
+                            }
+                        }
+
                         private fun showBitmap(bitmap: Bitmap, width: Int, height: Int) {
                             frameWidth = width
                             frameHeight = height
-                            activity().runOnUiThread {
-                                if (_binding == null) return@runOnUiThread
-                                binding.imageScreen.setImageBitmap(bitmap)
-                                framesShown++
-                                binding.textStatus.text =
-                                    "正在观看 ${width}x$height — 已收到 $framesShown 帧"
+                            // Latest frame only: replace any frame
+                            // the UI thread has not drawn yet
+                            // instead of queueing stale pictures.
+                            pendingBitmap.set(bitmap)
+                            if (bitmapPosted.compareAndSet(false, true)) {
+                                mainHandler.post {
+                                    bitmapPosted.set(false)
+                                    val latest = pendingBitmap.getAndSet(null)
+                                        ?: return@post
+                                    if (_binding == null) return@post
+                                    binding.imageScreen.showFrame(latest)
+                                    framesShown++
+                                    binding.textStatus.text =
+                                        "正在观看 ${latest.width}x${latest.height} — 已收到 $framesShown 帧"
+                                }
                             }
                         }
                     }
@@ -572,71 +660,331 @@ class DesktopFragment : Fragment() {
         binding.buttonStop.isEnabled = running
     }
 
-    /** Touch on the picture is the mouse; coordinates scale to the frame. */
-    private fun onScreenTouch(event: MotionEvent): Boolean {
-        val id = sessionId ?: return false
-        if (frameWidth <= 0 || frameHeight <= 0) return false
-        val view = binding.imageScreen
-        if (view.width <= 0 || view.height <= 0) return false
-        val x = (event.x / view.width * frameWidth).toInt().coerceIn(0, frameWidth - 1)
-        val y = (event.y / view.height * frameHeight).toInt().coerceIn(0, frameHeight - 1)
-        val kind = when (event.action) {
-            MotionEvent.ACTION_DOWN, MotionEvent.ACTION_UP -> DESKTOP_INPUT_MOUSE_BUTTON
-            MotionEvent.ACTION_MOVE -> DESKTOP_INPUT_MOUSE_MOVE
-            else -> return false
-        }
-        val pressed = if (event.action == MotionEvent.ACTION_UP) 0 else 1
-        // Mouse button events carry the button number in `key` (1 = left);
-        // move events ignore it.
-        val key = if (kind == DESKTOP_INPUT_MOUSE_BUTTON) 1 else 0
+    // -- input sending ------------------------------------------------------
+
+    private fun ensureInputSender() {
+        if (inputSenderRunning) return
+        inputSenderRunning = true
         Thread({
             try {
-                activity().operator().sendDesktopInput(id, kind, x, y, key, pressed)
-            } catch (ignored: Exception) {
+                while (inputSenderRunning) {
+                    val ev = inputQueue.take(500) ?: continue
+                    val id = sessionId ?: continue
+                    try {
+                        activity().operator()
+                            .sendDesktopInput(id, ev.kind, ev.x, ev.y, ev.key, ev.pressed)
+                    } catch (ignored: Exception) {
+                        // Connection dropped; startDesktop error path reports it.
+                    }
+                }
+            } finally {
+                inputSenderRunning = false
             }
         }, "ys-desktop-input").start()
-        return true
     }
 
-    /** Send the typed text as key presses (one down+up per character). */
-    private fun typeText() {
-        val id = sessionId
-        if (id == null) {
+    private fun sendInput(kind: Int, x: Int, y: Int, key: Int, pressed: Int) {
+        if (sessionId == null) return
+        ensureInputSender()
+        inputQueue.offer(DesktopInputQueue.Event(kind, x, y, key, pressed))
+    }
+
+    private fun clickButton(button: Int) {
+        sendInput(DESKTOP_INPUT_MOUSE_BUTTON, cursorFrameX, cursorFrameY, button, 1)
+        sendInput(DESKTOP_INPUT_MOUSE_BUTTON, cursorFrameX, cursorFrameY, button, 0)
+    }
+
+    private fun useWindowsKeys(): Boolean =
+        binding.spinnerKeymap.selectedItem?.toString()?.startsWith("Windows") == true
+
+    private fun sendKeyEvents(events: List<IntArray>) {
+        val windows = useWindowsKeys()
+        val mods = mutableListOf<Int>()
+        if (stickyCtrl) mods.add(Keymap.controlKey(windows))
+        if (stickyAlt) mods.add(Keymap.altKey(windows))
+        for (m in mods) sendInput(DESKTOP_INPUT_KEY, 0, 0, m, 1)
+        for (e in events) sendInput(DESKTOP_INPUT_KEY, 0, 0, e[0], e[1])
+        for (m in mods.asReversed()) sendInput(DESKTOP_INPUT_KEY, 0, 0, m, 0)
+        if (mods.isNotEmpty()) {
+            stickyCtrl = false
+            stickyAlt = false
+            if (_binding != null) {
+                binding.buttonKeyCtrl.text = "Ctrl"
+                binding.buttonKeyAlt.text = "Alt"
+            }
+        }
+    }
+
+    private fun sendSpecialKey(androidKey: Int) {
+        if (sessionId == null) {
             showError("先点“开始观看”，再发送按键。")
             return
         }
-        val text = binding.editType.text.toString()
-        if (text.isEmpty()) return
-        val useWindows = binding.spinnerKeymap.selectedItem.toString().startsWith("Windows")
-        binding.editType.setText("")
-        Thread({
-            for (ch in text) {
-                val androidKey = charToAndroidKey(ch) ?: continue
-                val key = if (useWindows) {
-                    Keymap.toVirtualKey(androidKey)
-                } else {
-                    Keymap.toKeysym(androidKey)
-                } ?: continue
-                try {
-                    val op = activity().operator()
-                    op.sendDesktopInput(id, DESKTOP_INPUT_KEY, 0, 0, key, 1)
-                    op.sendDesktopInput(id, DESKTOP_INPUT_KEY, 0, 0, key, 0)
-                } catch (ignored: Exception) {
-                    break
-                }
-            }
-        }, "ys-desktop-type").start()
+        val key = if (useWindowsKeys()) {
+            Keymap.toVirtualKey(androidKey)
+        } else {
+            Keymap.toKeysym(androidKey)
+        } ?: return
+        sendKeyEvents(listOf(intArrayOf(key, 1), intArrayOf(key, 0)))
     }
 
-    /** Map a typed character to an Android key code (letters, digits, space, enter). */
-    private fun charToAndroidKey(ch: Char): Int? {
-        return when {
-            ch in 'a'..'z' -> Keymap.KEYCODE_A + (ch - 'a')
-            ch in 'A'..'Z' -> Keymap.KEYCODE_A + (ch - 'A')
-            ch in '0'..'9' -> Keymap.KEYCODE_0 + (ch - '0')
-            ch == ' ' -> Keymap.KEYCODE_SPACE
-            ch == '\n' -> Keymap.KEYCODE_ENTER
-            else -> null
+    /** Live typing: deletions send Backspace, insertions send the chars. */
+    private fun onLiveType(before: String, now: String) {
+        if (sessionId == null) return
+        var prefix = 0
+        while (prefix < before.length && prefix < now.length &&
+            before[prefix] == now[prefix]
+        ) {
+            prefix++
         }
+        val deleted = before.length - prefix
+        val windows = useWindowsKeys()
+        val back = if (windows) {
+            Keymap.toVirtualKey(Keymap.KEYCODE_DEL)
+        } else {
+            Keymap.toKeysym(Keymap.KEYCODE_DEL)
+        }
+        if (back != null) {
+            repeat(deleted) {
+                sendKeyEvents(listOf(intArrayOf(back, 1), intArrayOf(back, 0)))
+            }
+        }
+        for (ch in now.substring(prefix)) {
+            sendKeyEvents(Keymap.charToKeyEvents(ch, windows))
+        }
+    }
+
+    // -- fullscreen / panel ---------------------------------------------------
+
+    private fun setPanelVisible(visible: Boolean) {
+        panelVisible = visible
+        binding.panelControls.visibility = if (visible) View.VISIBLE else View.GONE
+        binding.buttonPanel.text = if (visible) "收起面板" else "展开面板"
+    }
+
+    private fun toggleFullscreen() {
+        fullscreen = !fullscreen
+        val act = activity()
+        if (fullscreen) {
+            act.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE
+            setPanelVisible(false)
+            binding.buttonFullscreen.text = "退出全屏"
+        } else {
+            act.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+            setPanelVisible(true)
+            binding.buttonFullscreen.text = "全屏横屏"
+        }
+    }
+
+    override fun onDestroyView() {
+        inputSenderRunning = false
+        inputQueue.clear()
+        if (fullscreen) {
+            activity().requestedOrientation =
+                ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+            fullscreen = false
+        }
+        if (clipboardOn) stopClipboardSync(null)
+        sessionId?.let { stopDesktop(null) }
+        _binding = null
+        super.onDestroyView()
+    }
+
+    // -- touch ----------------------------------------------------------------
+
+    private var downX = 0f
+    private var downY = 0f
+    private var downTime = 0L
+    private var lastX = 0f
+    private var lastY = 0f
+    private var dragging = false
+    private var longPressFired = false
+    private var twoFinger = false
+    private var twoDownTime = 0L
+    private var pinchStartDist = 0f
+    private var pinchStartZoom = 1f
+    private var lastPinchDist = 0f
+    private var lastFocusX = 0f
+    private var lastFocusY = 0f
+    private var wheelAccum = 0f
+    private val longPressRunnable = Runnable {
+        if (!dragging && !twoFinger && sessionId != null) {
+            longPressFired = true
+            clickButton(3)
+        }
+    }
+
+    private fun dist(event: MotionEvent): Float {
+        val dx = event.getX(0) - event.getX(1)
+        val dy = event.getY(0) - event.getY(1)
+        return kotlin.math.hypot(dx, dy)
+    }
+
+    /**
+     * Touch on the picture. The parent must not intercept (the
+     * old layout put the picture in a ScrollView, which stole
+     * every drag to scroll the page — a core reason the old
+     * build could not operate the desktop).
+     */
+    private fun onScreenTouch(event: MotionEvent): Boolean {
+        val view = binding.imageScreen
+        view.parent?.requestDisallowInterceptTouchEvent(true)
+        val t = view.transform
+        when (event.actionMasked) {
+            MotionEvent.ACTION_DOWN -> {
+                downX = event.x; downY = event.y
+                lastX = event.x; lastY = event.y
+                downTime = event.eventTime
+                dragging = false
+                longPressFired = false
+                twoFinger = false
+                if (!pointerMode) {
+                    val p = t.viewToFrame(event.x, event.y)
+                    if (p != null) {
+                        cursorFrameX = p[0]; cursorFrameY = p[1]
+                        sendInput(DESKTOP_INPUT_MOUSE_MOVE, p[0], p[1], 0, 0)
+                    }
+                }
+                mainHandler.postDelayed(longPressRunnable, 550)
+            }
+            MotionEvent.ACTION_POINTER_DOWN -> {
+                if (event.pointerCount == 2) {
+                    twoFinger = true
+                    twoDownTime = event.eventTime
+                    pinchStartDist = dist(event)
+                    lastPinchDist = pinchStartDist
+                    pinchStartZoom = t.zoom
+                    lastFocusX = (event.getX(0) + event.getX(1)) / 2f
+                    lastFocusY = (event.getY(0) + event.getY(1)) / 2f
+                    wheelAccum = 0f
+                    mainHandler.removeCallbacks(longPressRunnable)
+                    if (dragging) {
+                        // Second finger while dragging: release.
+                        sendInput(
+                            DESKTOP_INPUT_MOUSE_BUTTON,
+                            cursorFrameX, cursorFrameY, 1, 0
+                        )
+                        dragging = false
+                    }
+                }
+            }
+            MotionEvent.ACTION_MOVE -> {
+                if (twoFinger && event.pointerCount >= 2) {
+                    val d = dist(event)
+                    val focusX = (event.getX(0) + event.getX(1)) / 2f
+                    val focusY = (event.getY(0) + event.getY(1)) / 2f
+                    val pinchRatio = if (pinchStartDist > 0) d / pinchStartDist else 1f
+                    if (kotlin.math.abs(pinchRatio - 1f) > 0.08f) {
+                        // Pinch zoom around the focus point.
+                        val target = pinchStartZoom * pinchRatio
+                        t.pinch(focusX, focusY, target / t.zoom)
+                        view.invalidate()
+                    } else if (t.zoom > 1.01f) {
+                        // Zoomed: two-finger drag pans.
+                        t.pan(focusX - lastFocusX, focusY - lastFocusY)
+                        view.invalidate()
+                    } else {
+                        // Not zoomed: two-finger slide is the wheel.
+                        wheelAccum += focusY - lastFocusY
+                        val notchPx = 48f
+                        while (wheelAccum <= -notchPx) {
+                            sendInput(
+                                DESKTOP_INPUT_MOUSE_BUTTON,
+                                cursorFrameX, cursorFrameY, 5, 1
+                            )
+                            wheelAccum += notchPx
+                        }
+                        while (wheelAccum >= notchPx) {
+                            sendInput(
+                                DESKTOP_INPUT_MOUSE_BUTTON,
+                                cursorFrameX, cursorFrameY, 4, 1
+                            )
+                            wheelAccum -= notchPx
+                        }
+                    }
+                    lastPinchDist = d
+                    lastFocusX = focusX
+                    lastFocusY = focusY
+                } else if (event.pointerCount == 1) {
+                    val moved = kotlin.math.hypot(event.x - downX, event.y - downY)
+                    if (moved > 24f) mainHandler.removeCallbacks(longPressRunnable)
+                    if (pointerMode) {
+                        // Trackpad: relative motion, scaled so a
+                        // full swipe crosses the screen.
+                        val gain = if (frameWidth > 0 && view.width > 0) {
+                            frameWidth.toFloat() / view.width * 1.6f
+                        } else {
+                            1.6f
+                        }
+                        val nx = (cursorFrameX + (event.x - lastX) * gain).toInt()
+                            .coerceIn(0, maxOf(0, frameWidth - 1))
+                        val ny = (cursorFrameY + (event.y - lastY) * gain).toInt()
+                            .coerceIn(0, maxOf(0, frameHeight - 1))
+                        if (nx != cursorFrameX || ny != cursorFrameY) {
+                            cursorFrameX = nx; cursorFrameY = ny
+                            sendInput(DESKTOP_INPUT_MOUSE_MOVE, nx, ny, 0, 0)
+                            view.showCursor(nx, ny, true)
+                        }
+                        if (!dragging && moved > 24f &&
+                            event.eventTime - downTime > 350
+                        ) {
+                            // Press-and-hold then move = drag.
+                            dragging = true
+                            sendInput(
+                                DESKTOP_INPUT_MOUSE_BUTTON, nx, ny, 1, 1
+                            )
+                        }
+                    } else {
+                        val p = t.viewToFrameClamped(event.x, event.y)
+                        cursorFrameX = p[0]; cursorFrameY = p[1]
+                        if (!dragging && moved > 24f) {
+                            dragging = true
+                            sendInput(DESKTOP_INPUT_MOUSE_MOVE, p[0], p[1], 0, 0)
+                            sendInput(
+                                DESKTOP_INPUT_MOUSE_BUTTON, p[0], p[1], 1, 1
+                            )
+                        } else {
+                            sendInput(DESKTOP_INPUT_MOUSE_MOVE, p[0], p[1], 0, 0)
+                        }
+                    }
+                    lastX = event.x; lastY = event.y
+                }
+            }
+            MotionEvent.ACTION_POINTER_UP -> {
+                if (twoFinger && event.pointerCount == 2 &&
+                    event.eventTime - twoDownTime < 300 &&
+                    kotlin.math.abs(lastPinchDist - pinchStartDist) < 40f
+                ) {
+                    clickButton(3) // two-finger tap = right click
+                }
+            }
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                mainHandler.removeCallbacks(longPressRunnable)
+                val wasTwo = twoFinger
+                twoFinger = false
+                if (dragging) {
+                    sendInput(
+                        DESKTOP_INPUT_MOUSE_BUTTON,
+                        cursorFrameX, cursorFrameY, 1, 0
+                    )
+                    dragging = false
+                } else if (!wasTwo && !longPressFired &&
+                    event.actionMasked == MotionEvent.ACTION_UP &&
+                    event.eventTime - downTime < 400 &&
+                    kotlin.math.hypot(event.x - downX, event.y - downY) <= 24f
+                ) {
+                    // Tap = left click at the pointer.
+                    if (!pointerMode) {
+                        val p = t.viewToFrame(event.x, event.y)
+                        if (p != null) {
+                            cursorFrameX = p[0]; cursorFrameY = p[1]
+                            sendInput(DESKTOP_INPUT_MOUSE_MOVE, p[0], p[1], 0, 0)
+                        }
+                    }
+                    clickButton(1)
+                }
+            }
+        }
+        return true
     }
 }

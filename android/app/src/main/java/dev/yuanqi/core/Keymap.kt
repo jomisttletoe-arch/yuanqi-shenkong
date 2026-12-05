@@ -170,4 +170,78 @@ object Keymap {
         }
         return null
     }
+
+    // Modifier keys (platform codes, for toolbar combos).
+    const val XK_SHIFT = 0xffe1
+    const val XK_CONTROL = 0xffe3
+    const val XK_ALT = 0xffea
+    const val VK_SHIFT = 0x10
+    const val VK_CONTROL = 0x11
+    const val VK_MENU = 0x12
+
+    fun shiftKey(windows: Boolean): Int = if (windows) VK_SHIFT else XK_SHIFT
+    fun controlKey(windows: Boolean): Int = if (windows) VK_CONTROL else XK_CONTROL
+    fun altKey(windows: Boolean): Int = if (windows) VK_MENU else XK_ALT
+
+    /**
+     * One typed character -> (key, pressed) event list in the
+     * remote platform's codes, Shift wrapped where the character
+     * needs it (uppercase, shifted punctuation). US layout.
+     * Empty list = no mapping (dropped, never guessed). The old
+     * sender dropped punctuation entirely and sent uppercase as
+     * lowercase.
+     */
+    fun charToKeyEvents(ch: Char, windows: Boolean): List<IntArray> {
+        val base: Int
+        val shifted: Boolean
+        when {
+            ch in 'a'..'z' -> { base = letterKey(ch, windows); shifted = false }
+            ch in 'A'..'Z' -> { base = letterKey(ch.lowercaseChar(), windows); shifted = true }
+            ch in '0'..'9' -> { base = digitKey(ch); shifted = false }
+            ch == ' ' -> { base = if (windows) VK_SPACE else XK_SPACE; shifted = false }
+            ch == '\n' -> { base = if (windows) VK_RETURN else XK_RETURN; shifted = false }
+            ch == '\t' -> { base = if (windows) VK_TAB else XK_TAB; shifted = false }
+            else -> {
+                val punct = PUNCT[ch] ?: return emptyList()
+                base = if (windows) punct.second else punct.first
+                shifted = punct.third
+            }
+        }
+        return if (shifted) {
+            listOf(
+                intArrayOf(shiftKey(windows), 1),
+                intArrayOf(base, 1),
+                intArrayOf(base, 0),
+                intArrayOf(shiftKey(windows), 0)
+            )
+        } else {
+            listOf(intArrayOf(base, 1), intArrayOf(base, 0))
+        }
+    }
+
+    private fun letterKey(lower: Char, windows: Boolean): Int =
+        if (windows) 0x41 + (lower - 'a') else 0x61 + (lower - 'a')
+
+    private fun digitKey(ch: Char): Int = 0x30 + (ch - '0')
+
+    // char -> (X11 keysym, Windows VK, needs Shift). X11 keysyms
+    // for printable ASCII are the ASCII codes themselves.
+    private val PUNCT: Map<Char, Triple<Int, Int, Boolean>> = mapOf(
+        '-' to Triple(0x2d, 0xbd, false), '_' to Triple(0x5f, 0xbd, true),
+        '=' to Triple(0x3d, 0xbb, false), '+' to Triple(0x2b, 0xbb, true),
+        '[' to Triple(0x5b, 0xdb, false), '{' to Triple(0x7b, 0xdb, true),
+        ']' to Triple(0x5d, 0xdd, false), '}' to Triple(0x7d, 0xdd, true),
+        '\\' to Triple(0x5c, 0xdc, false), '|' to Triple(0x7c, 0xdc, true),
+        ';' to Triple(0x3b, 0xba, false), ':' to Triple(0x3a, 0xba, true),
+        '\'' to Triple(0x27, 0xde, false), '"' to Triple(0x22, 0xde, true),
+        ',' to Triple(0x2c, 0xbc, false), '<' to Triple(0x3c, 0xbc, true),
+        '.' to Triple(0x2e, 0xbe, false), '>' to Triple(0x3e, 0xbe, true),
+        '/' to Triple(0x2f, 0xbf, false), '?' to Triple(0x3f, 0xbf, true),
+        '`' to Triple(0x60, 0xc0, false), '~' to Triple(0x7e, 0xc0, true),
+        '!' to Triple(0x21, 0x31, true), '@' to Triple(0x40, 0x32, true),
+        '#' to Triple(0x23, 0x33, true), '$' to Triple(0x24, 0x34, true),
+        '%' to Triple(0x25, 0x35, true), '^' to Triple(0x5e, 0x36, true),
+        '&' to Triple(0x26, 0x37, true), '*' to Triple(0x2a, 0x38, true),
+        '(' to Triple(0x28, 0x39, true), ')' to Triple(0x29, 0x30, true)
+    )
 }

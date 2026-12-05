@@ -1,58 +1,128 @@
 <?xml version="1.0" encoding="utf-8"?>
-<ScrollView xmlns:android="http://schemas.android.com/apk/res/android"
+<!-- Remote desktop: screen on top (weight), collapsible control
+     panel below, floating toolbar over the picture. Fullscreen
+     hides the panel and rotates to landscape. -->
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
     android:layout_width="match_parent"
     android:layout_height="match_parent"
-    android:fillViewport="true">
+    android:orientation="vertical">
 
-    <LinearLayout
+    <FrameLayout
+        android:id="@+id/screen_wrap"
         android:layout_width="match_parent"
-        android:layout_height="wrap_content"
-        android:orientation="vertical"
-        android:padding="16dp">
+        android:layout_height="0dp"
+        android:layout_weight="3"
+        android:background="@color/ys_bg_deep">
 
-        <TextView
-            style="@style/YsTitle"
-            android:layout_width="wrap_content"
-            android:layout_height="wrap_content"
-            android:text="远程桌面" />
-
-        <TextView
-            android:id="@+id/text_target"
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:layout_marginTop="10dp"
-            android:background="@drawable/bg_card"
-            android:padding="12dp"
-            android:text="目标设备：未选中"
-            android:textColor="@color/ys_text"
-            android:textSize="14sp"
-            android:textStyle="bold" />
-
-        <TextView
-            android:id="@+id/text_error"
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:layout_marginTop="10dp"
-            android:background="@drawable/bg_error"
-            android:padding="12dp"
-            android:textColor="@color/ys_error"
-            android:textSize="14sp"
-            android:visibility="gone" />
-
-        <ImageView
+        <dev.yuanqi.app.DesktopScreenView
             android:id="@+id/image_screen"
             android:layout_width="match_parent"
-            android:layout_height="260dp"
-            android:layout_marginTop="12dp"
-            android:background="@color/ys_bg_deep"
-            android:contentDescription="远程桌面画面"
-            android:scaleType="fitCenter" />
+            android:layout_height="match_parent"
+            android:contentDescription="远程桌面画面" />
 
-        <TextView
-            style="@style/YsHint"
-            android:layout_width="wrap_content"
+        <HorizontalScrollView
+            android:id="@+id/toolbar"
+            android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:text="点画面是左键点击，拖动是移动指针。下面输入文字可以发送按键。" />
+            android:layout_gravity="bottom"
+            android:background="#CCFFFFFF"
+            android:padding="4dp"
+            android:scrollbars="none">
+
+            <LinearLayout
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:orientation="horizontal">
+
+                <Button
+                    android:id="@+id/button_mode"
+                    style="@style/YsButtonGhost"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:text="触屏模式" />
+
+                <Button
+                    android:id="@+id/button_keyboard"
+                    style="@style/YsButtonGhost"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:layout_marginLeft="6dp"
+                    android:text="键盘" />
+
+                <Button
+                    android:id="@+id/button_right"
+                    style="@style/YsButtonGhost"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:layout_marginLeft="6dp"
+                    android:text="右键" />
+
+                <Button
+                    android:id="@+id/button_fullscreen"
+                    style="@style/YsButtonGhost"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:layout_marginLeft="6dp"
+                    android:text="全屏横屏" />
+
+                <Button
+                    android:id="@+id/button_panel"
+                    style="@style/YsButtonGhost"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:layout_marginLeft="6dp"
+                    android:text="收起面板" />
+            </LinearLayout>
+        </HorizontalScrollView>
+    </FrameLayout>
+
+    <ScrollView
+        android:id="@+id/panel_controls"
+        android:layout_width="match_parent"
+        android:layout_height="0dp"
+        android:layout_weight="2"
+        android:fillViewport="true">
+
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:orientation="vertical"
+            android:padding="16dp">
+
+            <TextView
+                style="@style/YsTitle"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="远程桌面" />
+
+            <TextView
+                android:id="@+id/text_target"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="10dp"
+                android:background="@drawable/bg_card"
+                android:padding="12dp"
+                android:text="目标设备：未选中"
+                android:textColor="@color/ys_text"
+                android:textSize="14sp"
+                android:textStyle="bold" />
+
+            <TextView
+                android:id="@+id/text_error"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="10dp"
+                android:background="@drawable/bg_error"
+                android:padding="12dp"
+                android:textColor="@color/ys_error"
+                android:textSize="14sp"
+                android:visibility="gone" />
+
+            <TextView
+                style="@style/YsHint"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:text="触屏模式点哪到哪；指针模式滑动移指针、点按点击。长按或双指点按是右键，双指滑动滚轮，双指捏合缩放、缩放后双指拖动平移。" />
 
         <LinearLayout
             android:layout_width="match_parent"
@@ -116,6 +186,31 @@
             android:layout_height="wrap_content"
             android:text="默认全部显示器拼接；选单屏只看那一块，观看中也能切换。" />
 
+
+            <HorizontalScrollView
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="10dp"
+                android:scrollbars="none">
+
+                <LinearLayout
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:orientation="horizontal">
+
+                    <Button android:id="@+id/button_key_esc" style="@style/YsButtonGhost" android:layout_width="wrap_content" android:layout_height="wrap_content" android:text="Esc" />
+                    <Button android:id="@+id/button_key_tab" style="@style/YsButtonGhost" android:layout_width="wrap_content" android:layout_height="wrap_content" android:layout_marginLeft="6dp" android:text="Tab" />
+                    <Button android:id="@+id/button_key_ctrl" style="@style/YsButtonGhost" android:layout_width="wrap_content" android:layout_height="wrap_content" android:layout_marginLeft="6dp" android:text="Ctrl" />
+                    <Button android:id="@+id/button_key_alt" style="@style/YsButtonGhost" android:layout_width="wrap_content" android:layout_height="wrap_content" android:layout_marginLeft="6dp" android:text="Alt" />
+                    <Button android:id="@+id/button_key_back" style="@style/YsButtonGhost" android:layout_width="wrap_content" android:layout_height="wrap_content" android:layout_marginLeft="6dp" android:text="退格" />
+                    <Button android:id="@+id/button_key_enter" style="@style/YsButtonGhost" android:layout_width="wrap_content" android:layout_height="wrap_content" android:layout_marginLeft="6dp" android:text="回车" />
+                    <Button android:id="@+id/button_key_left" style="@style/YsButtonGhost" android:layout_width="wrap_content" android:layout_height="wrap_content" android:layout_marginLeft="6dp" android:text="←" />
+                    <Button android:id="@+id/button_key_up" style="@style/YsButtonGhost" android:layout_width="wrap_content" android:layout_height="wrap_content" android:layout_marginLeft="6dp" android:text="↑" />
+                    <Button android:id="@+id/button_key_down" style="@style/YsButtonGhost" android:layout_width="wrap_content" android:layout_height="wrap_content" android:layout_marginLeft="6dp" android:text="↓" />
+                    <Button android:id="@+id/button_key_right" style="@style/YsButtonGhost" android:layout_width="wrap_content" android:layout_height="wrap_content" android:layout_marginLeft="6dp" android:text="→" />
+                </LinearLayout>
+            </HorizontalScrollView>
+
         <LinearLayout
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
@@ -128,7 +223,7 @@
                 android:layout_width="0dp"
                 android:layout_height="wrap_content"
                 android:layout_weight="1"
-                android:hint="输入要发送的文字"
+                android:hint="打字即发送（退格即删）"
                 android:inputType="text" />
 
             <Button
@@ -137,7 +232,7 @@
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
                 android:layout_marginLeft="8dp"
-                android:text="发送按键" />
+                android:text="清空" />
         </LinearLayout>
 
         <TextView
@@ -179,7 +274,7 @@
                 android:layout_width="0dp"
                 android:layout_height="wrap_content"
                 android:layout_weight="1"
-                android:hint="帧率 fps 1-60（默认 5）"
+                android:hint="帧率 fps 1-60（默认 30）"
                 android:inputType="number" />
 
             <EditText
@@ -212,5 +307,6 @@
             android:layout_marginTop="10dp"
             android:textColor="@color/ys_text_muted"
             android:textSize="13sp" />
-    </LinearLayout>
-</ScrollView>
+        </LinearLayout>
+    </ScrollView>
+</LinearLayout>

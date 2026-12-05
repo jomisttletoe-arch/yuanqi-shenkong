@@ -157,6 +157,14 @@ pub enum SessionEvent {
     },
     /// A desktop session ended (client stopped, or we stopped it).
     DesktopStopped { session_id: u32 },
+    /// Remote cursor position in frame coordinates (capture
+    /// excludes the cursor sprite; the GUI draws it locally).
+    DesktopCursor {
+        session_id: u32,
+        x: u16,
+        y: u16,
+        visible: bool,
+    },
     /// Answer to a display-list request: the client's displays,
     /// or `ok` false with the reason (sharing disabled, no
     /// display, or an older client/server that never answered —
@@ -349,6 +357,16 @@ impl std::fmt::Debug for SessionEvent {
             SessionEvent::DesktopStopped { session_id } => {
                 write!(f, "DesktopStopped {{ session_id: {} }}", session_id)
             }
+            SessionEvent::DesktopCursor {
+                session_id,
+                x,
+                y,
+                visible,
+            } => write!(
+                f,
+                "DesktopCursor {{ session_id: {}, x: {}, y: {}, visible: {} }}",
+                session_id, x, y, visible
+            ),
             SessionEvent::DesktopMonitors {
                 client_id,
                 ok,
@@ -2775,6 +2793,15 @@ async fn handle_incoming(
                         width,
                         height,
                     },
+                )
+                .await;
+            }
+        }
+        Frame::DesktopCursor { session_id, x, y, visible } => {
+            if desktop_sessions.contains_key(&session_id) {
+                send_event(
+                    event_tx,
+                    SessionEvent::DesktopCursor { session_id, x, y, visible },
                 )
                 .await;
             }
