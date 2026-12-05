@@ -928,48 +928,189 @@ pub(crate) async fn create_temp_file(local: &Path) -> Result<(PathBuf, fs::File)
 ///
 /// Windows `rename` refuses to overwrite an existing file, so
 /// there this uses `MoveFileExW` with
-/// `MOVEFILE_REPLACE_EXISTING`: one atomic replace, instead
-/// of delete-then-rename (which loses the original if the
-/// second step fails, and races anything recreating the path
-/// in between). The client upload path shares this helper —
-/// uploading over an existing file used to fail outright on
-/// Windows.
+/// `MOVEFILE_REPLACE_EXISTING`. That alone still failed on a
+/// real Windows machine when uploading over an existing file:
+/// `MoveFileExW` replace is refused with ERROR_ACCESS_DENIED
+/// when the destination is read-only, and with sharing/lock
+/// violations while another process (antivirus, indexer, sync
+/// client, an editor holding the file) has it open — all
+/// common for a file that already exists, which is exactly
+/// the overwrite case. So on Windows this now, in order:
+///
+/// 1. tries the atomic replace, retrying briefly on
+///    access/sharing/lock errors (transient holders release);
+/// 2. clears the destination's read-only attribute and
+///    retries the atomic replace;
+/// 3. falls back to a backup swap: rename the destination
+///    aside to a unique sibling, move the verified temp file
+///    in, then delete the backup — restoring the backup if
+///    the move in fails, so the original is never lost.
+///
+/// The client upload path and the session download path share
+/// this helper.
 pub(crate) async fn rename_replace(temp: &Path, local: &Path) -> Result<()> {
     #[cfg(windows)]
     {
-        use std::os::windows::ffi::OsStrExt;
-        const MOVEFILE_REPLACE_EXISTING: u32 = 0x1;
-        const MOVEFILE_WRITE_THROUGH: u32 = 0x8;
-        #[link(name = "kernel32")]
-        extern "C" {
-            fn MoveFileExW(existing: *const u16, new_name: *const u16, flags: u32) -> i32;
-        }
-        let wide = |path: &Path| -> Vec<u16> {
-            path.as_os_str()
-                .encode_wide()
-                .chain(std::iter::once(0))
-                .collect()
-        };
-        let from = wide(temp);
-        let to = wide(local);
-        let ok = unsafe {
-            MoveFileExW(
-                from.as_ptr(),
-                to.as_ptr(),
-                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
-            )
-        };
-        if ok != 0 {
-            return Ok(());
-        }
-        Err(std::io::Error::last_os_error())
-            .with_context(|| format!("cannot move file into place at {:?}", local))
+        rename_replace_windows(temp, local).await
     }
     #[cfg(not(windows))]
     {
         fs::rename(temp, local)
             .await
             .with_context(|| format!("cannot move file into place at {:?}", local))
+    }
+}
+
+/// Windows implementation of [`rename_replace`]; see its docs
+/// for why one `MoveFileExW` call is not enough.
+#[cfg(windows)]
+async fn rename_replace_windows(temp: &Path, local: &Path) -> Result<()> {
+    const MOVEFILE_REPLACE_EXISTING: u32 = 0x1;
+    const MOVEFILE_WRITE_THROUGH: u32 = 0x8;
+    const FILE_ATTRIBUTE_READONLY: u32 = 0x1;
+    const INVALID_FILE_ATTRIBUTES: u32 = 0xFFFF_FFFF;
+    // ERROR_ACCESS_DENIED / ERROR_SHARING_VIOLATION /
+    // ERROR_LOCK_VIOLATION: the destination exists but is
+    // read-only or held open by someone else.
+    const RETRYABLE: [i32; 3] = [5, 32, 33];
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn MoveFileExW(existing: *const u16, new_name: *const u16, flags: u32) -> i32;
+        fn GetFileAttributesW(file_name: *const u16) -> u32;
+        fn SetFileAttributesW(file_name: *const u16, attributes: u32) -> i32;
+        fn DeleteFileW(file_name: *const u16) -> i32;
+    }
+
+    fn wide(path: &Path) -> Vec<u16> {
+        use std::os::windows::ffi::OsStrExt;
+        path.as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect()
+    }
+    // One MoveFileExW attempt; Ok(()) or the OS error.
+    let move_file = |from: &Path, to: &Path, flags: u32| -> std::io::Result<()> {
+        let from_w = wide(from);
+        let to_w = wide(to);
+        let ok = unsafe { MoveFileExW(from_w.as_ptr(), to_w.as_ptr(), flags) };
+        if ok != 0 {
+            Ok(())
+        } else {
+            Err(std::io::Error::last_os_error())
+        }
+    };
+    let clear_readonly = |path: &Path| {
+        let w = wide(path);
+        let attrs = unsafe { GetFileAttributesW(w.as_ptr()) };
+        if attrs != INVALID_FILE_ATTRIBUTES && attrs & FILE_ATTRIBUTE_READONLY != 0 {
+            unsafe { SetFileAttributesW(w.as_ptr(), attrs & !FILE_ATTRIBUTE_READONLY) };
+        }
+    };
+    let replace_flags = MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH;
+    let retryable = |e: &std::io::Error| {
+        e.raw_os_error()
+            .map(|code| RETRYABLE.contains(&code))
+            .unwrap_or(false)
+    };
+
+    // 1) Atomic replace, with brief retries for transient
+    //    holders (antivirus / indexer / sync client).
+    let mut last_err = match move_file(temp, local, replace_flags) {
+        Ok(()) => return Ok(()),
+        Err(e) => e,
+    };
+    for delay_ms in [50_u64, 150, 400, 1000] {
+        if !retryable(&last_err) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+        match move_file(temp, local, replace_flags) {
+            Ok(()) => return Ok(()),
+            Err(e) => last_err = e,
+        }
+    }
+    if !retryable(&last_err) {
+        return Err(last_err)
+            .with_context(|| format!("cannot move file into place at {:?}", local));
+    }
+
+    // 2) A read-only destination refuses replace outright;
+    //    clear the attribute and retry the atomic replace.
+    clear_readonly(local);
+    match move_file(temp, local, replace_flags) {
+        Ok(()) => return Ok(()),
+        Err(e) => last_err = e,
+    }
+    if !retryable(&last_err) {
+        return Err(last_err)
+            .with_context(|| format!("cannot move file into place at {:?}", local));
+    }
+
+    // 3) Backup swap. Renaming the destination aside succeeds
+    //    in cases replace does not (read-only already cleared
+    //    above; some open-file sharing modes allow rename but
+    //    not replace). The verified temp file then moves into
+    //    the now-free path; on failure the backup is renamed
+    //    back so the original survives.
+    // Unique sibling name for the backup (temp_path_for's
+    // random suffix, re-tagged; appended, not with_extension,
+    // which would eat the suffix after the last dot).
+    let backup_name = |local: &Path| -> PathBuf {
+        let name = local
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "download".to_string());
+        local.with_file_name(format!("{}.yuanqi-old-{}", name, random_suffix()))
+    };
+    let mut backup = backup_name(local);
+    for _ in 0..8 {
+        if !backup.exists() {
+            break;
+        }
+        backup = backup_name(local);
+    }
+    move_file(local, &backup, MOVEFILE_WRITE_THROUGH).map_err(|e| {
+        anyhow::anyhow!(
+            "cannot move file into place at {:?}: replace failed ({}),              and moving the existing file aside also failed ({})",
+            local,
+            last_err,
+            e
+        )
+    })?;
+    match move_file(temp, local, MOVEFILE_WRITE_THROUGH) {
+        Ok(()) => {
+            // New file is in place; drop the backup. Clearing
+            // read-only first (it may have been restored by
+            // whoever held the file), and a leftover backup is
+            // reported, not silently kept.
+            clear_readonly(&backup);
+            let w = wide(&backup);
+            if unsafe { DeleteFileW(w.as_ptr()) } == 0 {
+                let e = std::io::Error::last_os_error();
+                tracing::warn!(
+                    "replaced {:?} but could not delete backup {:?}: {}",
+                    local,
+                    backup,
+                    e
+                );
+            }
+            Ok(())
+        }
+        Err(e) => {
+            // Restore the original before reporting failure.
+            let restored = move_file(&backup, local, MOVEFILE_WRITE_THROUGH);
+            Err(anyhow::anyhow!(
+                "cannot move file into place at {:?}: {} (existing file {})",
+                local,
+                e,
+                if restored.is_ok() {
+                    "restored"
+                } else {
+                    "left at the .yuanqi-old-* backup path next to it"
+                }
+            ))
+        }
     }
 }
 
@@ -2020,6 +2161,50 @@ mod tests {
         fs::write(&temp, b"new contents").await.unwrap();
         rename_replace(&temp, &local).await.unwrap();
         assert_eq!(fs::read(&local).await.unwrap(), b"new contents");
+        assert!(!temp.exists());
+        let _ = fs::remove_dir_all(&dir).await;
+    }
+
+    #[tokio::test]
+    async fn rename_replace_overwrites_readonly_existing_file() {
+        // Regression (real Windows machine): uploading over an
+        // existing read-only file failed at the final move —
+        // MoveFileExW replace refuses a read-only destination
+        // with ERROR_ACCESS_DENIED. Overwriting it must
+        // succeed and land the new contents.
+        let dir = std::env::temp_dir().join(format!("yq-rename-ro-{}", random_suffix()));
+        fs::create_dir_all(&dir).await.unwrap();
+        let local = dir.join("file.bin");
+        let temp = dir.join("file.bin.part");
+        fs::write(&local, b"old contents").await.unwrap();
+        let mut perms = fs::metadata(&local).await.unwrap().permissions();
+        perms.set_readonly(true);
+        fs::set_permissions(&local, perms).await.unwrap();
+        fs::write(&temp, b"new contents").await.unwrap();
+        rename_replace(&temp, &local).await.unwrap();
+        assert_eq!(fs::read(&local).await.unwrap(), b"new contents");
+        assert!(!temp.exists());
+        // No backup left behind by the Windows fallback path.
+        let mut entries = fs::read_dir(&dir).await.unwrap();
+        let mut names = Vec::new();
+        while let Some(entry) = entries.next_entry().await.unwrap() {
+            names.push(entry.file_name().to_string_lossy().into_owned());
+        }
+        assert_eq!(names, vec!["file.bin".to_string()]);
+        let _ = fs::remove_dir_all(&dir).await;
+    }
+
+    #[tokio::test]
+    async fn rename_replace_to_missing_destination() {
+        // First-time upload/download: no existing file to
+        // replace must also succeed.
+        let dir = std::env::temp_dir().join(format!("yq-rename-new-{}", random_suffix()));
+        fs::create_dir_all(&dir).await.unwrap();
+        let local = dir.join("file.bin");
+        let temp = dir.join("file.bin.part");
+        fs::write(&temp, b"contents").await.unwrap();
+        rename_replace(&temp, &local).await.unwrap();
+        assert_eq!(fs::read(&local).await.unwrap(), b"contents");
         assert!(!temp.exists());
         let _ = fs::remove_dir_all(&dir).await;
     }

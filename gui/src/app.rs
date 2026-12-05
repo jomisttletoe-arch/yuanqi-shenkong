@@ -308,14 +308,27 @@ pub struct GuiApp {
     logo_anim: Option<AnimatedLogo>,
     /// Live traffic graph state (fed by 1 Hz backend samples).
     traffic: TrafficView,
+    /// Frames drawn so far; the first few (and every viewport
+    /// size change) are logged to gui.log so a blank-window
+    /// report can tell "never drew" from "drew but did not
+    /// present" without a console.
+    frame_count: u64,
+    last_logged_rect: Option<egui::Rect>,
 }
 
 impl GuiApp {
     pub fn new(cc: &eframe::CreationContext<'_>, loaded: LoadedConfig) -> Self {
+        crate::log_line("app: installing CJK font");
         install_cjk_font(&cc.egui_ctx);
         theme::apply(&cc.egui_ctx);
+        crate::log_line("app: loading logo textures");
         let logo_texture = load_logo_texture(&cc.egui_ctx);
         let logo_anim = load_animated_logo(&cc.egui_ctx);
+        crate::log_line(&format!(
+            "app: logo static={} anim_frames={}",
+            logo_texture.is_some(),
+            logo_anim.as_ref().map(|a| a.frames.len()).unwrap_or(0)
+        ));
         let cfg = loaded.config;
         let profiles = loaded.profiles;
         let profile_name_edit = profiles.active_name().to_string();
@@ -412,6 +425,8 @@ impl GuiApp {
             logo_texture,
             logo_anim,
             traffic: TrafficView::default(),
+            frame_count: 0,
+            last_logged_rect: None,
         }
     }
 
@@ -2555,7 +2570,38 @@ fn event_bytes(ev: &BackendEvent) -> usize {
 }
 
 impl eframe::App for GuiApp {
+    fn clear_color(&self, visuals: &egui::Visuals) -> [f32; 4] {
+        // Diagnosis switch: a magenta clear colour proves the
+        // surface presents even when no widget is visible
+        // (blank-window reports), separating "never presented"
+        // from "presented but drew nothing".
+        if std::env::var_os("YUANQI_GUI_DIAG_CLEAR").is_some() {
+            [1.0, 0.0, 1.0, 1.0]
+        } else {
+            visuals.window_fill.to_normalized_gamma_f32()
+        }
+    }
+
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.frame_count += 1;
+        let rect = ctx.screen_rect();
+        if self.frame_count <= 3 || self.frame_count == 60 || self.last_logged_rect != Some(rect) {
+            self.last_logged_rect = Some(rect);
+            let vp = ctx.input(|i| i.viewport().clone());
+            crate::log_line(&format!(
+                "frame {} screen_rect={:?} pixels_per_point={} zoom={} focused={} vp_focused={:?} minimized={:?} maximized={:?} inner_rect={:?} native_ppp={:?}",
+                self.frame_count,
+                rect,
+                ctx.pixels_per_point(),
+                ctx.zoom_factor(),
+                self.window_focused,
+                vp.focused,
+                vp.minimized,
+                vp.maximized,
+                vp.inner_rect,
+                vp.native_pixels_per_point
+            ));
+        }
         self.flush_pending_input();
         self.drain_events(ctx);
         self.poll_dialog();

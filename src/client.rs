@@ -4566,6 +4566,46 @@ mod tests {
         let _ = fs::remove_dir_all(&root).await;
     }
 
+    #[tokio::test]
+    async fn upload_finish_overwrites_readonly_existing_file() {
+        // Regression (real Windows machine): operator upload
+        // over an existing file failed at the final move
+        // ("cannot move upload into place: cannot move file
+        // into place at \\?\E:\\...") even after the
+        // MoveFileExW replace fix — a read-only or briefly
+        // locked destination still refuses replace. The full
+        // prepare -> write -> finish path must overwrite it.
+        let root = std::env::temp_dir().join(format!("yq-upload-ro-{}", random_suffix()));
+        fs::create_dir_all(&root).await.unwrap();
+        let root = root.canonicalize().unwrap();
+        let target = root.join("file.txt");
+        fs::write(&target, b"old contents").await.unwrap();
+        let mut perms = fs::metadata(&target).await.unwrap().permissions();
+        perms.set_readonly(true);
+        fs::set_permissions(&target, perms).await.unwrap();
+        let data = b"new contents";
+        let mut hasher = Sha256::new();
+        hasher.update(data);
+        let mut hash = [0u8; 32];
+        hash.copy_from_slice(hasher.finalize().as_slice());
+        let mut state = prepare_upload(&root, "file.txt", data.len() as u64, &hash)
+            .await
+            .unwrap();
+        state.file.write_all(data).await.unwrap();
+        state.hasher.update(data);
+        state.received = data.len() as u64;
+        finish_upload(state).await.unwrap();
+        assert_eq!(fs::read(&target).await.unwrap(), b"new contents");
+        // No temp or backup files left behind.
+        let mut entries = fs::read_dir(&root).await.unwrap();
+        let mut names = Vec::new();
+        while let Some(entry) = entries.next_entry().await.unwrap() {
+            names.push(entry.file_name().to_string_lossy().into_owned());
+        }
+        assert_eq!(names, vec!["file.txt".to_string()]);
+        let _ = fs::remove_dir_all(&root).await;
+    }
+
     /// A shell run is registered (owner + abort handle) while
     /// it runs, a duplicate session id is refused without
     /// disturbing it, and aborting the registered handle

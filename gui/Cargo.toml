@@ -17,10 +17,18 @@ image = { version = "0.25", default-features = false, features = ["png"] }
 [dependencies]
 # Library only: no clap / tracing-subscriber in the GUI binary.
 yuanqi-shenkong = { path = "..", default-features = false }
-eframe = "0.31"
+# Both renderers compiled in: glow (OpenGL) is the default on
+# Linux, wgpu is the default on Windows — see renderer and
+# backend selection in src/main.rs, plus the windows-only wgpu
+# dx12 dependency below (without it wgpu picks Vulkan on
+# Windows and the window never presents).
+eframe = { version = "0.31", features = ["wgpu"] }
 egui = "0.31"
 tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "macros"] }
 anyhow = "1"
+# Optional file logger (YUANQI_GUI_LOG=1) so wgpu/eframe
+# diagnostics land in gui.log on console-less Windows builds.
+log = "0.4"
 serde = { version = "1", features = ["derive"] }
 toml = "0.8"
 # JPEG/PNG decoding for remote desktop frames, GIF for the
@@ -30,3 +38,14 @@ image = { version = "0.25", default-features = false, features = ["jpeg", "png",
 rfd = "0.15"
 # OS config directory for the GUI settings file.
 dirs = "6"
+
+[target.'cfg(windows)'.dependencies]
+# eframe's wgpu dependency enables only the metal/webgpu
+# backends, so without this the Windows build has no DirectX 12
+# backend compiled in at all and wgpu silently picks Vulkan —
+# which, like glow/OpenGL, presented a blank white window on a
+# real Windows 11 machine (Intel Iris Xe, 200% DPI) while the
+# same build rendered fine on Linux. Enabling dx12 here (feature
+# unification) plus forcing the DX12 backend in main.rs is what
+# makes the window actually present on Windows.
+wgpu = { version = "24", features = ["dx12"] }
