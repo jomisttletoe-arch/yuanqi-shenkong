@@ -308,6 +308,13 @@ class MainActivity : AppCompatActivity() {
                 runOnUiThread { tlsDialog?.dismiss() }
                 return false
             }
+            state.appendLog(
+                if (approved.get()) {
+                    "TLS fingerprint trusted for ${request.endpoint} (${request.fingerprint})"
+                } else {
+                    "TLS fingerprint rejected for ${request.endpoint}; no token sent"
+                }
+            )
             return approved.get()
         } finally {
             pendingTlsLatch = null
@@ -448,6 +455,7 @@ class MainActivity : AppCompatActivity() {
 
                 override fun onState(next: ConnState) {
                     state.connState = next
+                    state.appendLog("tunnel state: $next")
                     if (next == ConnState.CONNECTED) state.lastError = null
                     if (next == ConnState.AUTH_FAILED) {
                         state.lastError = "服务器拒绝了客户端令牌，请检查客户端令牌和服务器配置"
@@ -500,8 +508,16 @@ class MainActivity : AppCompatActivity() {
             // exception and shows its own failure text.
             onTlsFailure(e)
             throw e
+        } catch (e: IOException) {
+            state.appendLog("operator connect/auth failed: ${e.message}")
+            throw e
         }
         state.operator = op
+        state.appendLog(
+            "operator connected to ${state.server} (authenticated" +
+                (op.tlsInfo?.let { ", TLS ${it.protocol}, ${it.shortFingerprint()}" }
+                    ?: "") + ")"
+        )
         runOnUiThread { refreshChrome() }
         return op
     }
@@ -509,6 +525,7 @@ class MainActivity : AppCompatActivity() {
     /** Drop the operator connection (it will reconnect on next use). */
     @Synchronized
     fun dropOperator() {
+        if (state.operator != null) state.appendLog("operator disconnected")
         state.operator?.disconnect()
         state.operator = null
     }

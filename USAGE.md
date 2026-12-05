@@ -854,6 +854,10 @@ Here `token` is the Client token and `operator_token` is the Operator token. An 
 
 The repository's `gui/config.example.toml` is a placeholder example — fill in your own values, and never commit the real file.
 
+窗口底部有**日志栏**：内存环形缓冲（上限 64 KiB，旧行自动淘汰），只显示、不写文件，关掉程序就没了。连接、鉴权、指纹确认、断开和错误事件都会进日志（带 UTC 时间），方便排查；「复制全部」一键复制、「清除」一键清空。日志不记录 token、密码或剪贴板文本。
+
+The window bottom has a **log column**: an in-memory ring buffer (64 KiB cap, oldest lines drop first), display-only and never written to disk — it is gone when the app closes. Connection, auth, fingerprint-confirmation, disconnect, and error events land there (UTC timestamps) for troubleshooting; Copy all copies it in one click, Clear empties it. The log never contains tokens, passwords, or clipboard text.
+
 中文字体说明：程序启动时从系统加载 Noto Sans CJK（Linux 常见路径），找不到时中文标签显示为空白框，但功能不受影响。
 
 Chinese text note: the app loads Noto Sans CJK from the system at startup; if none is found, Chinese labels show as boxes but everything still works.
@@ -899,6 +903,10 @@ The Connect tab has a TLS card showing TLS status and the server certificate's f
 - **Terminal**: run a command on the selected client with shell choice (`auto` / `sh` / `cmd` / `powershell`), streamed stdout/stderr, and exit code; a target without shell enabled shows the refusal reason.
 - **Files**: list a selected client's directory relative to its file root, download with size + SHA-256 verification, and upload through the system file picker; a target without file access enabled is refused explicitly.
 - **Desktop**: watch the selected client's screen (the target must enable desktop sharing). Lossless Diff by default, switchable to full JPEG/PNG frames; tap, drag, and typed keys are sent remotely. The key map can switch between Linux X11 keysyms and Windows virtual-key codes. The Desktop tab also has a clipboard text sync switch (off by default, independent of screen viewing): the target client must have been started with `--clipboard`; once on, text copied on the phone and on the target syncs both ways (64 KiB cap, oversize dropped with a notice), with status under the switch. Existing clipboard content is not pushed on enable. Android only lets a foreground app read the clipboard, so sync pauses while the app is in the background. Clipboard sync needs no new permission.
+
+连接页底部有**日志栏**：内存环形缓冲（最多 500 行，旧行自动淘汰），只显示、不写文件，应用进程结束就没了。连接、鉴权、指纹确认和错误事件都会进日志（带时间），「复制全部日志」一键复制、「清除日志」一键清空，排查连接问题时把日志复制出来看最方便。日志不记录令牌、密码或剪贴板文本。
+
+The Connect tab bottom has a **log column**: an in-memory ring buffer (500 lines max, oldest drop first), display-only and never written to disk — it is gone when the app process ends. Connection, auth, fingerprint-confirmation, and error events land there (timestamped); Copy all / Clear work in one tap, and copying the log out is the fastest way to diagnose a connection problem. The log never contains tokens, passwords, or clipboard text.
 
 ### 安卓权限 · Android Permissions
 

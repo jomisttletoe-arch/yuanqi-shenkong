@@ -13,6 +13,9 @@
 
 package dev.yuanqi.app
 
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
 import android.net.Uri
 import android.os.Bundle
 import android.os.Handler
@@ -21,6 +24,7 @@ import android.view.LayoutInflater
 import android.view.View
 import android.view.ViewGroup
 import android.widget.EditText
+import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AlertDialog
 import androidx.fragment.app.Fragment
@@ -105,6 +109,11 @@ class ConnectFragment : Fragment() {
         binding.buttonGoShell.setOnClickListener { activity().showTab(MainActivity.TAB_SHELL) }
         binding.buttonGoFiles.setOnClickListener { activity().showTab(MainActivity.TAB_FILES) }
         binding.buttonGoDesktop.setOnClickListener { activity().showTab(MainActivity.TAB_DESKTOP) }
+        binding.buttonCopyLog.setOnClickListener { copyLog() }
+        binding.buttonClearLog.setOnClickListener {
+            activity().state.clearLog()
+            refresh()
+        }
         refreshOptIns()
         refresh()
     }
@@ -131,6 +140,23 @@ class ConnectFragment : Fragment() {
         handler.removeCallbacks(refresher)
         _binding = null
         super.onDestroyView()
+    }
+
+    /** Copy the whole in-memory log to the system clipboard. */
+    private fun copyLog() {
+        val text = activity().state.logText()
+        if (text.isEmpty()) {
+            Toast.makeText(requireContext(), "日志是空的", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val manager = requireContext()
+            .getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+        manager.setPrimaryClip(ClipData.newPlainText("yuanqi-shenkong log", text))
+        Toast.makeText(
+            requireContext(),
+            "已复制全部日志（${activity().state.logLineCount()} 行）",
+            Toast.LENGTH_SHORT
+        ).show()
     }
 
     private fun onConnectClicked() {

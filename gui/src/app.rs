@@ -349,8 +349,14 @@ impl GuiApp {
         self.operator_state == OperatorState::Connected
     }
 
+    /// Append one line to the in-memory log column. The log is a
+    /// bounded ring buffer (64 KiB) that is never written to
+    /// disk; it exists so connection/auth/fingerprint/error
+    /// events can be reviewed and copied for troubleshooting.
+    /// Callers must never pass tokens, passwords, clipboard text
+    /// or other secrets — events and byte counts only.
     fn push_log(&mut self, line: String) {
-        let line = sanitize(&line, LOG_LINE_CAP);
+        let line = format!("[{}] {}", log_timestamp(), sanitize(&line, LOG_LINE_CAP));
         self.log_bytes += line.len();
         self.log.push_back(line);
         while self.log_bytes > LOG_BYTES_CAP {
@@ -359,6 +365,15 @@ impl GuiApp {
                 None => break,
             }
         }
+    }
+
+    fn clear_log(&mut self) {
+        self.log.clear();
+        self.log_bytes = 0;
+    }
+
+    fn log_text(&self) -> String {
+        self.log.iter().cloned().collect::<Vec<_>>().join("\n")
     }
 
     /// Queue a command; false (with visible feedback) when the
@@ -1479,6 +1494,7 @@ impl GuiApp {
                 self.client_tls = None;
                 self.client_status = "client stopped".to_string();
                 self.saved_pin_key = None;
+                self.push_log("client stopped".to_string());
             }
             BackendEvent::DesktopFrameDecoded {
                 session_id,
@@ -1914,11 +1930,13 @@ impl GuiApp {
                     }
                 );
                 self.client_tls = Some(tls);
+                self.push_log(self.client_status.clone());
             }
             ClientEvent::Authenticated => {
                 self.client_state = ClientState::Running;
                 self.client_status = "client connected and authenticated".to_string();
                 self.saved_pin_key = None;
+                self.push_log(self.client_status.clone());
             }
             ClientEvent::SessionError { message } => {
                 if self.client_state == ClientState::Running
@@ -1947,6 +1965,7 @@ impl GuiApp {
                     self.client_state = ClientState::Starting;
                     self.client_tls = None;
                     self.client_status = format!("reconnecting in {}s …", delay_secs);
+                    self.push_log(self.client_status.clone());
                 }
             }
             ClientEvent::AuthRejected { message } => {
@@ -2361,11 +2380,34 @@ impl eframe::App for GuiApp {
                         });
                     }
                 });
-                if !self.log.is_empty() {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "日志 Log（内存环形缓冲，不落盘，时间 UTC，共{}行）",
+                            self.log.len()
+                        ))
+                        .small()
+                        .strong()
+                        .color(theme::MUTED),
+                    );
+                    if ui.small_button("复制全部 Copy all").clicked() {
+                        ui.ctx().copy_text(self.log_text());
+                    }
+                    if ui.small_button("清除 Clear").clicked() {
+                        self.clear_log();
+                    }
+                });
+                if self.log.is_empty() {
+                    ui.label(
+                        egui::RichText::new("（暂无日志）")
+                            .small()
+                            .color(theme::MUTED),
+                    );
+                } else {
                     let row_height = ui.text_style_height(&egui::TextStyle::Small);
                     egui::ScrollArea::vertical()
                         .id_salt("log")
-                        .max_height(52.0)
+                        .max_height(96.0)
                         .stick_to_bottom(true)
                         .show_rows(ui, row_height, self.log.len(), |ui, range| {
                             for i in range {
@@ -4199,6 +4241,18 @@ fn spec_list_editor(
 
 /// Strip control characters (including ESC, so ANSI sequences in
 /// remote strings render as inert text) and cap the length (L8).
+/// Wall-clock time for log lines as HH:MM:SS UTC (no date
+/// dependency; the header says UTC so lines correlate with
+/// server logs). Falls back to 00:00:00 before the epoch.
+fn log_timestamp() -> String {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let day = secs % 86_400;
+    format!("{:02}:{:02}:{:02}", day / 3600, (day % 3600) / 60, day % 60)
+}
+
 fn sanitize(text: &str, max_chars: usize) -> String {
     let mut out = String::new();
     for (count, c) in text.chars().enumerate() {

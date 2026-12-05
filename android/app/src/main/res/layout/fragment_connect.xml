@@ -117,6 +117,7 @@
                 android:layout_height="wrap_content"
                 android:layout_marginTop="8dp"
                 android:fontFamily="monospace"
+                android:textIsSelectable="true"
                 android:text="服务器指纹：尚未取得（连接后显示）"
                 android:textColor="@color/ys_cyan"
                 android:textIsSelectable="true"
@@ -511,7 +512,31 @@
             style="@style/YsSection"
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
-            android:text="日志" />
+            android:text="日志（内存保存，不落盘）" />
+
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="6dp"
+            android:orientation="horizontal">
+
+            <Button
+                android:id="@+id/button_copy_log"
+                style="@style/YsButtonGhost"
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_weight="1"
+                android:text="复制全部日志" />
+
+            <Button
+                android:id="@+id/button_clear_log"
+                style="@style/YsButtonGhost"
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_marginLeft="8dp"
+                android:layout_weight="1"
+                android:text="清除日志" />
+        </LinearLayout>
 
         <ScrollView
             android:id="@+id/scroll_status"

@@ -151,6 +151,14 @@ and confirm the new fingerprint.
   is needed. 剪贴板文本同步默认关、两端都要开启，上限64KiB，
   应用在前台时工作。
 
+The Connect tab bottom has an **in-memory log column** (ring
+buffer, 500 lines max, timestamped, display-only, never written
+to disk): connection, auth, fingerprint-confirmation, and error
+events land there for troubleshooting, with one-tap copy-all and
+clear. The log never contains tokens, passwords, or clipboard
+text. 连接页底部有内存日志栏（环形缓冲、最多500行、不落盘），
+可一键复制全部或清除。
+
 ## Layout
 
 ```

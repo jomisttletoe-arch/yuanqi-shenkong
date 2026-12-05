@@ -101,6 +101,16 @@ cross-compiled and has not been run-tested on real Windows.
      enable; copy it again to sync it. Clipboards hold passwords —
      enable only between ends you trust and turn it off when done.
 
+窗口底部有日志栏：内存环形缓冲（上限 64 KiB），只显示、不落盘，
+连接/鉴权/指纹/错误事件都进日志（UTC 时间），可一键复制全部或
+清除。日志不记录 token、密码或剪贴板文本。
+
+The window bottom has a log column: an in-memory ring buffer
+(64 KiB cap), display-only, never written to disk. Connection,
+auth, fingerprint, and error events land there (UTC timestamps);
+copy-all and clear are one click each. The log never contains
+tokens, passwords, or clipboard text.
+
 ## TLS 加密与服务器身份 / TLS
 
 所有连接（操作端和本机客户端）都走 TLS 加密，服务端身份用证书指纹

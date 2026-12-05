@@ -274,18 +274,34 @@ class SessionState(context: Context) : TlsPinStore {
     @Volatile
     var tlsRole: String? = null
 
-    // -- bounded status log (survives tab switches) -----------------------
+    // -- in-memory screen log (ring buffer, never written to disk) -------
+    //
+    // Connection / auth / fingerprint / error events land here so
+    // the user can review and copy them while troubleshooting.
+    // Bounded (oldest lines drop first), display-only: nothing is
+    // persisted, and callers must never pass tokens, passwords,
+    // clipboard text or other secrets — events and reasons only.
 
     private val logLines = ArrayDeque<String>()
 
     @Synchronized
     fun appendLog(line: String) {
-        logLines.addLast(line)
+        val clean = line.filter { it == '\t' || !it.isISOControl() }
+            .take(MAX_LOG_LINE_CHARS)
+        val stamp = java.text.SimpleDateFormat("HH:mm:ss", java.util.Locale.US)
+            .format(java.util.Date())
+        logLines.addLast("[$stamp] $clean")
         while (logLines.size > MAX_LOG_LINES) logLines.removeFirst()
     }
 
     @Synchronized
     fun logText(): String = logLines.joinToString("\n")
+
+    @Synchronized
+    fun logLineCount(): Int = logLines.size
+
+    @Synchronized
+    fun clearLog() = logLines.clear()
 
     // -- bounded traffic history (~1 sample/second, 2 minutes) -----------
 
@@ -304,7 +320,8 @@ class SessionState(context: Context) : TlsPinStore {
     fun clearTraffic() = trafficHistory.clear()
 
     companion object {
-        private const val MAX_LOG_LINES = 200
+        private const val MAX_LOG_LINES = 500
+        private const val MAX_LOG_LINE_CHARS = 512
         const val MAX_TRAFFIC_SAMPLES = 120
 
         /**
